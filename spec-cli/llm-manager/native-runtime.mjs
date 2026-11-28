@@ -3072,7 +3072,9 @@ async function observeCursorAcp(stdout, plan, prompt, send, hooks) {
         } else if (packet.method === "session/update" && request && params?.sessionId === sessionId) {
           const update = object3(params?.update);
           if (terminal) {
-            if (update?.sessionUpdate === "available_commands_update" && !Object.hasOwn(packet, "id") && !Object.hasOwn(packet, "result") && !Object.hasOwn(packet, "error") && Array.isArray(update.availableCommands) && update.availableCommands.every((value) => {
+            const notification = !Object.hasOwn(packet, "id") && !Object.hasOwn(packet, "result") && !Object.hasOwn(packet, "error");
+            if (notification && update?.sessionUpdate === "session_info_update" && Object.keys(update).every((key) => ["sessionUpdate", "title", "updatedAt", "_meta"].includes(key)) && (update.title == null || typeof update.title === "string") && (update.updatedAt == null || typeof update.updatedAt === "string") && (update._meta == null || object3(update._meta) !== void 0)) continue;
+            if (notification && update?.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands) && update.availableCommands.every((value) => {
               const command = object3(value);
               return typeof command?.name === "string" && typeof command.description === "string" && (command.input == null || typeof object3(command.input)?.hint === "string");
             })) continue;

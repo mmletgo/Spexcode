@@ -23,7 +23,7 @@ Manager 功能组选择 Cursor 时，Spec 与代码同步沿用本机 Cursor CLI
 
 运行记录绑定固定请求、实际 CLI 版本、工作树、原生会话 ID 和客户端生成的 prompt 请求 ID。原生协议报告模型时保留其原值。同一会话最后一次工具活动后的 assistant 文本，随原请求的唯一成功响应结束并通过冻结 JSON schema。原生终态后关闭 ACP 输入，必要时按原启动凭据主动关闭服务。只有证明 CLI 及相关进程已停止才交付结果。格式不合格的已停止输出可交给后续修复。冷读取复验原件，未知终态禁止重发。
 
-原 prompt 终态后允许同一会话收到 [ACP v1 动态命令广告](https://agentclientprotocol.com/protocol/v1/slash-commands#dynamic-updates)。仅丢弃合法的 `session/update` 通知 `available_commands_update`，其命令列表包含字符串名称、描述及可选输入提示。命令广告不影响已冻结的输出、模型或结算。其他迟到的同会话更新和错误封包仍使原轮待结算。
+原 prompt 终态后，Manager 丢弃同一会话中结构有效的 [ACP v1 动态命令广告](https://agentclientprotocol.com/protocol/v1/slash-commands#dynamic-updates) 和 [会话元数据更新](https://agentclientprotocol.com/protocol/v1/session-list#updating-session-metadata)。命令列表包含字符串名称、描述及可选输入提示。元数据通知可携带标题、更新时间和扩展元数据。两类通知均不影响已冻结的输出、模型或结算。其他迟到的同会话更新和错误封包仍使原轮待结算。
 
 取消时先向在用会话发出 ACP 取消通知，并核对原 prompt 的取消响应。正式停止还需独立确认进程组及相关进程结算。无法证明停止时保持待结算。
 
