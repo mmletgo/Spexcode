@@ -497,10 +497,11 @@ const commandAdvertisement = {
   ],
 }
 
-test('Cursor settles the original prompt despite a late ACP command advertisement', async t => {
+test('Cursor settles the original prompt despite late ACP command and session metadata notifications', async t => {
   const f = fixture(t, 'edit', 'cursor:fixture-model', [
     { update: commandAdvertisement },
     { update: { ...commandAdvertisement, availableCommands: [], _meta: { extension: true } } },
+    { update: { sessionUpdate: 'session_info_update', title: 'SESSION_TITLE_CANARY' } },
   ])
   const result = await f.run()
   assert.deepEqual(result, { threadId: f.state().threadId, turnId: f.state().turnId, text: finalText })
@@ -521,6 +522,7 @@ for (const [label, update] of [
   ['configuration', { update: { sessionUpdate: 'config_option_update', configOptions: [] } }],
   ['unknown', { update: { sessionUpdate: 'unknown_update' } }],
   ['malformed commands', { update: { ...commandAdvertisement, availableCommands: [{ name: 'invalid', input: { hint: 1 } }] } }],
+  ['malformed session metadata', { update: { sessionUpdate: 'session_info_update', title: { text: 'untyped' } } }],
   ['malformed notification', { id: null, update: commandAdvertisement }],
 ] as const) {
   test(`Cursor rejects a late ACP ${label} update`, async t => {
