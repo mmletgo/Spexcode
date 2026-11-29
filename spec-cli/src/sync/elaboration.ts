@@ -383,8 +383,15 @@ export function elaborationGapRepairContext(input: ElaborationInput) {
   return { checkpoint, aggregate, accepted, gaps, findings, reviewTraces, diagnosticRoot, specs: aggregate.partitionSeal.changes.map(change => ({ ...change, diagnosticPath: `${diagnosticRoot}/${change.path}` })) }
 }
 
+function sealRepairTextReference(item: ContractItem, column: string, id: string): boolean {
+  if (item.kind === 'STEP') return column === 'action' && item.rules.includes(id)
+  if (item.kind !== 'AC') return false
+  if (column === 'preconditions') return id.startsWith('AC-')
+  return column === 'assertion' && !id.startsWith('AC-') && item.covers.includes(id)
+}
+
 /** 使用唯一列定义和typed引用比较临时项；测试/代码来源亦保留，不能借更名删义务。 */
-function repairItemColumns(item: ContractItem, renames: ReadonlyMap<string, string>, omitReferences = false, assertionRenames?: ReadonlyMap<string, string>): unknown {
+function repairItemColumns(item: ContractItem, renames: ReadonlyMap<string, string>, omitReferences = false, resolveTextId?: (id: string) => string | undefined): unknown {
   const references = new Set(contractReferences(item).map(reference => reference.field))
   return Object.fromEntries(CONTRACT_COLUMNS[item.kind].map(column => {
     const key = column === 'depends-on' ? 'dependsOn' : column === 'timeout-ms' ? 'timeoutMs' : column === 'kind' ? 'gapKind' : column
@@ -394,8 +401,9 @@ function repairItemColumns(item: ContractItem, renames: ReadonlyMap<string, stri
       if (omitReferences) value = column === 'source' && item.kind !== 'VERIFY' ? item.source.kind : null
       else if (column === 'source' && item.kind !== 'VERIFY') value = `${item.source.kind}:${renames.get(item.source.ref) ?? item.source.ref}`
       else value = Array.isArray(value) ? value.map(id => renames.get(id) ?? id) : renames.get(String(value)) ?? value
-    } else if (column === 'assertion' && item.kind === 'AC' && assertionRenames) {
-      value = item.assertion.replace(/[A-Za-z0-9_-]+/g, token => item.covers.includes(token) ? assertionRenames.get(token) ?? token : token)
+    } else if (resolveTextId && typeof value === 'string') {
+      value = value.replace(/(?<![A-Za-z0-9_#\/\\-])[A-Za-z0-9_-]+(?![A-Za-z0-9_#\/\\-])/g,
+        token => sealRepairTextReference(item, column, token) ? resolveTextId(token) ?? token : token)
     }
     return [column, value]
   }))
@@ -660,7 +668,7 @@ function checkCandidate(input: ElaborationInput, candidate: ElaborationCandidate
         findings.push(finding(input, 'interface_seed_scope', 'interface_seed只能输出必要REQ/RULE/GAP接口并保留既有精确可信VERIFY，且至少形成一项REQ或具体GAP；不得新增VERIFY或声明FLOW、AC及完成度', parsed.contract.nodeId))
       }
     }
-    for (const anchor of parsed.contract.code) if (!before?.code.includes(anchor) && !input.files?.has(anchor.split('#')[0])) findings.push(finding(input, 'unverified_new_code_anchor', `新治理锚点必须指向冻结上下文的真实代码文件: ${anchor}`))
+    for (const anchor of parsed.contract.code) if (!before?.code.includes(anchor) && !input.files?.has(anchor.split('#')[0])) findings.push({ ...finding(input, 'unverified_new_code_anchor', `新治理锚点必须指向冻结上下文的真实代码文件: ${anchor}`), nodeId: change.nodeId, path: change.path })
     const beforeRaw = target.source === null ? null : parseParts(target.source)?.rawSource || null
     const raw = (moved ? beforeRaw : change.nodeId === input.intent.nodeId ? input.intent.rawSource : target.rawSource || beforeRaw) || null
     const candidateRaw = parseParts(change.source)?.rawSource || null
@@ -703,26 +711,39 @@ function checkCandidate(input: ElaborationInput, candidate: ElaborationCandidate
     const current = candidate.changes.flatMap(change => parseContract(change).contract?.items ?? [])
     const occupied = new Set([...before.contracts, ...sealRepair?.aggregate.partitionSeal!.changes.flatMap(change => parseContract(change).contract ?? []) ?? []].flatMap(contract => contract.items.map(item => item.id)))
     const renames = new Map<string, string>()
-    const assertionRenames = new Map<string, Map<string, string>>()
-    const renameable = sealRepair?.renameable ?? []
-    for (const item of [...renameable.filter(item => item.kind !== 'AC'), ...renameable.filter(item => item.kind === 'AC')]) {
-      if (current.some(next => next.nodeId === item.nodeId && next.path === item.path && next.id === item.id)) continue
-      const localRenames = assertionRenames.get(item.path)
-      const shape = digest(repairItemColumns(item, new Map(), true, localRenames))
-      const matches = current.filter(next => next.nodeId === item.nodeId && next.path === item.path && next.kind === item.kind && !occupied.has(next.id)
-        && shape === digest(repairItemColumns(next, new Map(), true)))
-      if (matches.length !== 1) continue
-      renames.set(item.id, matches[0].id)
-      if (item.kind !== 'AC') assertionRenames.set(item.path, (localRenames ?? new Map()).set(item.id, matches[0].id))
+    const textRenames = new Map<string, Map<string, string>>()
+    const renameable = (sealRepair?.renameable ?? []).filter(item => !current.some(next => next.nodeId === item.nodeId && next.path === item.path && next.id === item.id))
+    const noRenames = new Map<string, string>()
+    // 正文引用须等待被引用的本区条目独立匹配；未证明的循环不会产生映射。
+    for (;;) {
+      const matched = renames.size
+      for (const item of renameable) {
+        if (renames.has(item.id)) continue
+        const local = textRenames.get(item.path) ?? new Map<string, string>()
+        let waiting = false
+        const shape = digest(repairItemColumns(item, noRenames, true, id => {
+          const mapped = local.get(id)
+          waiting ||= !mapped && renameable.some(other => other.id === id && other.path === item.path && other.nodeId === item.nodeId)
+          return mapped
+        }))
+        if (waiting) continue
+        const matches = current.filter(next => next.nodeId === item.nodeId && next.path === item.path && next.kind === item.kind && !occupied.has(next.id)
+          && shape === digest(repairItemColumns(next, noRenames, true)))
+        if (matches.length !== 1) continue
+        renames.set(item.id, matches[0].id)
+        textRenames.set(item.path, local.set(item.id, matches[0].id))
+      }
+      if (matched === renames.size || renames.size === renameable.length) break
     }
+    const uniqueRenames = new Set(renames.values()).size === renames.size
     for (const item of previous) {
       const next = current.find(next => next.nodeId === item.nodeId && next.path === item.path && next.id === (renames.get(item.id) ?? item.id) && next.kind === item.kind)
-      const renamed = renames.has(item.id) && new Set(renames.values()).size === renames.size
-        && next && digest(repairItemColumns(item, renames, false, assertionRenames.get(item.path))) === digest(repairItemColumns(next, new Map()))
+      const renamed = renames.has(item.id) && uniqueRenames
+        && next && digest(repairItemColumns(item, renames, false, id => textRenames.get(item.path)?.get(id))) === digest(repairItemColumns(next, noRenames))
         && !current.some(next => next.path === item.path && contractReferences(next).some(reference => reference.id === item.id))
       const nextReferences = next ? contractReferences(next) : []
       const missingRenamedReference = contractReferences(item).some(reference => renames.has(reference.id) && !nextReferences.some(current => current.field === reference.field && current.id === renames.get(reference.id)))
-      if (!next || renames.has(item.id) && !renamed || missingRenamedReference) findings.push(finding(input, 'readonly_repair_id_removed', '只读诊断须保留本owner稳定ID；仅已绑定本轮新提议duplicate可同类、同义且完整更新引用地唯一更名', item.id))
+      if (!next || renames.has(item.id) && !renamed || missingRenamedReference) findings.push({ ...finding(input, 'readonly_repair_id_removed', '只读诊断须保留本owner稳定ID；仅已绑定本轮新提议duplicate可同类、同义且完整更新引用地唯一更名', item.id), nodeId: item.nodeId, path: item.path, line: item.line })
       if (input.readonlySpecRepair?.kind === 'contract_omission' && next && ['REQ', 'RULE', 'AC', 'VERIFY'].includes(item.kind)) {
         const compared = item.kind === 'RULE' && next.kind === 'RULE' && factRepairs.get(item.path)?.has(item.id) ? { ...next, basis: item.basis } : next
         if (digest(repairItemColumns(item, new Map())) !== digest(repairItemColumns(compared, new Map()))) findings.push(finding(input, 'refinement_accepted_columns_changed', '契约遗漏不授予修改已接受REQ/RULE/AC/VERIFY及绑定的权限；事实basis仅按独立ordinary白名单', item.id))
