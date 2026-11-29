@@ -36,7 +36,7 @@ import { findWholeFileSourcePaths, isReadonlyCitationFailure } from './frozen-an
 import { decisionAuthorizationErrors, sameContractBusinessMeaning } from './contract-evolution.js'
 import type { FrozenContracts, GenerationContractPolicy } from './frozen-contracts.js'
 import { implementationGenerationDispatch, completeSyncPartitionPlan, analyzeSyncPartitions, elaborateSyncPartitions, generateSyncPartitions, inspectPartitionedElaborationGaps, partitionSealRepairOwners, analysisOnlyPartitionEvidence, P0ApprovalEvidenceError, IMPLEMENTATION_PLAN_SCHEMA } from './partition-execution.js'
-import type { FileWriterPlan, PartitionCheckpoints, PartitionAnalysisFailure, PartitionAnalysisFailures, P0ApprovalCheck } from './partition-execution.js'
+import type { FileWriterPlan, ImplementationPlanBasis, ImplementationPlanInheritance, ImplementationPlanProposal, PartitionCheckpoints, PartitionAnalysisFailure, PartitionAnalysisFailures, P0ApprovalCheck } from './partition-execution.js'
 import { planSyncPartitions } from './partitioning.js'
 import type { SyncPartitionPlan } from './partitioning.js'
 import { contractOmissionBound, freezeGenerationInput, generationBuilderApprovalDigest, generationBuilderChangesMatch, generationReviewRequest, generationStageTree, restoreGenerationInput, reviewError, verifyGenerationReviewDraft, runGeneration } from './generation.js'
@@ -634,9 +634,12 @@ function reviewScopeProof(store: SyncStore, operation: SyncOperation, origin: Sy
   const plan = JSON.parse(readEvidence(commonDir, operation.planBlob!).toString()) as SyncCoordinatorPlan
   const originalPlan = stage<SyncPartitionPlan>(store, operation, origin, 'partition-plan', 'automatic', readIndex?.(origin))
   if (filePlan.version !== 'sync-file-writers-v1' || filePlan.writers.length !== filePlan.traces.length || !originalPlan || new Set(filePlan.writers.map(writer => writer.partitionId)).size !== filePlan.writers.length) return null
+  const inherited = authenticatedImplementationPlanSet(store, operation, origin, filePlan)
+  if (!inherited) return null
   for (const [index, writer] of filePlan.writers.entries()) {
     const trace = filePlan.traces[index]
     if (!originalPlan.partitions.some(partition => partition.id === writer.partitionId) || trace.purpose !== 'implementation_plan' || writer.paths.some(path => isHostPrivatePath(path) || path.startsWith('.spec/') || /[*?\[\]]/.test(path) || !within(path, plan.writePaths) || plan.mandatoryTests.some(test => overlap(path, test.testPath)))) return null
+    if (inherited.has(canonical(trace))) continue
     let proven = false
     for (const source of store.listAttempts(operation.id).filter(attempt => attempt.number <= origin.number && ['failed', 'superseded', 'settled'].includes(attempt.status))) {
       const checkpoints = readIndex?.(source)
@@ -650,7 +653,7 @@ function reviewScopeProof(store: SyncStore, operation: SyncOperation, origin: Sy
         const native = JSON.parse(readEvidence(commonDir, resource.plan.planBlob).toString()) as NativeRunPlan
         const checkpoint = JSON.parse(readEvidence(commonDir, resource.checkpointRef).toString()) as NativeRunCheckpoint
         const output = checkpoint.result?.output as { version?: string; paths?: string[] } | undefined
-        if (!output || output.version !== 'sync-implementation-plan-v1' || !Array.isArray(output.paths) || canonical([...output.paths].sort()) !== canonical(writer.paths) || Object.keys(output).sort().join(',') !== 'paths,version' || !matchesNativeDispatchModel(operation, dispatch, native.request) || native.request.effort !== 'high' || native.request.root !== operation.input.source.canonicalRoot || canonical(native.request.schema) !== canonical(IMPLEMENTATION_PLAN_SCHEMA) || !completedNativeStageResult(store, operation, source, native.request, trace, output, generation.candidate.digest, checkpoints)) continue
+        if (!output || output.version !== 'sync-implementation-plan-v1' || !Array.isArray(output.paths) || canonical([...output.paths].sort()) !== canonical(writer.paths) || Object.keys(output).sort().join(',') !== 'paths,version' || !matchesNativeDispatchModel(operation, dispatch, native.request) || native.request.root !== operation.input.source.canonicalRoot || canonical(native.request.schema) !== canonical(IMPLEMENTATION_PLAN_SCHEMA) || !completedNativeStageResult(store, operation, source, { ...native.request, effort: 'high' }, trace, output, generation.candidate.digest, checkpoints)) continue
       } else {
         const injected = stage<{ requestDigest: string; result: ElaborationSessionResult }>(store, operation, source, `injected:${key}`, 'automatic', checkpoints), output = injected?.result.output as { version?: string; paths?: string[] } | undefined
         if (!injected || injected.requestDigest !== dispatch.requestDigest || injected.result.sessionId !== trace.sessionId || injected.result.threadId !== trace.threadId || injected.result.turnId !== trace.turnId || injected.result.resultDigest !== trace.resultDigest || contentHash(JSON.stringify(output)) !== trace.resultDigest || !output || output.version !== 'sync-implementation-plan-v1' || !Array.isArray(output.paths) || canonical([...output.paths].sort()) !== canonical(writer.paths) || Object.keys(output).sort().join(',') !== 'paths,version') continue
@@ -1135,6 +1138,92 @@ function generationBuilderSource(store: SyncStore, operation: SyncOperation, ori
     operation = previousOwner!
     origin = previous
   }
+}
+
+function inheritedImplementationPlan(
+  store: SyncStore, operation: SyncOperation, key: string, basis: ImplementationPlanBasis, marker?: ImplementationPlanInheritance,
+): NonNullable<ReturnType<NonNullable<PartitionCheckpoints['loadCrossFreezeImplementationPlan']>>> | null {
+  const { request, context } = basis
+  if (request.worktree?.mode !== 'read' || request.purpose !== 'implementation_plan' || context.inputId !== operation.input.id
+    || context.policy.digest !== operation.policyDigest || basis.sourceTree !== operation.input.immutableTree
+    || request.inputDigest !== contentHash(JSON.stringify({ context, worktree: request.worktree }))) return null
+  const locked = marker ? findLockedCrossFreezeSource(store, operation, marker.bindingRef)?.selected
+    : readLockedCrossFreezeSource(store, store.readOperation(operation.id))
+  if (!locked) return null
+  const old = locked.source.operation, commonDir = operation.input.source.commonDir
+  const prompt = request.prompt.split('\n任务:\n')
+  if (old.policyDigest !== operation.policyDigest || old.input.immutableTree !== basis.sourceTree || prompt.length !== 2
+    || objectGit(commonDir, ['rev-list', '--parents', '-n', '1', request.worktree.baseCommit]).toString().trim() !== `${request.worktree.baseCommit} ${operation.input.headCommit}`
+    || objectGit(commonDir, ['rev-parse', `${request.worktree.baseCommit}^{tree}`]).toString().trim() !== request.worktree.tree) return null
+  const task = JSON.parse(prompt[1]) as Record<string, unknown>
+  if (task.inputId !== operation.input.id || task.partitionId !== context.partitionId || key !== `partition:${context.partitionId}:implementation-plan`) return null
+  const expectedPrompt = [prompt[0], JSON.stringify({ ...task, inputId: old.input.id })].join('\n任务:\n')
+  const oldContext = { ...context, inputId: old.input.id }
+  for (const prior of [...locked.source.attempts].reverse()) {
+    const checkpoints = readSyncCheckpointStageIndex(store, old, prior)
+    const candidate = stage<SavedGeneration>(store, old, prior, 'generation', 'automatic', checkpoints)
+    const proposal = stage<ImplementationPlanProposal>(store, old, prior, key, 'automatic', checkpoints)
+    if (!candidate?.candidateValidated || !candidate.reviewPassed || !candidate.candidate || !candidate.fileWriterPlanRef
+      || !proposal || proposal.inheritedPlan || prior.composedInput?.tree !== basis.composedTree) continue
+    const writerPlan = JSON.parse(readEvidence(commonDir, candidate.fileWriterPlanRef).toString()) as FileWriterPlan
+    const index = writerPlan.writers.findIndex(writer => writer.partitionId === context.partitionId)
+    if (index < 0 || writerPlan.writers.filter(writer => writer.partitionId === context.partitionId).length !== 1
+      || canonical(proposal.paths) !== canonical(writerPlan.writers[index].paths)
+      || canonical(proposal.trace) !== canonical(writerPlan.traces[index])) return null
+    const nativeKey = `sync:${prior.id}:generation:partition:${context.partitionId}:implementation_plan`
+    const resource = store.findResource(prior.id, nativeKey)
+    if (!resource) return null
+    const native = JSON.parse(readEvidence(commonDir, resource.plan.planBlob).toString()) as NativeRunPlan
+    const worktree = native.request.worktree
+    if (worktree?.mode !== 'read' || worktree.tree !== request.worktree.tree || native.request.root !== old.input.source.canonicalRoot
+      || native.request.base !== worktree.baseCommit || native.request.frozenContext || native.request.purpose !== request.purpose
+      || !matchesAttemptNativeModel(old, prior, native.request) || native.request.prompt !== expectedPrompt
+      || canonical(native.request.schema) !== canonical(request.schema) || canonical(request.schema) !== canonical(IMPLEMENTATION_PLAN_SCHEMA)
+      || native.request.inputDigest !== contentHash(JSON.stringify({ context: oldContext, worktree }))
+      || objectGit(commonDir, ['rev-list', '--parents', '-n', '1', worktree.baseCommit]).toString().trim() !== `${worktree.baseCommit} ${old.input.headCommit}`) return null
+    const saved = JSON.parse(readEvidence(commonDir, resource.checkpointRef).toString()) as NativeRunCheckpoint
+    const output = saved.result?.output as { version?: string; paths?: string[] } | undefined
+    if (output?.version !== 'sync-implementation-plan-v1' || !Array.isArray(output.paths)
+      || Object.keys(output).sort().join(',') !== 'paths,version' || canonical([...output.paths].sort()) !== canonical(proposal.paths)) return null
+    const result = completedNativeStageResult(store, old, prior, { ...native.request, effort: 'high' }, proposal.trace, output, candidate.candidate.digest, undefined, readRecord)
+    if (!result) return null
+    verifyStageResult(commonDir, worktree, result)
+    const proof: ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1', bindingRef: locked.bindingRef,
+      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: writeEvidence(commonDir, proposal) }
+    return marker && canonical(marker) !== canonical(proof) ? null : { native: result, trace: proposal.trace, proof }
+  }
+  return null
+}
+
+function authenticatedImplementationPlanSet(
+  store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, filePlan: FileWriterPlan,
+): Set<string> | null {
+  const verified = new Set<string>(), partitions = new Set<string>()
+  if (filePlan.version !== 'sync-file-writers-v1' || filePlan.writers.length !== filePlan.traces.length) return null
+  for (const entry of filePlan.inheritedPlans ?? []) {
+    const index = filePlan.writers.findIndex(writer => writer.partitionId === entry.partitionId)
+    if (index < 0 || partitions.has(entry.partitionId)) return null
+    const key = `partition:${entry.partitionId}:implementation-plan`
+    let proven = false
+    for (const owner of crossFreezeRetryOwners(store, operation)) {
+      for (const source of store.listAttempts(owner.id).filter(item => owner.id !== operation.id || item.number <= attempt.number).reverse()) {
+        const proposal = stage<ImplementationPlanProposal>(store, owner, source, key)
+        const input = stage<ImplementationPlanBasis>(store, owner, source, `${key}:input`)
+        if (!proposal?.inheritedPlan || !input || contentHash(JSON.stringify(proposal)) !== entry.resultRef.sha256
+          || canonical(proposal.paths) !== canonical(filePlan.writers[index].paths) || canonical(proposal.trace) !== canonical(filePlan.traces[index])) continue
+        const inherited = inheritedImplementationPlan(store, owner, key, input, proposal.inheritedPlan)
+        if (!inherited || canonical(inherited.trace) !== canonical(proposal.trace)
+          || input.request.requestKey !== `sync:${source.id}:generation:partition:${entry.partitionId}:implementation_plan`
+          || input.composedTree !== source.composedInput?.tree) return null
+        proven = true; break
+      }
+      if (proven) break
+    }
+    if (!proven) return null
+    partitions.add(entry.partitionId)
+    verified.add(canonical(filePlan.traces[index]))
+  }
+  return verified
 }
 
 async function inheritedGenerationBuilder(
@@ -3207,10 +3296,13 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     const policy = JSON.parse(readEvidence(owner.input.source.commonDir, owner.planBlob!).toString()) as SyncCoordinatorPlan
     const specOnly = policy.version === 'sync-coordinator-v2' && policy.direction === 'code_to_spec'
     const carriedBuilders = await authenticateGenerationBuilderSet(store, owner, prior, p2, candidate!, renew)
+    const writerPlan = p2.fileWriterPlanRef && JSON.parse(readEvidence(owner.input.source.commonDir, p2.fileWriterPlanRef).toString()) as FileWriterPlan | undefined
+    const carriedPlanning = writerPlan && authenticatedImplementationPlanSet(store, owner, prior, writerPlan)
+    if (writerPlan && !carriedPlanning) reject('原文件规划缺少实际 Native 或等价输入原件')
     const carriedReviewSessions = new Set(p2.partitionEvidence!.filter(item => item.inheritedReview).flatMap(item => item.traces.map(trace => trace.sessionId)))
     const p1Traces = p1.rounds.flatMap(round => round.traces.filter(trace => !round.crossFreezeAuthor || trace.purpose !== 'elaboration_generate' && !round.inheritedReview))
     for (const trace of [...p1Traces, ...p2.traces]) {
-      if (trace.purpose === 'code_review' && carriedReviewSessions.has(trace.sessionId) || carriedBuilders.has(canonical(trace))) continue
+      if (trace.purpose === 'code_review' && carriedReviewSessions.has(trace.sessionId) || carriedBuilders.has(canonical(trace)) || carriedPlanning?.has(canonical(trace))) continue
       const actual = store.listAttempts(owner.id).filter(attempt => attempt.number <= prior.number).find(attempt => attempt.dispatchPlans.some(dispatch => dispatch.purpose === trace.purpose && canonical(dispatch.session) === canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId })))
       const dispatch = actual?.dispatchPlans.find(dispatch => dispatch.purpose === trace.purpose && dispatch.session?.sessionId === trace.sessionId)
       if (!actual || !dispatch) reject('候选阶段缺少原实际Native派发身份')
@@ -3401,6 +3493,9 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
     const attempt = store.readAttempt(activeAttempt.id)
     if (partitions && options.plan.agentWorkflow && options.plan.version === 'sync-coordinator-v2' && options.plan.direction !== 'code_to_spec') {
       const source = reviewSource ?? { operation, attempt }
+      const writerPlan = generated.fileWriterPlanRef && JSON.parse(readEvidence(operation.input.source.commonDir, generated.fileWriterPlanRef).toString()) as FileWriterPlan | undefined
+      if (writerPlan?.inheritedPlans?.length && !authenticatedImplementationPlanSet(store, source.operation, source.attempt, writerPlan))
+        fail('accepted_implementation_plan_binding', '最终候选缺少原 Native 文件规划或完整等价输入')
       await authenticateGenerationBuilderSet(store, source.operation, source.attempt, generated, candidate, async () => {
         store.renewLease(fence!, leaseMs); await yieldToControl()
       })
@@ -4976,6 +5071,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         load: <T>(key: string) => behaviorAnalysisStage(key) && challengeForKey(key)?.version === 'p0-review-challenge-v2'
           ? null : stage<T>(store, operation, store.readAttempt(attempt!.id), key),
         elaborationDraftTagged: (key, result) => elaborationDraftTagged(store, operation, store.readAttempt(attempt!.id), key, result),
+        loadCrossFreezeImplementationPlan: (key, input, marker) => signal.aborted ? null : inheritedImplementationPlan(store, operation, key, input, marker),
         loadCrossFreezeBuilder: (key, plan, input, request, marker) => signal.aborted ? Promise.resolve(null)
           : inheritedGenerationBuilder(store, operation, key, plan, input, request, marker),
         loadCompletedCandidateReview: (key, plan, input, candidate, builders, current, cache, specWritePaths) => {

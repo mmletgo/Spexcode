@@ -39,7 +39,8 @@ const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes',
   'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
   'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
-  'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only', 'identical-visible-tree-p2-builder-three-freezes',
+  'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
+  'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -48,11 +49,12 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
   const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
   const builderThreeFreezes = mode === 'identical-visible-tree-p2-builder-three-freezes'
+  const plannedBuilder = mode === 'identical-visible-tree-p2-builder-planning'
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
   const specToCode = mode === 'identical-visible-tree-spec-to-code'
-  const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview
+  const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview && !plannedBuilder
   const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
   const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
   const missingOldReviewer = mode === 'identical-visible-tree-missing-old-reviewer'
@@ -117,6 +119,10 @@ contract-schema: sync-v1
     const leaf = readFileSync(join(root, targetPath), 'utf8')
       .replace('| FLOW-EXPORT-01 | REQ-EXPORT-01 |', `| FLOW-EXPORT-01 | REQ-EXPORT-01,${parentId} |`)
       .replace('| AC-EXPORT-03 | RULE-EXPORT-01 |', `| AC-EXPORT-03 | ${parentId},RULE-EXPORT-01 |`)
+    writeFileSync(join(root, targetPath), leaf, 'utf8')
+  }
+  if (plannedBuilder) {
+    const leaf = readFileSync(join(root, targetPath), 'utf8').replace(/^code:\n  - src\/export\.js#ExportService\n/m, '')
     writeFileSync(join(root, targetPath), leaf, 'utf8')
   }
   writeFileSync(join(root, '.spec/spexcode.json'), JSON.stringify({ mainBranch: 'main', harnesses: [] }), 'utf8')
@@ -232,12 +238,19 @@ contract-schema: sync-v1
         } else if (request.purpose === 'elaboration_generate') {
           draft = { version: 'elaboration-target-rows-v3', changes: [],
             applicability: ELABORATION_BOUNDARIES.map(boundary => ({ boundary, applies: false, basis: '现有冻结契约逐值保留', affectedIds: [] })) }
+        } else if (plannedBuilder && request.purpose === 'implementation_plan') {
+          assert.equal(seed.mode, 'read')
+          output = { version: 'sync-implementation-plan-v1', paths: [sourcePath] }
         } else if (reuseBuilder && request.purpose === 'code_generate') {
           assert.equal(seed.mode, 'edit')
           owner = request.requestKey.split(':generation:partition:')[1].slice(0, -':code_generate'.length)
           const source = join(workspace, sourcePath)
           writeFileSync(source, readFileSync(source, 'utf8') + '\n// Real implementation builder commit\n', 'utf8')
-          git(workspace, 'add', sourcePath)
+          if (plannedBuilder) {
+            const spec = join(workspace, targetPath)
+            writeFileSync(spec, readFileSync(spec, 'utf8').replace('contract-schema: sync-v1\n', 'contract-schema: sync-v1\ncode:\n  - src/export.js#ExportService\n'), 'utf8')
+          }
+          git(workspace, 'add', sourcePath, ...(plannedBuilder ? [targetPath] : []))
           git(workspace, 'commit', '-qm', 'Native fixture implements the authorized source')
           output = { summary: 'Native fixture changed the source in Git' }
         } else if (candidateReview && request.purpose === 'code_review') {
@@ -343,8 +356,9 @@ contract-schema: sync-v1
   assert.deepEqual(calls.map(call => call.purpose), [
     ...specToCode || reuseBuilder ? [] : targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
+    ...plannedBuilder ? ['implementation_plan'] : [],
     ...reuseBuilder ? ['code_generate'] : [],
-    ...candidateReview ? ['code_review', 'code_review'] : [],
+    ...candidateReview ? plannedBuilder ? ['code_review'] : ['code_review', 'code_review'] : [],
   ])
   const [oldAttempt] = store.listAttempts(old.id), oldStages = stages(oldAttempt)
   const oldStage = [...oldStages].find(([key]) => /^partition:[^:]+:elaboration$/.test(key))
@@ -374,7 +388,7 @@ contract-schema: sync-v1
   if (candidateReview) {
     const previous = read<GenerationResult>(oldStages.get('generation')!), oldEvidence = previous.partitionEvidence!
     assert.ok(previous.reviewPassed && previous.candidateValidated)
-    assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, 1, '必须确有依赖边进入独审')
+    assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, plannedBuilder ? 0 : 1)
     if (!builderThreeFreezes) interruptAfter = 'generation'
     const oldEdge = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!
     const edgeRecord = builderReviewOnly ? realpathSync(sessionRecordPath(oldEdge.traces[0].sessionId)) : undefined
@@ -454,7 +468,7 @@ contract-schema: sync-v1
       assert.deepEqual(last.partitionEvidence?.map(item => item.inheritedReview?.fromOperationId), oldEvidence.map(() => middle.id))
       return
     }
-    if (builderReviewOnly) {
+    if (builderReviewOnly || plannedBuilder) {
       interruptAfter = 'export-intent'
       reopen()
       const resumed = await runUntilP1()
@@ -462,7 +476,12 @@ contract-schema: sync-v1
       assert.ok(stages(store.listAttempts(active.id)[0]).has('export-intent'), '冷验已承接构建和新独审后进入当前正式验收')
       assert.deepEqual(currentCalls(), expectedCalls)
     }
-    const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === 'code_generate')!.sessionId
+    if (plannedBuilder) {
+      const planner = previous.traces.find(trace => trace.purpose === 'implementation_plan')
+      assert.ok(planner)
+      assert.deepEqual(carried.traces.filter(trace => trace.purpose === 'implementation_plan'), [planner])
+    }
+    const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === (plannedBuilder ? 'implementation_plan' : 'code_generate'))!.sessionId
       : oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
     const path = realpathSync(sessionRecordPath(lost)), backup = join(parent, 'historical-edge-reviewer.runtime.json')
     assert.ok(path.startsWith(realpathSync(testHome) + sep))
@@ -471,7 +490,7 @@ contract-schema: sync-v1
       interruptAfter = undefined
       reopen()
       const rejected = await runUntilP1()
-      assert.equal(rejected.failure?.code, reuseBuilder ? 'accepted_builder_binding' : 'accepted_review_binding', JSON.stringify(rejected.failure))
+      assert.equal(rejected.failure?.code, plannedBuilder ? 'accepted_implementation_plan_binding' : reuseBuilder ? 'accepted_builder_binding' : 'accepted_review_binding', JSON.stringify(rejected.failure))
       assert.deepEqual(currentCalls(), expectedCalls, '缺失的原构建或独审不静默补签或重派')
       assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
     } finally {

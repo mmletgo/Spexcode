@@ -12,7 +12,7 @@ import { elaborate, freezeElaborationInput, inspectElaborationGaps, verifyElabor
 import type { Contract, ContractFinding, Verification } from '@spexcode/spec-core/contracts'
 import { sameContractBusinessMeaning } from './contract-evolution.js'
 import { ELABORATION_BOUNDARIES, ELABORATION_GENERATION_GUIDANCE, READONLY_SPEC_REPAIR_RENDER_BASE, partitionedElaborationCoverageMatches, partitionedElaborationInputDigest } from './elaboration-types.js'
-import type { AnalysisOnlyPartitionEvidence, Applicability, ElaborationGapRepair, ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationCrossFreezeAuthorProof, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationTrace, ElaborationSessionRequest, ElaborationChange, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, InheritedAuthoredParentScope, ReadonlySpecRepair, VerificationOwnershipProjection } from './elaboration-types.js'
+import type { AnalysisOnlyPartitionEvidence, Applicability, ElaborationGapRepair, ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationCrossFreezeAuthorProof, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationTrace, ElaborationSessionRequest, ElaborationSessionResult, ElaborationChange, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, InheritedAuthoredParentScope, ReadonlySpecRepair, VerificationOwnershipProjection } from './elaboration-types.js'
 import { elaborationTargetBindings, projectVerificationTable, withoutVerificationTables, readonlyFactRepairPreservesTarget, targetHasCurrentChanges } from './elaboration-markdown.js'
 import { actualTreeDiff, isHostPrivatePath, verifyCandidate } from './candidate.js'
 import type { CandidateChanges } from './candidate.js'
@@ -34,6 +34,7 @@ export type PartitionCheckpoints = {
   load<T>(key: string): T | null
   historicalCoverage?(digest: string): HistoricalCoverageCheck
   loadCandidateReviewRepair?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, cache: GenerationReadCache): Promise<GenerationInput['reviewRepair'] | null>
+  loadCrossFreezeImplementationPlan?(key: string, input: ImplementationPlanBasis, marker?: ImplementationPlanInheritance): { native: ElaborationSessionResult; trace: ElaborationTrace; proof: ImplementationPlanInheritance } | null
   loadCrossFreezeBuilder?(key: string, plan: SyncPartitionPlan, input: GenerationInput, request: ElaborationSessionRequest, existing?: GenerationResult['inheritedBuilder']): ReturnType<NonNullable<GenerationOptions['loadBuilder']>>
   loadCompletedCandidateReview?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, builders: readonly ElaborationTrace[], current: Omit<GenerationResult, 'candidateFiles'> | undefined, cache: GenerationReadCache, specWritePaths: readonly string[]): Omit<GenerationResult, 'candidateFiles'> | null
   elaborationDraftTagged?(key: string, result: Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>): boolean
@@ -845,7 +846,20 @@ function localGeneration(input: GenerationInput, partition: SyncPartition, commo
 
 type LocalGeneration = { partition: SyncPartition; input: GenerationInput }
 export const IMPLEMENTATION_PLAN_SCHEMA: Record<string, unknown> = { type: 'object', additionalProperties: false, required: ['version', 'paths'], properties: { version: { type: 'string', enum: ['sync-implementation-plan-v1'] }, paths: { type: 'array', items: { type: 'string', minLength: 1 } } } }
-export type FileWriterPlan = { version: 'sync-file-writers-v1'; writers: { partitionId: string; paths: string[] }[]; traces: ElaborationTrace[] }
+export type ImplementationPlanBasis = {
+  request: Omit<ElaborationSessionRequest, 'signal'>
+  context: Record<string, unknown> & { partitionId: string; inputId: string; policy: GenerationInput['policy'] }
+  sourceTree: string
+  composedTree: string
+}
+export type ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1'; bindingRef: BlobRef; fromOperationId: string; fromAttemptId: string; resultRef: BlobRef }
+export type ImplementationPlanProposal = { paths: string[]; trace: ElaborationTrace; inheritedPlan?: ImplementationPlanInheritance }
+export type FileWriterPlan = {
+  version: 'sync-file-writers-v1'
+  writers: { partitionId: string; paths: string[] }[]
+  traces: ElaborationTrace[]
+  inheritedPlans?: { partitionId: string; resultRef: BlobRef }[]
+}
 
 export function implementationPlanningPartitions(partitions: readonly SyncPartition[], contracts: readonly Contract[], nodeChanges: GenerationInput['nodeChanges'] = []): string[] {
   return partitions.filter(partition => {
@@ -887,11 +901,11 @@ async function implementationFileWriters(input: GenerationInput, locals: readonl
     owner.set(path, local.partition.id)
   }
   const saved = checkpoints.load<FileWriterPlan>('file-writer-plan')
-  if (saved) return saved
+  if (saved && !saved.inheritedPlans?.length) return saved
   const needs = new Set(planningIds)
   const proposed = await mapSyncPartitions(locals.filter(local => needs.has(local.partition.id)), maxParallel, input.signal, async local => {
-    const key = `partition:${local.partition.id}:implementation-plan`, prior = checkpoints.load<{ paths: string[]; trace: ElaborationTrace }>(key)
-    if (prior) return { partitionId: local.partition.id, ...prior }
+    const key = `partition:${local.partition.id}:implementation-plan`, prior = checkpoints.load<ImplementationPlanProposal>(key)
+    if (prior && !prior.inheritedPlan) return { partitionId: local.partition.id, ...prior }
     const policy = options.implementationPolicy
     if (!policy) return reject('新功能分区缺少冻结的实现文件规划授权')
     const context = { partitionId: local.partition.id, inputId: input.snapshot.id, policy: input.policy, intent: local.input.intent, specs: local.input.elaboratedSpecs, contracts: local.input.contracts, facts: local.input.facts, files: [...local.input.files], authorizedWritePaths: policy.writePaths.filter(path => !path.startsWith('.spec/')), sourcePaths: policy.sourcePaths, readonlyTests: local.input.mandatoryTests, repairContext: input.repairContext }
@@ -900,9 +914,15 @@ async function implementationFileWriters(input: GenerationInput, locals: readonl
     if (input.signal?.aborted) throw Object.assign(new Error('文件规划已取消'), { code: 'cancelled' })
     const request: ElaborationSessionRequest = { root: input.root, base: worktree?.baseCommit ?? input.snapshot.headCommit, ...(worktree ? { worktree } : {}), requestKey: `${input.requestKey}:partition:${local.partition.id}:${purpose}`, purpose, inputDigest, prompt: worktree ? `${STAGE_READING_INSTRUCTIONS} 只读规划本区已审需求所需的精确源码/测试文件路径；只返回schema paths，不改文件、不新增业务或政策。只能选authorizedWritePaths内文件，readonlyTests不可改；不能选目录、通配符或其它区Spec。先读取现有实现并复用，确无变更则paths=[]。\n任务:\n${JSON.stringify({ ...generationBrief(local.input), partitionId: local.partition.id, authorizedWritePaths: policy.writePaths.filter(path => !path.startsWith('.spec/')), sourcePaths: policy.sourcePaths })}` : `只规划本区已批准需求所需的精确源码/测试文件路径，不返回正文、不新增业务、政策或Spec目标。新文件只能在authorizedWritePaths中；已有文件必须已在本区files完整读取，readonlyTests不可改。不能选目录、通配符或其它区的Spec；优先复用本区已有实现。若本区没有实现/测试变更可返回空paths。只返回schema JSON。\n冻结局部输入:\n${JSON.stringify(context)}`, schema: structuredClone(IMPLEMENTATION_PLAN_SCHEMA), timeoutMs: input.timeoutMs, signal: input.signal, model: input.model, effort: input.effort }
     const { signal: dispatchSignal, ...serializable } = request
-    await options.onDispatch?.({ ...structuredClone(serializable), signal: dispatchSignal })
+    const basis: ImplementationPlanBasis = { request: serializable, context, sourceTree: input.snapshot.immutableTree,
+      composedTree: input.composed?.tree ?? input.snapshot.immutableTree }
+    const inherited = worktree && !input.repairContext && !input.priorContext?.length
+      ? checkpoints.loadCrossFreezeImplementationPlan?.(key, basis, prior?.inheritedPlan) : null
+    if (prior?.inheritedPlan && !inherited)
+      throw Object.assign(new Error('已继承的文件规划缺少旧 Native 或精确任务原件'), { code: 'accepted_implementation_plan_binding' })
+    if (!inherited) await options.onDispatch?.({ ...structuredClone(serializable), signal: dispatchSignal })
     if (input.signal?.aborted) throw Object.assign(new Error('文件规划已取消'), { code: 'cancelled' })
-    const native = await options.runner(request)
+    const native = inherited?.native ?? await options.runner(request)
     if (input.signal?.aborted) throw Object.assign(new Error('文件规划结果已取消'), { code: 'cancelled' })
     const output = structuredClone(native.output)
     if (!native.sessionId || !native.threadId || !native.turnId || native.resultDigest !== contentHash(JSON.stringify(output)) || outputErrors(output, IMPLEMENTATION_PLAN_SCHEMA).length) reject('实现文件计划的schema/native身份/摘要不合法')
@@ -910,19 +930,30 @@ async function implementationFileWriters(input: GenerationInput, locals: readonl
     if (new Set(paths).size !== paths.length) reject('实现文件计划不能重复路径')
     for (const path of paths) {
       validateRepositoryPath(path)
-      if (path.startsWith('.spec/') || /[*?\[\]]/.test(path) || !within(path, policy.writePaths) || input.mandatoryTests.some(test => path === test.testPath) || input.manifest.entries.some(entry => entry.path.startsWith(`${path}/`)) || !input.nativeWorktree && input.manifest.entries.some(entry => entry.path === path) && !local.input.files.has(path)) reject(`实现文件计划越过本区完整读取或原授权: ${path}`)
+      if (isHostPrivatePath(path) || path.startsWith('.spec/') || /[*?\[\]]/.test(path) || !within(path, policy.writePaths) || input.mandatoryTests.some(test => path === test.testPath) || input.manifest.entries.some(entry => entry.path.startsWith(`${path}/`)) || !input.nativeWorktree && input.manifest.entries.some(entry => entry.path === path) && !local.input.files.has(path)) reject(`实现文件计划越过本区完整读取或原授权: ${path}`)
     }
-    const result = { paths: [...paths].sort(), trace: { purpose, sessionId: native.sessionId, threadId: native.threadId, turnId: native.turnId, resultDigest: native.resultDigest, inputDigest } }
-    checkpoints.save(key, result)
+    const result: ImplementationPlanProposal = { paths: [...paths].sort(),
+      trace: inherited?.trace ?? { purpose, sessionId: native.sessionId, threadId: native.threadId, turnId: native.turnId, resultDigest: native.resultDigest, inputDigest },
+      ...(inherited && { inheritedPlan: inherited.proof }) }
+    if (prior) {
+      if (JSON.stringify(prior) !== JSON.stringify(result)) throw Object.assign(new Error('继承文件规划变化'), { code: 'accepted_implementation_plan_binding' })
+    } else {
+      if (inherited) checkpoints.save(`${key}:input`, basis)
+      checkpoints.save(key, result)
+    }
     return { partitionId: local.partition.id, ...result }
   })
   for (const proposal of proposed) for (const path of proposal.paths) {
     if ([...owner].some(([owned, id]) => id !== proposal.partitionId && (within(path, [owned]) || within(owned, [path])))) throw Object.assign(new Error(`多个分区提出同一实现writer: ${path}; 请在原预算内规划互不重叠的对应模块文件`), { code: 'implementation_plan_conflict' })
     owner.set(path, proposal.partitionId)
   }
-  const result: FileWriterPlan = { version: 'sync-file-writers-v1', writers: proposed.map(({ partitionId, paths }) => ({ partitionId, paths })), traces: proposed.map(proposal => proposal.trace) }
-  checkpoints.save('file-writer-plan', result)
-  return result
+  const inheritedPlans = proposed.flatMap(({ partitionId, ...proposal }) => proposal.inheritedPlan ? [{ partitionId, resultRef: writeEvidence(commonDir, proposal) }] : [])
+  const result: FileWriterPlan = { version: 'sync-file-writers-v1', writers: proposed.map(({ partitionId, paths }) => ({ partitionId, paths })),
+    traces: proposed.map(proposal => proposal.trace), ...(inheritedPlans.length ? { inheritedPlans } : {}) }
+  if (saved && JSON.stringify(saved) !== JSON.stringify(result))
+    throw Object.assign(new Error('文件计划的继承原件集合变化'), { code: 'accepted_implementation_plan_binding' })
+  if (!saved) checkpoints.save('file-writer-plan', result)
+  return saved ?? result
 }
 
 /** 各区只构建结构化补丁，唯一写者/CAS核验后一次冻结，再按区及跨区边独审同一树。 */
