@@ -478,7 +478,11 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
           }
           verifyRequest(marker.authorRequestRef, 'elaboration_generate', 'edit')
           if (round.inheritedReview) {
-            if (saved.rounds.at(-1) !== round || !saved.reviewPassed || round.review?.inputDigest !== marker.oldInputDigest) fail('P1继承批准须保留原独审输入和真实结论')
+            const prior = read<Saved>(marker.oldResultRef), original = prior.rounds.at(-1)
+            if (saved.rounds.at(-1) !== round || !saved.reviewPassed || !prior.reviewPassed
+              || prior.partitionBinding?.partitionId !== marker.oldPartitionId || !original?.review || !round.review
+              || !isDeepStrictEqual(original.review, round.review) || !isDeepStrictEqual(original.reviewOutput, round.reviewOutput)
+              || !isDeepStrictEqual(original.traces[1], round.traces[1])) fail('P1继承批准须保留原独审输入和真实结论')
             verifyRequest(round.inheritedReview.requestRef, 'elaboration_review', 'read')
           }
         }

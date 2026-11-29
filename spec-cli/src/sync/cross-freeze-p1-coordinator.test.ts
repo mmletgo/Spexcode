@@ -36,11 +36,12 @@ const stopAfterCandidateReview = 'fixture reached P2 whole after independent rev
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-p2', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
+for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes', 'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-p2', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
   const candidateReview = mode === 'identical-visible-tree-p2'
   const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview
-  const reviewRules = mode === 'identical-visible-tree-review-rules'
+  const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
+  const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
   const missingOldReviewer = mode === 'identical-visible-tree-missing-old-reviewer'
   const oldApproved = mode !== 'old-unapproved', operatorChallenge = mode === 'operator-challenge'
   const formalImpactRetry = mode.startsWith('impact-format-formal-retry')
@@ -434,6 +435,43 @@ contract-schema: sync-v1
     assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
     assert.deepEqual(currentCalls(), expectedCalls)
     assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), approvedRef)
+    if (threeFreezes) {
+      const middle = active
+      git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical Git tree')
+      const thirdInput = await captureInputSnapshot(root, { committed: true })
+      assert.notEqual(thirdInput.headCommit, currentInput.headCommit)
+      assert.equal(thirdInput.immutableTree, oldInput.immutableTree)
+      reopen()
+      active = await admit(thirdInput, 'p1-third-initial')
+      if (reviewRules) {
+        const order = await runUntilP1()
+        assert.equal(order.status, 'recovery_required', JSON.stringify(order.failure))
+        reopen()
+      }
+      interruptAfter = localKey
+      const saved = await runUntilP1()
+      assert.equal(saved.status, 'recovery_required', JSON.stringify(saved.failure))
+      assert.deepEqual(currentCalls(), [])
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const thirdRef = stages(store.listAttempts(active.id)[0]).get(localKey)!
+      const third = read<ElaborationResult>(thirdRef), thirdRound = third.rounds.at(-1)!
+      assert.ok(thirdRound.inheritedReview)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldOperationId, middle.id)
+      assert.deepEqual(thirdRound.crossFreezeAuthor?.oldResultRef, approvedRef)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldAttemptId, oldAttempt.id)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldInputId, oldInput.id)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldInputDigest, original.inputDigest)
+      assert.deepEqual(thirdRound.draft, oldRound.draft)
+      assert.deepEqual(thirdRound.review, round.review)
+      assert.deepEqual(thirdRound.traces, round.traces)
+      interruptAfter = undefined
+      reopen()
+      const cold = await runUntilP1()
+      assert.equal(cold.failure?.message, stopBeforeGeneration, JSON.stringify(cold.failure))
+      assert.deepEqual(currentCalls(), [])
+      assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), thirdRef)
+      assert.deepEqual(read<ElaborationResult>(approvedRef), approved)
+    }
     if (parentInterface) {
       const whole = read<ElaborationResult>(stages(store.listAttempts(active.id)[0]).get('elaboration')!)
       assert.equal(whole.partitionSeal?.passed, true)

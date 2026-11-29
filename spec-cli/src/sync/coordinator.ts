@@ -2408,7 +2408,22 @@ function authenticateCrossFreezeP0Author(
   return false
 }
 
-function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource, partitionId: string) {
+type HistoricalP1Comparison = { p0: CodeBehaviorEvidence; authorDigest: string; reviewDigest: string }
+type HistoricalElaborationAuthor = {
+  old: SyncOperation; bound: SyncOperation; attempt: SyncAttempt; plan: SyncPartitionPlan
+  result: SavedElaboration; resultRef: BlobRef; draft: ElaborationDraft; trace: ElaborationTrace; receipt: unknown
+  reviewer?: ElaborationTrace; generation: NonNullable<ReturnType<typeof elaborationGenerationSource>>
+  generationInputDigest: string
+  comparison?: HistoricalP1Comparison
+}
+type IdenticalP1Author = ElaborationCrossFreezeAuthor & {
+  proof: Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>
+  approval: NonNullable<ElaborationCrossFreezeAuthor['approval']>
+  p0: CodeBehaviorEvidence
+  authorDigest: string
+}
+
+function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource, partitionId: string): HistoricalElaborationAuthor | null {
   const old = source.operation, commonDir = old.input.source.commonDir, key = `partition:${partitionId}:elaboration`
   for (const attempt of [...source.attempts].reverse()) {
     const index = readSyncCheckpointStageIndex(store, old, attempt)
@@ -2423,24 +2438,38 @@ function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource
     const { result, resultRef } = saved, round = result.rounds.at(-1)
     const partition = partitionStage<SyncPartitionPlan>(store, bound, attempt, 'partition-plan', selection, index)
     if (!partition || result.partitionBinding?.partitionId !== partitionId || result.partitionBinding.planDigest !== partition.result.digest
-      || result.phase === 'partitioned_final' || !result.structurePassed || !round?.candidate || !round.draft || round.crossFreezeAuthor || round.draft.sourceInputId !== old.input.id
+      || result.phase === 'partitioned_final' || !result.structurePassed || !round?.candidate || !round.draft
       || round.candidate.inputDigest !== result.inputDigest || round.candidateDigest !== result.candidateDigest
       || contentHash(JSON.stringify(round.candidate)) !== round.candidateDigest || round.review?.verdict === 'repair') return null
     const trace = round.traces.find(item => item.purpose === 'elaboration_generate')
-    const generation = trace && elaborationGenerationSource(store, bound, attempt, round, result)
-    if (!trace || !generation?.request || generation.owner.id !== old.id
+    const reviewer = round.traces.find(item => item.purpose === 'elaboration_review')
+    if (!trace) return null
+    const material = { old, bound, attempt, plan: partition.result, result, resultRef, draft: round.draft, trace, receipt: round.output, reviewer }
+    if (round.crossFreezeAuthor) {
+      if (round.crossFreezeAuthor.version !== 'elaboration-identical-author-v1' || !reviewer || !hasApprovedElaborationReview(result)
+        || round.traces.length !== 2
+        || canonical(result.changes) !== canonical(round.candidate.changes.map(change => ({ ...change, contentDigest: contentHash(change.source) })))) return null
+      const matched = authenticateIdenticalP1Generation(store, bound, attempt, result, round, round.crossFreezeAuthor)
+      if (!matched) return null
+      const { p0, authorDigest } = matched.material
+      const reviewDigest = round.inheritedReview ? matched.material.approval.reviewDigest
+        : historicalP1ReviewDigest(store, bound, attempt, result, round, reviewer, p0, round.draft)
+      if (!reviewDigest) return null
+      return { ...material, generation: matched.generation, generationInputDigest: round.crossFreezeAuthor.oldInputDigest,
+        comparison: { p0, authorDigest, reviewDigest } }
+    }
+    const generation = elaborationGenerationSource(store, bound, attempt, round, result)
+    if (round.draft.sourceInputId !== old.input.id || !generation?.request || generation.owner.id !== old.id
       || !source.attempts.some(item => item.id === generation.attempt.id)
       || generation.request.inputDigest !== elaborationNativeInputDigest(result.inputDigest, generation.request)
       || !authenticatedDraftResult(store, bound, generation.attempt, generation.key, trace.purpose, round.draft, readRecord)) return null
-    const reviewer = round.traces.find(item => item.purpose === 'elaboration_review')
     if (result.reviewPassed ? !reviewer || !authenticatedApprovedElaboration(store, bound, attempt, result, { allowDeferredImplementation: true })
       : !!round.review || !!round.reviewOutput || !result.failure) return null
-    return { old, bound, attempt, plan: partition.result, result, resultRef, draft: round.draft, trace, receipt: round.output, reviewer, generation }
+    return { ...material, generation, generationInputDigest: result.inputDigest }
   }
   return null
 }
 
-type HistoricalElaborationAuthor = NonNullable<ReturnType<typeof historicalElaborationAuthor>>
 type SavedCrossFreezeP1Impact = Omit<SavedCrossFreezeP0Impact, 'version'> & {
   version: 'cross-freeze-p1-impact-v1'
   composedDigest: string
@@ -2457,10 +2486,34 @@ function elaborationApprovalP0(store: SyncStore, operation: SyncOperation, attem
   return { ref: owner.analysisRef, analysis: owner.analysis }
 }
 
+function historicalP1ReviewDigest(
+  store: SyncStore, owner: SyncOperation, attempt: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
+  reviewer: ElaborationTrace, p0: CodeBehaviorEvidence, draft: ElaborationDraft,
+): string | null {
+  if (round.review?.verdict !== 'accept' || !result.candidateDigest
+    || canonical(round.review) !== canonical({ ...(round.reviewOutput as object), inputDigest: result.inputDigest, candidateDigest: result.candidateDigest })
+    || ELABORATION_BOUNDARIES.some(boundary => !round.review!.checkedBoundaries.includes(boundary))
+    || [...round.traces.slice(0, 1), ...p0.analysis.traces].some(trace => trace.sessionId === reviewer.sessionId || trace.threadId === reviewer.threadId)) return null
+  const reviewed = store.listAttempts(owner.id).find(item => item.number <= attempt.number && item.dispatchPlans.some(dispatch =>
+    dispatch.purpose === reviewer.purpose && canonical(dispatch.session) === canonical({ sessionId: reviewer.sessionId, threadId: reviewer.threadId, turnId: reviewer.turnId })))
+  const reviewDispatch = reviewed?.dispatchPlans.find(dispatch => dispatch.session?.sessionId === reviewer.sessionId)
+  const resource = reviewed && reviewDispatch && store.findResource(reviewed.id, reviewDispatch.key)
+  if (!reviewed || !resource) return null
+  const commonDir = owner.input.source.commonDir
+  const request = (JSON.parse(readEvidence(commonDir, resource.plan.planBlob).toString('utf8')) as NativeRunPlan).request
+  if (request.root !== owner.input.source.canonicalRoot || request.base !== request.worktree?.baseCommit
+    || request.worktree?.mode !== 'read' || request.frozenContext || !matchesAttemptNativeModel(owner, reviewed, request)
+    || !request.requestKey.startsWith(`sync:${reviewed.id}:elaborate:partition:${result.partitionBinding!.partitionId}:`)) return null
+  const native = completedNativeStageResult(store, owner, reviewed, request, reviewer, round.reviewOutput, result.candidateDigest, undefined, readRecord)
+  if (!native) return null
+  verifyStageResult(commonDir, request.worktree, native)
+  return elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, owner.input, result.partitionBinding!, p0, draft)
+}
+
 function identicalCrossFreezeP1Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, plan: SyncPartitionPlan, result: Pick<SavedElaboration, 'inputDigest' | 'partitionBinding'>,
   author: HistoricalElaborationAuthor, bindingRef: BlobRef, authorRequest: ElaborationApprovalRequest,
-): ElaborationCrossFreezeAuthor | null {
+): IdenticalP1Author | null {
   const old = author.result, oldBinding = old.partitionBinding!, binding = result.partitionBinding
   const sourceTree = operation.input.immutableTree, composedTree = attempt.composedInput?.tree
   const round = old.rounds.at(-1)!, reviewer = author.reviewer
@@ -2471,30 +2524,20 @@ function identicalCrossFreezeP1Author(
     || operation.policyDigest !== author.old.policyDigest || attempt.composedInput?.previousBaselinePairId !== author.attempt.composedInput?.previousBaselinePairId
     || canonical(currentBaseline) !== canonical(oldBaseline)) return null
   const { generation } = author
-  const commonDir = operation.input.source.commonDir, originalAuthor = generation.request!
-  const reviewed = store.listAttempts(author.old.id).find(item => item.number <= author.attempt.number && item.dispatchPlans.some(dispatch =>
-    dispatch.purpose === reviewer.purpose && canonical(dispatch.session) === canonical({ sessionId: reviewer.sessionId, threadId: reviewer.threadId, turnId: reviewer.turnId })))
-  const reviewDispatch = reviewed?.dispatchPlans.find(dispatch => dispatch.session?.sessionId === reviewer.sessionId)
-  const reviewResource = reviewed && reviewDispatch && store.findResource(reviewed.id, reviewDispatch.key)
-  if (!reviewed || !reviewResource || !store.findResource(generation.attempt.id, generation.key)) return null
-  const reviewRequest = (JSON.parse(readEvidence(commonDir, reviewResource.plan.planBlob).toString('utf8')) as NativeRunPlan).request
-  const nativeAuthor = completedNativeStageResult(store, author.bound, generation.attempt, originalAuthor, author.trace, round.output, '', undefined, readRecord)
-  const nativeReview = completedNativeStageResult(store, author.bound, reviewed, reviewRequest, reviewer, round.reviewOutput, old.candidateDigest!, undefined, readRecord)
-  if (!nativeAuthor || !nativeReview) return null
-  verifyStageResult(commonDir, reviewRequest.worktree!, nativeReview)
+  const commonDir = operation.input.source.commonDir
   readStageDraft(commonDir, author.draft, author.draft)
   const currentP0 = elaborationApprovalP0(store, operation, attempt, plan, binding)
-  const oldP0 = elaborationApprovalP0(store, author.bound, author.attempt, author.plan, oldBinding)
+  const oldP0 = author.comparison?.p0 ?? elaborationApprovalP0(store, author.bound, author.attempt, author.plan, oldBinding)
   if (!currentP0 || !oldP0 || behaviorApprovalCandidateDigest(currentP0.analysis) !== behaviorApprovalCandidateDigest(oldP0.analysis)
     || currentP0.analysis.crossFreezeAuthor?.version !== 'code-behavior-identical-author-v1'
     || currentP0.analysis.crossFreezeAuthor.oldOperationId !== author.old.id) return null
   const authorDigest = elaborationApprovalRequestDigest(commonDir, authorRequest, result.inputDigest, operation.input, binding, currentP0, author.draft)
-  const oldAuthorDigest = elaborationApprovalRequestDigest(commonDir, originalAuthor, old.inputDigest, author.old.input, oldBinding, oldP0, author.draft)
-  const reviewDigest = elaborationApprovalRequestDigest(commonDir, reviewRequest, old.inputDigest, author.old.input, oldBinding, oldP0, author.draft)
+  const oldAuthorDigest = author.comparison?.authorDigest ?? elaborationApprovalRequestDigest(commonDir, generation.request!, old.inputDigest, author.old.input, oldBinding, oldP0, author.draft)
+  const reviewDigest = author.comparison?.reviewDigest ?? historicalP1ReviewDigest(store, author.bound, author.attempt, old, round, reviewer, oldP0, author.draft)
   if (!authorDigest || oldAuthorDigest !== authorDigest || !reviewDigest) return null
-  return { draft: author.draft, trace: author.trace, receipt: author.receipt,
+  return { draft: author.draft, trace: author.trace, receipt: author.receipt, p0: currentP0, authorDigest,
     proof: { version: 'elaboration-identical-author-v1', oldOperationId: author.old.id, oldAttemptId: generation.attempt.id,
-      oldPartitionId: binding.partitionId, oldResultRef: author.resultRef, oldInputId: author.old.input.id, oldInputDigest: old.inputDigest,
+      oldPartitionId: binding.partitionId, oldResultRef: author.resultRef, oldInputId: generation.owner.input.id, oldInputDigest: author.generationInputDigest,
       oldAuthorRequestDigest: author.trace.inputDigest, bindingRef, authorRequestRef: writeEvidence(commonDir, authorRequest), sourceTree, composedTree },
     independentOf: [reviewer], approval: { candidate: elaborationApprovalCandidateDigest(round.candidate), reviewDigest,
       trace: reviewer, review: round.review, output: round.reviewOutput } }
@@ -2503,7 +2546,7 @@ function identicalCrossFreezeP1Author(
 function readIdenticalCrossFreezeP1Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, result: Pick<SavedElaboration, 'inputDigest' | 'partitionBinding'>,
   author: HistoricalElaborationAuthor, marker: Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>,
-): ElaborationCrossFreezeAuthor | null {
+): IdenticalP1Author | null {
   const plan = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result
   if (!plan) return null
   const request = JSON.parse(readEvidence(operation.input.source.commonDir, marker.authorRequestRef).toString('utf8')) as ElaborationApprovalRequest
@@ -2559,9 +2602,7 @@ function readCrossFreezeP1Impact(
   return { verdict: evidence.verdict, author: crossFreezeP1Author(author, evidence, sourceRef, local.resultRef) }
 }
 
-function authenticateCrossFreezeP1Generation(
-  store: SyncStore, operation: SyncOperation, owner: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
-): HistoricalElaborationAuthor['generation'] | null {
+function crossFreezeP1RoundSource(store: SyncStore, operation: SyncOperation, result: SavedElaboration, round: ElaborationResult['rounds'][number]) {
   const marker = round.crossFreezeAuthor!
   if (result.partitionBinding?.partitionId !== marker.oldPartitionId || !round.draft) return null
   const locked = findLockedCrossFreezeSource(store, operation, marker.bindingRef)
@@ -2569,26 +2610,41 @@ function authenticateCrossFreezeP1Generation(
   const author = historicalElaborationAuthor(store, locked.selected.source, marker.oldPartitionId)
   if (!author || canonical(round.draft) !== canonical(author.draft) || canonical(round.output) !== canonical(author.receipt)
     || canonical(round.traces[0]) !== canonical(author.trace)) return null
-  if (marker.version === 'elaboration-identical-author-v1') {
-    const original = readIdenticalCrossFreezeP1Author(store, operation, owner, result, author, marker)
-    if (!original) return null
-    const currentReviewer = round.traces.find(trace => trace.purpose === 'elaboration_review')
-    if (!round.inheritedReview) return !currentReviewer || original.independentOf.every(trace =>
-      trace.sessionId !== currentReviewer.sessionId && trace.threadId !== currentReviewer.threadId) ? author.generation : null
-    const commonDir = operation.input.source.commonDir
-    const plan = partitionStage<SyncPartitionPlan>(store, operation, owner, 'partition-plan')!.result
-    const localP0 = elaborationApprovalP0(store, operation, owner, plan, result.partitionBinding!)
-    const request = JSON.parse(readEvidence(commonDir, round.inheritedReview.requestRef).toString('utf8')) as ElaborationApprovalRequest
-    return localP0 && round.candidate && original.approval!.candidate === elaborationApprovalCandidateDigest(round.candidate)
-      && canonical(original.approval!.trace) === canonical(currentReviewer) && canonical(original.approval!.review) === canonical(round.review)
-      && canonical(original.approval!.output) === canonical(round.reviewOutput)
-      && original.approval!.reviewDigest === elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, operation.input, result.partitionBinding!, localP0, author.draft)
-      ? author.generation : null
-  }
-  if (!locked.selected.source.legacyImpactEligible) return null
+  return { locked, author }
+}
+
+function authenticateIdenticalP1Generation(
+  store: SyncStore, operation: SyncOperation, owner: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
+  marker: IdenticalP1Author['proof'],
+): { generation: HistoricalElaborationAuthor['generation']; material: IdenticalP1Author } | null {
+  const source = crossFreezeP1RoundSource(store, operation, result, round)
+  if (!source) return null
+  const { author } = source
+  const material = readIdenticalCrossFreezeP1Author(store, operation, owner, result, author, marker)
+  if (!material || !round.candidate || material.approval.candidate !== elaborationApprovalCandidateDigest(round.candidate)) return null
+  const currentReviewer = round.traces.find(trace => trace.purpose === 'elaboration_review')
+  const verified = { generation: author.generation, material }
+  if (!round.inheritedReview) return !currentReviewer || material.independentOf.every(trace =>
+    trace.sessionId !== currentReviewer.sessionId && trace.threadId !== currentReviewer.threadId) ? verified : null
+  const commonDir = operation.input.source.commonDir
+  const request = JSON.parse(readEvidence(commonDir, round.inheritedReview.requestRef).toString('utf8')) as ElaborationApprovalRequest
+  return canonical(material.approval.trace) === canonical(currentReviewer) && canonical(material.approval.review) === canonical(round.review)
+    && canonical(material.approval.output) === canonical(round.reviewOutput)
+    && material.approval.reviewDigest === elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, operation.input, result.partitionBinding!, material.p0, author.draft)
+    ? verified : null
+}
+
+function authenticateCrossFreezeP1Generation(
+  store: SyncStore, operation: SyncOperation, owner: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
+): HistoricalElaborationAuthor['generation'] | null {
+  const marker = round.crossFreezeAuthor!
+  if (marker.version === 'elaboration-identical-author-v1') return authenticateIdenticalP1Generation(store, operation, owner, result, round, marker)?.generation ?? null
+  const source = crossFreezeP1RoundSource(store, operation, result, round)
+  if (!source?.locked.selected.source.legacyImpactEligible || source.author.comparison) return null
+  const { locked, author } = source
   const key = `partition:${marker.oldPartitionId}:elaboration`
-  for (const { owner: source, prior } of crossFreezeImpactHistory(store, operation, owner, locked.owner)) {
-    const review = readCrossFreezeP1Impact(store, source, prior, key, result.inputDigest, locked.selected, author)
+  for (const { owner: original, prior } of crossFreezeImpactHistory(store, operation, owner, locked.owner)) {
+    const review = readCrossFreezeP1Impact(store, original, prior, key, result.inputDigest, locked.selected, author)
     if (review?.verdict !== 'reuse' || canonical(review.author.proof) !== canonical(marker)) continue
     const currentReviewer = round.traces.find(trace => trace.purpose === 'elaboration_review')
     if (currentReviewer && review.author.independentOf.some(trace => trace.sessionId === currentReviewer.sessionId || trace.threadId === currentReviewer.threadId)) return null
@@ -4737,7 +4793,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest())
           if (identical) return identical
         }
-        if (!selected.source.legacyImpactEligible || input.phase) return null
+        if (!selected.source.legacyImpactEligible || input.phase || author.comparison) return null
         const commonDir = operation.input.source.commonDir, { tree } = input.worktree
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
