@@ -11256,7 +11256,7 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-test('P1全局seal返修承接已递延实现的原独审', async t => {
+for (const closedRejection of [false, true]) test(`P1全局seal返修承接已递延实现的原独审${closedRejection ? '，越过已结算零派发拒绝' : ''}`, async t => {
   const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
   const verificationOnly = (source: string) => source.split('## expanded spec')[0] + '## expanded spec\n\n### VERIFY\n' + source.split('### VERIFY\n')[1].split('\n\n当前')[0] + '\n'
@@ -11271,7 +11271,7 @@ test('P1全局seal返修承接已递延实现的原独审', async t => {
     const [testPath, testId] = accepted.test.split('#')
     return { verificationId: accepted.command, testPath, testId }
   })
-  const f = await fixture(t, { maxAttempts: 2, maxCalls: 16, maxRepairs: 1, timeoutMs: 120_000 }, false, verificationOnly(original), 'project', original, {
+  const f = await fixture(t, { maxAttempts: closedRejection ? 3 : 2, maxCalls: 16, maxRepairs: 2, timeoutMs: 120_000 }, false, verificationOnly(original), 'project', original, {
     version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', sourcePaths: ['src'], verifications, mandatoryTests,
     targets: [{ nodeId: 'export-contract', path: contractPath }, { nodeId: 'import-contract', path: importPath }],
     executionScope: { paths: [contractPath, importPath, 'src/export.js', importSource], contractIds: [], flowIds: [] },
@@ -11283,7 +11283,7 @@ test('P1全局seal返修承接已递延实现的原独审', async t => {
   const commonDir = f.input.source.commonDir, records = new Map<string, NativeRunRecord>()
   const calls: { attempt: number; owner: string; purpose: string }[] = []
   const load = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString()) as ElaborationResult
-  let failedSeal: ElaborationResult | undefined, sealRef: BlobRef | undefined, affectedDraft: ElaborationDraft | undefined
+  let failedSeal: ElaborationResult | undefined, sealRef: BlobRef | undefined, affectedDraft: ElaborationDraft | undefined, initialReviewer: string | undefined
   f.options.runner = async request => {
     if (!request.purpose.startsWith('elaboration_') && !request.purpose.startsWith('code_behavior_')) throw Object.assign(new Error('fixture在严格P1封口后停止'), { code: 'unsupported' })
     const operation = f.store.readOperation(f.operation.id), attempt = f.store.readAttempt(operation.currentAttemptId!)
@@ -11335,12 +11335,36 @@ test('P1全局seal返修承接已递延实现的原独审', async t => {
     if (failure.code === 'partition_final_seal_failed' && !sealRef) {
       sealRef = stageRef(f.store.readAttempt(fence.attemptId), 'elaboration')
       failedSeal = load(sealRef)
-      affectedDraft = failedSeal.partitionEvidence!.map(item => load(item.resultRef)).find(local => local.changes.some(change => change.path === importPath))!.rounds.at(-1)!.draft
+      const round = failedSeal.partitionEvidence!.map(item => load(item.resultRef)).find(local => local.changes.some(change => change.path === importPath))!.rounds.at(-1)!
+      affectedDraft = round.draft
+      initialReviewer = round.traces.find(trace => trace.purpose === 'elaboration_review')!.sessionId
     }
     return recordFailure(fence, failure, continueRepair)
   }
-  const result = await runSyncOperation(f.store, f.operation.id, f.options)
-  const [initial, resumed] = f.store.listAttempts(f.operation.id)
+  const findResource = f.store.findResource.bind(f.store)
+  if (closedRejection) f.store.findResource = (attemptId, key) => {
+    const resource = findResource(attemptId, key)
+    if (!initialReviewer || !resource) return resource
+    const requested = f.store.readAttempt(attemptId), active = f.store.readOperation(f.operation.id)
+    if (f.store.readAttempt(active.currentAttemptId!).number !== 2 || requested.number !== 1
+      || !requested.dispatchPlans.some(dispatch => dispatch.key === key && dispatch.session?.sessionId === initialReviewer)) return resource
+    const original = JSON.parse(readEvidence(commonDir, resource.checkpointRef).toString()) as NativeRunCheckpoint
+    return { ...resource, checkpointRef: writeEvidence(commonDir, { ...original, result: { ...original.result!, resultDigest: 'invalid-review-digest' } }) }
+  }
+  let result = await runSyncOperation(f.store, f.operation.id, f.options)
+  let rejected: SyncAttempt | undefined
+  if (closedRejection) {
+    assert.equal(result.failure?.code, 'partition_final_seal_binding')
+    rejected = f.store.readAttempt(result.operation.currentAttemptId!)
+    assert.equal(rejected.status, 'failed')
+    assert.deepEqual(rejected.dispatchPlans, [])
+    assert.deepEqual(f.store.listResources(rejected.id), [])
+    f.store.findResource = findResource
+    f.store.requestControl(f.operation.id, 'pause'); f.store.requestControl(f.operation.id, 'run')
+    result = await runSyncOperation(f.store, f.operation.id, f.options)
+    assert.deepEqual(f.store.readAttempt(rejected.id), { ...rejected, status: 'superseded' })
+  }
+  const attempts = f.store.listAttempts(f.operation.id), initial = attempts[0], resumed = attempts.at(-1)!
   assert.equal(initial.failure?.code, 'partition_final_seal_failed', JSON.stringify({ failure: initial.failure, calls, findings: load(stageRef(initial, 'elaboration')).rounds.flatMap(round => round.findings).filter(finding => finding.severity === 'error').slice(0, 8) }))
   assert.equal(failedSeal?.partitionSeal?.passed, false)
   assert.deepEqual(failedSeal!.partitionSeal!.findings.filter(finding => finding.severity === 'error').map(({ code, path, itemId }) => ({ code, path, itemId })), [{ code: 'duplicate-id', path: importPath, itemId: duplicateId }])
@@ -11350,7 +11374,8 @@ test('P1全局seal返修承接已递延实现的原独审', async t => {
   assert.equal(priorRound.review!.verdict, 'repair')
   assert.deepEqual(priorRound.review!.findings.map(finding => finding.code), ['implementation-review'])
   assert.equal(hasApprovedElaborationReview(prior), true)
-  assert.deepEqual(calls.filter(call => call.attempt > 1), [{ attempt: 2, owner: 'import-contract', purpose: 'elaboration_generate' }, { attempt: 2, owner: 'import-contract', purpose: 'elaboration_review' }], JSON.stringify(resumed?.failure))
+  const retry = closedRejection ? 3 : 2
+  assert.deepEqual(calls.filter(call => call.attempt > 1), [{ attempt: retry, owner: 'import-contract', purpose: 'elaboration_generate' }, { attempt: retry, owner: 'import-contract', purpose: 'elaboration_review' }], JSON.stringify(resumed.failure))
   assert.equal(result.failure?.message, 'fixture在严格P1封口后停止', JSON.stringify(result.failure))
   const final = load(stageRef(resumed, 'elaboration'))
   assert.equal(final.partitionSeal?.passed, true)

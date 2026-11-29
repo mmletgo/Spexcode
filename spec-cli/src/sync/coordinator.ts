@@ -4439,17 +4439,26 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const current = store.listAttempts(operation.id).filter(item => item.number < attempt!.number).reverse().map(prior => ({ owner: operation, prior }))
         const ancestors = operation.retryOf ? retryDraftSources(store, operation, attempt!.number).filter(({ owner }) => owner.id !== operation.id) : []
         const suffix = ':elaboration:readonly-repair-provenance'
+        const preflightStages = new Set(['partition-plan', 'partition-budget', 'analysis-provenance', 'analysis', 'elaboration-draft-protocol'])
         const interrupted: { owner: SyncOperation; prior: SyncAttempt; checkpoints: SyncCheckpointStageView; anchors: SyncCheckpointStageView['json'] }[] = []
         for (const { owner, prior } of [...current, ...ancestors]) {
           await yieldToControl()
           assertMaterialFence()
           const crossOperation = owner.id !== operation.id, repairable = prior.failure?.kind === 'repairable' || prior.status === 'superseded' && !prior.failure
           if (!['failed', 'superseded', 'settled'].includes(prior.status) || crossOperation && !settledApprovalSource(store, owner)) return null
-          if (!repairable && !crossOperation) return null
+          const rejectedBeforeDispatch = !crossOperation && prior.status !== 'settled' && prior.failure?.kind === 'unsupported'
+            && prior.failure.code === 'partition_final_seal_binding' && !prior.failure.evidenceRefs.length
+            && !prior.dispatchPlans.length && prior.currentSession === null && prior.candidate === null && prior.verification === null && prior.publicationBase === undefined
+          if (!repairable && !crossOperation && !rejectedBeforeDispatch) return null
           if (prior.status === 'superseded' && !prior.failure && !prior.checkpointRefs.length && !prior.dispatchPlans.length && prior.composedInput === null && prior.candidate === null && prior.verification === null && prior.currentSession === null && prior.publicationBase === undefined && prior.baselineSelectionDigest === operation.baselineSelection?.digest) continue
           const checkpoints = historyCheckpoints(owner, prior)
           const plan = partitionStage<SyncPartitionPlan>(store, owner, prior, 'partition-plan', undefined, checkpoints)
           if (!plan || canonical(plan.result) !== canonical(partitions) || !priorElaborationInputMatches(prior, { planDigest: partitions.digest, partitionId: '', ...(analysis ? { analysisRef: analysis.ref } : {}) }, owner, checkpoints)) return null
+          if (rejectedBeforeDispatch) {
+            if (checkpoints.json.length !== prior.checkpointRefs.length || checkpoints.json.some(({ value }) => !preflightStages.has((value as Stage).stage))
+              || store.listResources(prior.id).length || store.listJournals(owner.id).some(journal => journal.attemptId === prior.id)) return null
+            continue
+          }
           const source = partitionStage<SavedElaboration>(store, owner, prior, 'elaboration', undefined, checkpoints)
           if (source?.result.structurePassed && source.result.reviewPassed && !source.result.failure) return null
           if (!source || source.result.failure?.code !== 'partition_final_seal_failed') {
