@@ -45,8 +45,9 @@ a missing, unreadable, or non-file target is refused before the list changes. `l
 and marks a target that has since disappeared or become unreadable as invalid rather than printing it like a
 working handoff; `retract` removes that exact resolved path. The spelling follows the shared CLI vocabulary: `add` appends a record, `ls` reads a
 collection, `get` reads one record's bytes, and `retract` withdraws the author's published record. The two writers
-operate only on the calling agent's session, so an agent needs only its artifact path to publish it. The two
-readers take any session: without a selector `ls` reads the caller's own list; with one, a parent reads the list
+operate only on the calling agent's session, so an agent needs only its artifact path to publish it. Both
+writers wait within the shared [[record-lock]] deadline and change the list only after acquiring the session lock.
+The two readers take any session: without a selector `ls` reads the caller's own list; with one, a parent reads the list
 its child handed over, and `get <SEL> <name>` resolves a `[[file:<name>]]` tail (or a whole path) against that list
 by the same `/`-bounded-tail rule the dashboard uses, refusing an ambiguous or unknown name rather than guessing,
 and writes the bytes to stdout or `-o`. A local read never needs a backend: the list is the store file and the

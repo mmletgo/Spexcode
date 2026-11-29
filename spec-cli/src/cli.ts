@@ -1102,18 +1102,18 @@ if (cmd === 'serve') {
       }
     } else if (verb === 'add' || verb === 'retract') {
       if (rest.length !== 1 || flag('ssh') !== undefined || outPath !== undefined) usage()
-      const { withSessionRecordLockSync } = await import('./session-record.js')
+      const { withRecordLock } = await import('./session-record.js')
       const id = await ownFileSession()
       if (!id) {
         console.error('spex session files: no governed or adopted caller session — run this from the agent session that produced the file')
         process.exit(2)
       }
       if (verb === 'add') {
-        const result = files.addSessionFile(id, rest[0], withSessionRecordLockSync)
+        const result = await files.addSessionFile(id, rest[0], withRecordLock)
         console.log(result.added ? `posted ${result.path}` : `already posted ${result.path}`)
         console.log(`point at it as ${result.reference}`)
       } else {
-        const result = files.retractSessionFile(id, rest[0], withSessionRecordLockSync)
+        const result = await files.retractSessionFile(id, rest[0], withRecordLock)
         if (!result.removed) { console.error(`spex session files retract: path is not posted: ${result.path}`); process.exit(2) }
         console.log(`retracted ${result.path}`)
       }
