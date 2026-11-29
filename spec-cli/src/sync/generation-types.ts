@@ -12,6 +12,7 @@ export type GenerationInput = {
   nativeWorktree?: boolean
   specOnlyAuthorGuidance?: 'spec-only-v1'
   mappingRepairCandidate?: string
+  semanticRepairCandidate?: string
   /** 分区继承同一个已审全局Spec overlay，不把局部投影当整棵输入。 */
   stageTree?: string
   requestKey: string
@@ -111,6 +112,7 @@ export type GenerationResult = {
   inheritedBuilder?: GenerationBuilderInheritance
   inheritedBuilders?: { partitionId: string; resultRef: BlobRef }[]
   mappingRepair?: CandidateMappingRepairSource
+  semanticRepair?: CandidateSemanticRepairSource
   partitionEvidence?: { partitionId: string; candidateDigest: string; review: GenerationReview; traces: ElaborationTrace[]; inheritedReview?: CandidateReviewInheritance }[]
   output: unknown
   reviewOutput: unknown
@@ -145,6 +147,9 @@ export type CandidateMappingRepairSource = {
   fromAttemptId: string
   generationRef: BlobRef
 }
+
+export type CandidateSemanticRepairSource = Omit<CandidateMappingRepairSource, 'version'> & { version: 'candidate-semantic-repair-v1' }
+export type RetainedCandidateRepairSource = CandidateMappingRepairSource | CandidateSemanticRepairSource
 
 export type GenerationBuilderMaterial = {
   proof: GenerationBuilderInheritance

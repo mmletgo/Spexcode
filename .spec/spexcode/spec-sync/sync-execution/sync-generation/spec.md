@@ -78,6 +78,8 @@ Native 构建收到仅 Spec 作者指导时，明确本区只可维护必要且�
 
 [[sync-partition-execution]] 的治理映射返修作者从已认证的原 Git 候选继续，以同区 typed V1 发现为本次修复输入。实际提交仅为新增治理映射。旧 P1 独审原件继续保留，原已审正文及源码已由 Git seed 提供，程序从真实提交取得映射差量，原候选装配内容不会在本轮重复生成。
 
+[[sync-partition-execution]] 的源码语义返修作者从通过 V1 的真实 Git 候选继续。请求只包含本区已认证的 V2 源码诊断及精确写范围。实际普通 Git 提交只修改指定源码，Spec、治理映射、测试与 oracle 保留 seed 字节。
+
 冻结正文按唯一 Git blob OID 批读并核验，再依原 manifest 顺序恢复各路径的完整 UTF-8 文本；二进制、链接及私有路径边界不变。Native 请求直接构造实际发送的工作树任务，不先生成随后丢弃的旧内联正文或中间 seed；最终 prompt、schema、完整输入摘要及冷重建请求保持逐字相同，非 Native 仍收到原完整投影。
 
 P2最终独审可在一次候选阶段或冷态认证批次中复用snapshot、composed、历史快照和candidate的已验证树条目，以及按仓库和Git OID索引的已验证正文。每次仍重建当前路径和文件模式投影，逐次核完整manifest、CAS、输入身份、实际差量/范围、提供正文的逐字一致性及各组Native原件。共享字节不重复解码，新OID首次使用仍批读并验证。缓存不进入GenerationInput、请求摘要、检查点或Native资格；新阶段和冷恢复从空缓存开始。
