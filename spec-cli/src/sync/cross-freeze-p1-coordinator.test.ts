@@ -40,7 +40,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
   'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
   'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
-  'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning',
+  'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -48,8 +48,8 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const identical = mode.startsWith('identical-visible-tree')
   const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
   const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
-  const builderThreeFreezes = mode === 'identical-visible-tree-p2-builder-three-freezes'
-  const plannedBuilder = mode === 'identical-visible-tree-p2-builder-planning'
+  const builderThreeFreezes = reuseBuilder && mode.endsWith('three-freezes')
+  const plannedBuilder = mode.startsWith('identical-visible-tree-p2-builder-planning')
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
@@ -466,6 +466,15 @@ contract-schema: sync-v1
       assert.equal(builder.inheritedBuilder?.fromOperationId, middle.id)
       assert.deepEqual(builder.inheritedBuilder?.resultRef, carried.inheritedBuilders![0].resultRef)
       assert.deepEqual(last.partitionEvidence?.map(item => item.inheritedReview?.fromOperationId), oldEvidence.map(() => middle.id))
+      if (plannedBuilder) {
+        const plan = read<import('./partition-execution.js').FileWriterPlan>(last.fileWriterPlanRef!)
+        const previousPlan = read<import('./partition-execution.js').FileWriterPlan>(carried.fileWriterPlanRef!)
+        assert.equal(plan.inheritedPlans?.length, 1)
+        assert.deepEqual(plan.traces, previousPlan.traces)
+        const local = read<import('./partition-execution.js').ImplementationPlanProposal>(plan.inheritedPlans![0].resultRef)
+        assert.equal(local.inheritedPlan?.fromOperationId, middle.id)
+        assert.deepEqual(local.inheritedPlan?.resultRef, previousPlan.inheritedPlans![0].resultRef)
+      }
       return
     }
     if (builderReviewOnly || plannedBuilder) {

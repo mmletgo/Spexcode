@@ -1152,25 +1152,37 @@ function inheritedImplementationPlan(
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const prompt = request.prompt.split('\n任务:\n')
-  if (old.policyDigest !== operation.policyDigest || old.input.immutableTree !== basis.sourceTree || prompt.length !== 2
+  if (old.input.immutableTree !== basis.sourceTree || prompt.length !== 2
     || objectGit(commonDir, ['rev-list', '--parents', '-n', '1', request.worktree.baseCommit]).toString().trim() !== `${request.worktree.baseCommit} ${operation.input.headCommit}`
     || objectGit(commonDir, ['rev-parse', `${request.worktree.baseCommit}^{tree}`]).toString().trim() !== request.worktree.tree) return null
   const task = JSON.parse(prompt[1]) as Record<string, unknown>
   if (task.inputId !== operation.input.id || task.partitionId !== context.partitionId || key !== `partition:${context.partitionId}:implementation-plan`) return null
   const expectedPrompt = [prompt[0], JSON.stringify({ ...task, inputId: old.input.id })].join('\n任务:\n')
-  const oldContext = { ...context, inputId: old.input.id }
+  const oldContext = { ...context, inputId: old.input.id, policy: { ...context.policy, digest: old.policyDigest } }
   for (const prior of [...locked.source.attempts].reverse()) {
     const checkpoints = readSyncCheckpointStageIndex(store, old, prior)
     const candidate = stage<SavedGeneration>(store, old, prior, 'generation', 'automatic', checkpoints)
     const proposal = stage<ImplementationPlanProposal>(store, old, prior, key, 'automatic', checkpoints)
     if (!candidate?.candidateValidated || !candidate.reviewPassed || !candidate.candidate || !candidate.fileWriterPlanRef
-      || !proposal || proposal.inheritedPlan || prior.composedInput?.tree !== basis.composedTree) continue
+      || !proposal || prior.composedInput?.tree !== basis.composedTree) continue
     const writerPlan = JSON.parse(readEvidence(commonDir, candidate.fileWriterPlanRef).toString()) as FileWriterPlan
     const index = writerPlan.writers.findIndex(writer => writer.partitionId === context.partitionId)
     if (index < 0 || writerPlan.writers.filter(writer => writer.partitionId === context.partitionId).length !== 1
       || canonical(proposal.paths) !== canonical(writerPlan.writers[index].paths)
       || canonical(proposal.trace) !== canonical(writerPlan.traces[index])) return null
     const nativeKey = `sync:${prior.id}:generation:partition:${context.partitionId}:implementation_plan`
+    const proof: ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1', bindingRef: locked.bindingRef,
+      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: writeEvidence(commonDir, proposal) }
+    if (marker && canonical(marker) !== canonical(proof)) return null
+    if (proposal.inheritedPlan) {
+      const previous = stage<ImplementationPlanBasis>(store, old, prior, `${key}:input`, 'automatic', checkpoints)
+      if (!previous || previous.request.requestKey !== nativeKey || previous.request.prompt !== expectedPrompt
+        || canonical(previous.request.schema) !== canonical(request.schema) || previous.request.worktree?.tree !== request.worktree.tree
+        || previous.sourceTree !== basis.sourceTree || previous.composedTree !== basis.composedTree || canonical(previous.context) !== canonical(oldContext)
+        || !writerPlan.inheritedPlans?.some(item => item.partitionId === context.partitionId && item.resultRef.sha256 === proof.resultRef.sha256)) return null
+      const original = inheritedImplementationPlan(store, old, key, previous, proposal.inheritedPlan)
+      return original && canonical(original.trace) === canonical(proposal.trace) ? { ...original, proof } : null
+    }
     const resource = store.findResource(prior.id, nativeKey)
     if (!resource) return null
     const native = JSON.parse(readEvidence(commonDir, resource.plan.planBlob).toString()) as NativeRunPlan
@@ -1188,9 +1200,7 @@ function inheritedImplementationPlan(
     const result = completedNativeStageResult(store, old, prior, { ...native.request, effort: 'high' }, proposal.trace, output, candidate.candidate.digest, undefined, readRecord)
     if (!result) return null
     verifyStageResult(commonDir, worktree, result)
-    const proof: ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1', bindingRef: locked.bindingRef,
-      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: writeEvidence(commonDir, proposal) }
-    return marker && canonical(marker) !== canonical(proof) ? null : { native: result, trace: proposal.trace, proof }
+    return { native: result, trace: proposal.trace, proof }
   }
   return null
 }
