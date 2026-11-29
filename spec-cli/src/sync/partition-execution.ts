@@ -34,7 +34,7 @@ export type PartitionCheckpoints = {
   load<T>(key: string): T | null
   historicalCoverage?(digest: string): HistoricalCoverageCheck
   loadCandidateReviewRepair?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, cache: GenerationReadCache): Promise<GenerationInput['reviewRepair'] | null>
-  loadCompletedCandidateReview?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, builders: readonly ElaborationTrace[], current: Omit<GenerationResult, 'candidateFiles'> | undefined, cache: GenerationReadCache): Omit<GenerationResult, 'candidateFiles'> | null
+  loadCompletedCandidateReview?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, builders: readonly ElaborationTrace[], current: Omit<GenerationResult, 'candidateFiles'> | undefined, cache: GenerationReadCache, specWritePaths: readonly string[]): Omit<GenerationResult, 'candidateFiles'> | null
   elaborationDraftTagged?(key: string, result: Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>): boolean
   loadBehaviorDraftMaterial?(key: string, planDigest: string, purpose: string, schemaDigest: string, inputDigest: string, request: CodeBehaviorMaterialRequest, existingDraft?: ElaborationDraft): ElaborationDraftMaterial | null | Promise<ElaborationDraftMaterial | null>
   loadCrossFreezeBehaviorAuthor?(key: string, plan: SyncPartitionPlan, partition: SyncPartition, inputDigest: string, binding: CodeBehaviorApprovalBinding, existing?: CodeBehaviorAnalysis['crossFreezeAuthor']): ReturnType<NonNullable<CodeBehaviorCheckpoints['loadCrossFreezeAuthor']>>
@@ -1002,10 +1002,10 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     const reviewInput = repair ? { ...baseInput, reviewRepair: repair } : baseInput
     if (saved) {
       if (JSON.stringify(saved.candidate) !== JSON.stringify(candidate)) reject('分区独审绑定了另一候选')
-      const current = saved.review ? checkpoints.loadCompletedCandidateReview?.(key, plan, reviewInput, candidate, settledReviewTraces, saved, reviewCache) ?? saved : saved
+      const current = saved.review ? checkpoints.loadCompletedCandidateReview?.(key, plan, reviewInput, candidate, settledReviewTraces, saved, reviewCache, dispatch.specWritePaths) ?? saved : saved
       settledReviewTraces.push(...current.traces); return { result: current }
     }
-    const completed = checkpoints.loadCompletedCandidateReview?.(key, plan, reviewInput, candidate, settledReviewTraces, undefined, reviewCache)
+    const completed = checkpoints.loadCompletedCandidateReview?.(key, plan, reviewInput, candidate, settledReviewTraces, undefined, reviewCache, dispatch.specWritePaths)
     if (completed) { settledReviewTraces.push(...completed.traces); return { result: completed } }
     checkpoints.save(`${key}:input`, freezeGenerationInput(reviewInput).inputEvidence)
     return { key, input: reviewInput }
@@ -1013,14 +1013,15 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   const checked = await mapSyncPartitions(preparedReviews, maxParallel, input.signal, async review => {
     if (review.result) return review.result
     const result = await runGeneration(review.input, { ...options, beforeFreezeCandidate: undefined, reviewCandidate: candidate, reviewSpecWritePaths: dispatch.specWritePaths, builderTraces: builders, validateCandidate: async () => validationFindings }, reviewCache)
-    const { candidateFiles: _files, ...compact } = result
+    const { candidateFiles: _files, ...compact } = { ...result, p2SpecWritePaths: dispatch.specWritePaths }
     checkpoints.save(review.key, compact)
     return compact
   })
   if (!checked.length) reject('最终候选缺少分区独审覆盖')
   base.traces = [...builders, ...checked.flatMap(result => result.traces)]
   independentTraces(base.traces)
-  base.partitionEvidence = checked.flatMap((result, index) => result.review ? [{ partitionId: reviews[index].id, candidateDigest: candidate.digest, review: result.review, traces: result.traces }] : [])
+  base.partitionEvidence = checked.flatMap((result, index) => result.review ? [{ partitionId: reviews[index].id, candidateDigest: candidate.digest, review: result.review, traces: result.traces,
+    ...(result.inheritedReview ? { inheritedReview: result.inheritedReview } : {}) }] : [])
   const rejected = primaryPartitionFailure(checked.filter(result => !result.reviewPassed), true)
   if (rejected) return { ...base, status: rejected.status, failure: rejected.failure, review: rejected.review }
   const checkedIds = unique(checked.flatMap(result => result.review!.checkedIds))

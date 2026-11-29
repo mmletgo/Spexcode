@@ -100,11 +100,13 @@ export type GenerationResult = {
   /** 仅本地使用的完整候选文本，不序列化进 store/外发 JSON。 */
   candidateFiles: ReadonlyMap<string, string> | null
   fileWriterPlanRef?: import('./operation-types.js').BlobRef
+  p2SpecWritePaths?: string[]
   preparedChanges?: CandidateChanges
-  partitionEvidence?: { partitionId: string; candidateDigest: string; review: GenerationReview; traces: ElaborationTrace[] }[]
+  partitionEvidence?: { partitionId: string; candidateDigest: string; review: GenerationReview; traces: ElaborationTrace[]; inheritedReview?: CandidateReviewInheritance }[]
   output: unknown
   reviewOutput: unknown
   review: GenerationReview | null
+  inheritedReview?: CandidateReviewInheritance
   validationFindings: ContractFinding[]
   traces: ElaborationTrace[]
   candidateValidated: boolean
@@ -112,4 +114,10 @@ export type GenerationResult = {
   runtimeVerification: 'not_run'
   delivery: 'not_applied'
   failure: { code: string; message: string; sessionId?: string; threadId?: string; turnId?: string; requestKey?: string; inputDigest?: string } | null
+}
+
+export type CandidateReviewInheritance = {
+  version: 'candidate-review-inheritance-v1'; bindingRef: import('./operation-types.js').BlobRef
+  fromOperationId: string; fromAttemptId: string; resultRef: import('./operation-types.js').BlobRef
+  projectionDigest: string
 }

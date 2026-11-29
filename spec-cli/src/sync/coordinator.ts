@@ -17,7 +17,7 @@ import { frozenSyncCanonicalBranch } from './settings.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCrossFreezeImpactReview, restoreCrossFreezeImpactReview, verifyCrossFreezeImpactReview, type CrossFreezeImpactEvidence, type CrossFreezeImpactReview } from './cross-freeze-impact-review.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
-import { behaviorApprovalCandidateDigest, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalCandidateDigest, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, candidateReviewApprovalDigest } from './cross-freeze-approval.js'
 import { adoptedDeliveryPaths, baselineResourceKey, baselineSelectionDigest, extendsWithUninitializedResources, isUtf8Text, readCompositionEvidence, selectedRetiredIds, verifyBaselineSelection } from './composition.js'
 import { readHistoryRequest, readReceiptHistoryRestorations } from './history-input.js'
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
@@ -41,7 +41,7 @@ import { planSyncPartitions } from './partitioning.js'
 import type { SyncPartitionPlan } from './partitioning.js'
 import { contractOmissionBound, freezeGenerationInput, generationReviewRequest, generationStageTree, restoreGenerationInput, reviewError, verifyGenerationReviewDraft, runGeneration } from './generation.js'
 import type { GenerationReadCache } from './generation.js'
-import type { GenerationFinding, GenerationInput, GenerationResult, StoppedCandidateReviewDraft } from './generation-types.js'
+import type { CandidateReviewInheritance, GenerationFinding, GenerationInput, GenerationResult, StoppedCandidateReviewDraft } from './generation-types.js'
 import { captureStageDraft, overlayStageTree, readStageDraft, readStoppedPhysicalDraft, StageDraftCommitMissingError, stageWorktree, StoppedPhysicalDraftSidecarsError, StoppedPhysicalDraftStatusError, verifyStageResult, type StageDraftMaterialRequest, type StageWorktree } from './stage-worktree.js'
 import { createAttemptRunner, hasSettledGrokP0ExitFailure, hasSettledManagerReservationRejection, hasSettledNativeRpcFailure, hasSettledNativeTurnTransportFailure, matchesNativeDispatchModel, pinSyncNativeRequest } from './native-run.js'
 import type { NativeRunCheckpoint, NativeRunPlan, NativeRunRecord } from './native-run.js'
@@ -245,7 +245,7 @@ function behaviorGuidanceMatches(operation: SyncOperation, saved: Pick<Stage, 'g
     && (scope.operationId === operation.id || [...scope.handoffParents?.values() ?? []].some(parent => parent.id === operation.id)) && scope.inputId === operation.input.id && scope.source === canonical(operation.input.source) && scope.policyDigest === operation.policyDigest && scope.refs.has(saved.resultRef.sha256)
 }
 type SavedElaboration = Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>
-type SavedGeneration = Omit<GenerationResult, 'candidateFiles'> & { p2SpecWritePaths?: string[] }
+type SavedGeneration = Omit<GenerationResult, 'candidateFiles'>
 function stageSelectionMatches(store: SyncStore, operation: SyncOperation, saved: Stage, businessSelection?: FrozenBaselineSelection): boolean {
   if (!operation.baselineSelection) return true
   if (!saved.baselineSelectionRef || !saved.readSetDigest) return false
@@ -1129,7 +1129,7 @@ function generationBuilderSource(store: SyncStore, operation: SyncOperation, ori
 }
 
 /** 同候选协议续审可承接合法repair原件；结论与批准资格始终分开。 */
-function completedCandidateReviewSource(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, key: string, candidate: CandidateRef, plan: SyncPartitionPlan, input: GenerationInput, readIndex?: (source: SyncAttempt) => SyncCheckpointStageView, retainRepair = false, cache?: GenerationReadCache): { result: SavedGeneration; resultRef: BlobRef; attempt: SyncAttempt; operation: SyncOperation } | null {
+function completedCandidateReviewSource(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, key: string, candidate: CandidateRef, plan: SyncPartitionPlan, input: GenerationInput, readIndex?: (source: SyncAttempt) => SyncCheckpointStageView, retainRepair = false, cache?: GenerationReadCache, readCanonical?: (id: string) => NativeRunRecord | null): { result: SavedGeneration; resultRef: BlobRef; attempt: SyncAttempt; operation: SyncOperation; request: ElaborationSessionRequest } | null {
   if (input.model !== syncModel(operation)) return null
   if (attempt.operationId !== operation.id) {
     const parent = reviewHandoffParent(store, operation)
@@ -1145,11 +1145,19 @@ function completedCandidateReviewSource(store: SyncStore, operation: SyncOperati
     const result = source.result, trace = result.traces[0]
     const accepted = result.status === 'reviewed' && result.reviewPassed && result.review?.verdict === 'accept' && result.review.findings.length === 0
     const repaired = retainRepair && result.status === 'repair' && !result.reviewPassed && result.review?.verdict === 'repair' && result.review.findings.length > 0
-    if (origin.operationId !== operation.id || !['failed', 'superseded', 'settled'].includes(origin.status) || !accepted && !repaired || !result.candidateValidated || result.failure || result.validationFindings.some(finding => finding.severity === 'error') || result.inputId !== operation.input.id || canonical(result.candidate) !== canonical(candidate) || !result.review || canonical(result.reviewOutput) !== canonical(result.review) || result.review.inputId !== operation.input.id || result.review.candidateDigest !== candidate.digest || result.traces.length !== 1 || trace.purpose !== 'code_review' || trace.inputDigest !== result.inputDigest || trace.resultDigest !== contentHash(JSON.stringify(result.reviewOutput))) return null
+    if (origin.operationId !== operation.id || !['failed', 'superseded', 'settled'].includes(origin.status) || !accepted && !repaired || !result.candidateValidated || result.failure || result.validationFindings.some(finding => finding.severity === 'error') || result.inputId !== operation.input.id || canonical(result.candidate) !== canonical(candidate) || !result.review || canonical(result.reviewOutput) !== canonical(result.review) || result.traces.length !== 1 || trace.purpose !== 'code_review' || trace.resultDigest !== contentHash(JSON.stringify(result.reviewOutput))) return null
     const approved = stage<SavedElaboration>(store, operation, origin, 'elaboration', 'automatic', checkpoints)
     const aggregate = partitionStage<SavedGeneration>(store, operation, origin, 'generation', undefined, checkpoints)?.result
     if (canonical(candidate.coveredScope.paths) !== canonical(operation.scope.paths) || approved && aggregate && !reviewScopeProof(store, operation, origin, approved, aggregate, readIndex)) return null
     const oldKey = `sync:${origin.id}:generation:final:${key.slice('partition:'.length, -':candidate-review'.length)}:code_review`
+    const sourceInput = { ...input, requestKey: oldKey.slice(0, -':code_review'.length) }
+    if (result.inheritedReview) {
+      if (!accepted || !aggregate?.p2SpecWritePaths || canonical(reviewPlanStage(store, operation, origin, 'candidate-partition-plan', undefined, readIndex)?.result) !== canonical(plan)) return null
+      const inherited = inheritedCandidateReview(store, operation, key, sourceInput, candidate, aggregate.p2SpecWritePaths,
+        aggregate.traces.filter(witness => witness.purpose !== 'code_review'), cache, result.inheritedReview)
+      return inherited && canonical(inherited.result) === canonical(result) ? { ...source, attempt: origin, operation, request: inherited.request } : null
+    }
+    if (result.review.inputId !== operation.input.id || result.review.candidateDigest !== candidate.digest || trace.inputDigest !== result.inputDigest) return null
     const dispatch = origin.dispatchPlans.find(dispatch => dispatch.key === oldKey && dispatch.purpose === 'code_review' && dispatch.session?.sessionId === trace.sessionId && dispatch.session.threadId === trace.threadId && dispatch.session.turnId === trace.turnId)
     if (!dispatch) {
       const provenance = partitionStage<AcceptedReviewProvenance>(store, operation, origin, `${key}:provenance`, undefined, checkpoints)?.result
@@ -1171,13 +1179,58 @@ function completedCandidateReviewSource(store: SyncStore, operation: SyncOperati
       source = previous; continue
     }
     if (trace.sessionId !== sessionIdForCreateKey(dispatch.sessionCreateKey) || !trace.threadId || !trace.turnId || canonical(reviewPlanStage(store, operation, origin, 'candidate-partition-plan', undefined, readIndex)?.result) !== canonical(plan)) return null
-    const sourceInput = { ...input, requestKey: oldKey.slice(0, -':code_review'.length) }
-    const expected = generationReviewRequest(sourceInput, candidate, true, aggregate?.p2SpecWritePaths, cache)
-    if (expected.request.inputDigest !== result.inputDigest || reviewError(sourceInput, result.review, expected.binding, undefined, aggregate?.p2SpecWritePaths)) return null
-    const native = completedNativeStageResult(store, operation, origin, expected.request, trace, result.reviewOutput, candidate.digest, checkpoints)
+    let existingSeed: StageWorktree | undefined
+    if (readCanonical) {
+      const resource = store.findResource(origin.id, oldKey)
+      if (!resource || sourceInput.reviewRepair || sourceInput.priorContext?.length) return null
+      const native = JSON.parse(readEvidence(operation.input.source.commonDir, resource.plan.planBlob).toString()) as NativeRunPlan
+      existingSeed = native.request.worktree
+      if (!existingSeed || existingSeed.mode !== 'read' || existingSeed.tree !== candidate.tree || objectGit(operation.input.source.commonDir, ['rev-list', '--parents', '-n', '1', existingSeed.baseCommit]).toString().trim() !== `${existingSeed.baseCommit} ${operation.input.headCommit}`) return null
+    }
+    const writePaths = aggregate?.p2SpecWritePaths ?? result.p2SpecWritePaths
+    const expected = generationReviewRequest(sourceInput, candidate, true, writePaths, cache, existingSeed)
+    if (expected.request.inputDigest !== result.inputDigest || reviewError(sourceInput, result.review, expected.binding, undefined, writePaths)) return null
+    const native = completedNativeStageResult(store, operation, origin, expected.request, trace, result.reviewOutput, candidate.digest, checkpoints, readCanonical)
     if (!native) return null
+    if (existingSeed) verifyStageResult(operation.input.source.commonDir, existingSeed, native)
     verifyGenerationReviewDraft(operation.input.source.commonDir, expected.request, native, expected.draftBinding)
-    return { ...source, attempt: origin, operation }
+    return { ...source, attempt: origin, operation, request: expected.request }
+  }
+  return null
+}
+
+function inheritedCandidateReview(
+  store: SyncStore, operation: SyncOperation, key: string, input: GenerationInput, candidate: CandidateRef,
+  specWritePaths: readonly string[], builders: readonly ElaborationTrace[], cache?: GenerationReadCache,
+  marker?: CandidateReviewInheritance,
+): { result: SavedGeneration; request: ElaborationSessionRequest } | null {
+  if (!input.nativeWorktree || input.priorContext?.length || input.reviewRepair || input.repairContext) return null
+  const locked = marker ? findLockedCrossFreezeSource(store, operation, marker.bindingRef)?.selected
+    : readLockedCrossFreezeSource(store, store.readOperation(operation.id))
+  if (!locked) return null
+  const old = locked.source.operation, commonDir = operation.input.source.commonDir
+  const policy = JSON.parse(readEvidence(commonDir, old.planBlob!).toString()) as SyncCoordinatorPlan
+  const canInferReadOnly = policy.version === 'sync-coordinator-v2' && policy.direction === 'code_to_spec'
+  for (const prior of [...locked.source.attempts].reverse()) {
+    const aggregate = partitionStage<SavedGeneration>(store, old, prior, 'generation')?.result
+    const oldPlan = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result
+    const oldInput = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, old, prior, `${key}:input`)?.result
+    const oldReview = partitionStage<SavedGeneration>(store, old, prior, key)?.result
+    const oldCandidate = aggregate?.candidate ?? partitionStage<CandidateRef>(store, old, prior, 'partition:candidate')?.result
+    const oldWritePaths = aggregate?.p2SpecWritePaths ?? oldReview?.p2SpecWritePaths ?? (canInferReadOnly ? [] : undefined)
+    if (!oldInput || !oldPlan || !oldCandidate || !oldWritePaths || oldCandidate.tree !== candidate.tree || oldCandidate.baseTree !== candidate.baseTree
+      || canonical(oldWritePaths) !== canonical(specWritePaths)) continue
+    if (oldReview?.review?.verdict === 'repair' || oldReview?.review?.verdict === 'needs_input') return null
+    const approved = completedCandidateReviewSource(store, old, prior, key, oldCandidate, oldPlan, restoreGenerationInput(oldInput), undefined, false, cache, readRecord)
+    if (!approved || approved.result.traces.some(trace => builders.some(builder => builder.sessionId === trace.sessionId || builder.threadId === trace.threadId || builder.turnId === trace.turnId))) continue
+    const currentRequest = generationReviewRequest(input, candidate, true, specWritePaths, cache, approved.request.worktree).request
+    const projectionDigest = candidateReviewApprovalDigest(currentRequest, candidate, specWritePaths)
+    if (!projectionDigest || projectionDigest !== candidateReviewApprovalDigest(approved.request, oldCandidate, oldWritePaths)) continue
+    const inheritance: CandidateReviewInheritance = { version: 'candidate-review-inheritance-v1', bindingRef: locked.bindingRef,
+      fromOperationId: approved.operation.id, fromAttemptId: approved.attempt.id, resultRef: approved.resultRef, projectionDigest }
+    if (marker && canonical(inheritance) !== canonical(marker)) continue
+    return { result: { ...approved.result, candidate, inputId: input.snapshot.id, inputDigest: currentRequest.inputDigest,
+      inheritedReview: inheritance, p2SpecWritePaths: [...specWritePaths] }, request: currentRequest }
   }
   return null
 }
@@ -1432,11 +1485,18 @@ function readonlyRepairFromAttempt(store: SyncStore, operation: SyncOperation, a
     const reviewPlan = reviewPlanStage(store, operation, attempt, 'candidate-partition-plan', undefined, readIndex)
     const cache: GenerationReadCache = { textByRepository: new Map() }
     for (const evidence of generation.result.partitionEvidence!) {
-      const saved = partitionStage<SavedGeneration>(store, operation, attempt, `partition:${evidence.partitionId}:candidate-review`, operation.baselineSelection, checkpoints)
+      const key = `partition:${evidence.partitionId}:candidate-review`
+      const saved = partitionStage<SavedGeneration>(store, operation, attempt, key, operation.baselineSelection, checkpoints)
       const result = saved?.result, trace = result?.traces.find(trace => trace.purpose === 'code_review')
+      if (evidence.inheritedReview) {
+        const original = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, operation, attempt, `${key}:input`, undefined, checkpoints)?.result
+        const accepted = original && reviewPlan && acceptedCandidateReviewSource(store, operation, attempt, key, candidate, reviewPlan.result, restoreGenerationInput(original), readIndex)
+        if (!accepted || canonical(accepted.result.inheritedReview) !== canonical(evidence.inheritedReview) || canonical(accepted.result.review) !== canonical(evidence.review) || canonical(accepted.result.traces) !== canonical(evidence.traces)) fail('readonly_spec_repair_binding', '跨冻结的已批准独审缺少原Native或候选原件')
+        continue
+      }
       const currentDispatch = trace && attempt.dispatchPlans.some(dispatch => dispatch.purpose === 'code_review' && dispatch.session?.sessionId === trace.sessionId && dispatch.session.threadId === trace.threadId && dispatch.session.turnId === trace.turnId)
-      const acceptedInput = !currentDispatch && saved && reviewPlan ? acceptedReviewInput(store, operation, attempt, `partition:${evidence.partitionId}:candidate-review`, saved.resultRef, checkpoints) : null
-      const acceptedSource = reviewPlan && acceptedInput && completedCandidateReviewSource(store, operation, attempt, `partition:${evidence.partitionId}:candidate-review`, candidate, reviewPlan.result, acceptedInput, readIndex, true, cache)
+      const acceptedInput = !currentDispatch && saved && reviewPlan ? acceptedReviewInput(store, operation, attempt, key, saved.resultRef, checkpoints) : null
+      const acceptedSource = reviewPlan && acceptedInput && completedCandidateReviewSource(store, operation, attempt, key, candidate, reviewPlan.result, acceptedInput, readIndex, true, cache)
       if (!result || result.failure || !result.candidateValidated || canonical(result.candidate) !== canonical(candidate) || canonical(result.review) !== canonical(evidence.review) || canonical(result.traces) !== canonical(evidence.traces) || !trace || trace.resultDigest !== contentHash(JSON.stringify(result.reviewOutput)) || canonical(result.reviewOutput) !== canonical(result.review) || trace.inputDigest !== result.inputDigest || !currentDispatch && !acceptedSource || !['accept', 'repair'].includes(evidence.review.verdict) || evidence.review.inputId !== operation.input.id || evidence.review.candidateDigest !== candidate.digest) fail('readonly_spec_repair_binding', '只读独审诊断缺少真实normalized review、完整候选及原dispatch绑定')
       if (evidence.review.verdict !== 'repair') continue
       reviewEvidence.push({ partitionId: evidence.partitionId, resultRef: saved.resultRef })
@@ -2856,7 +2916,9 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     const p1 = elaboration!, p2 = generation, plan = partitions!
     const policy = JSON.parse(readEvidence(owner.input.source.commonDir, owner.planBlob!).toString()) as SyncCoordinatorPlan
     const specOnly = policy.version === 'sync-coordinator-v2' && policy.direction === 'code_to_spec'
+    const carriedReviewSessions = new Set(p2.partitionEvidence!.filter(item => item.inheritedReview).flatMap(item => item.traces.map(trace => trace.sessionId)))
     for (const trace of [...p1.rounds.flatMap(round => round.traces), ...p2.traces]) {
+      if (trace.purpose === 'code_review' && carriedReviewSessions.has(trace.sessionId)) continue
       const actual = store.listAttempts(owner.id).filter(attempt => attempt.number <= prior.number).find(attempt => attempt.dispatchPlans.some(dispatch => dispatch.purpose === trace.purpose && canonical(dispatch.session) === canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId })))
       const dispatch = actual?.dispatchPlans.find(dispatch => dispatch.purpose === trace.purpose && dispatch.session?.sessionId === trace.sessionId)
       if (!actual || !dispatch) reject('候选阶段缺少原实际Native派发身份')
@@ -2881,8 +2943,8 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
       const key = `partition:${member.partitionId}:candidate-review`, savedInput = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, owner, prior, `${key}:input`), savedReview = partitionStage<SavedGeneration>(store, owner, prior, key)
       const input = savedInput ? restoreGenerationInput(savedInput.result) : savedReview ? acceptedReviewInput(store, owner, prior, key, savedReview.resultRef) : null
       if (!input) reject('最终独审缺少原完整冻结输入，不能猜测或重签')
-      const reviewed = acceptedCandidateReviewSource(store, owner, prior, key, candidate!, plan, input)
-      if (!reviewed || canonical(reviewed.result.review) !== canonical(member.review) || canonical(reviewed.result.traces) !== canonical(member.traces) || canonical(input.snapshot) !== canonical(owner.input) || input.policy.digest !== owner.policyDigest || input.model !== syncModel(owner) || canonical(input.composed) !== canonical(view.composed)) reject('最终独审的原输入、模型、候选、Native或覆盖绑定失配')
+      const reviewed = acceptedCandidateReviewSource(store, owner, prior, key, candidate!, plan, input)?.result
+      if (!reviewed || canonical(reviewed.review) !== canonical(member.review) || canonical(reviewed.traces) !== canonical(member.traces) || canonical(reviewed.inheritedReview) !== canonical(member.inheritedReview) || canonical(input.snapshot) !== canonical(owner.input) || input.policy.digest !== owner.policyDigest || input.model !== syncModel(owner) || canonical(input.composed) !== canonical(view.composed)) reject('最终独审的原输入、模型、候选、Native或覆盖绑定失配')
       reviewInputs.push(input)
       for (const id of member.review.checkedIds) checked.add(id)
       traces.push(...member.traces)
@@ -3036,10 +3098,26 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       }
     }
   }
-  const verifyAndDeliver = async (activeAttempt: SyncAttempt, generated: SavedGeneration, elaboration: SavedElaboration, ready: SyncScope, retirementBefore: FrozenContracts, retiredIds: string[], view: InputView, partitions: SyncPartitionPlan | null, analysis: CodeBehaviorEvidence | undefined, restorations: readonly { id: string }[], hasDecision: boolean): Promise<SyncCoordinatorResult | undefined> => {
+  const verifyAndDeliver = async (activeAttempt: SyncAttempt, generated: SavedGeneration, elaboration: SavedElaboration, ready: SyncScope, retirementBefore: FrozenContracts, retiredIds: string[], view: InputView, partitions: SyncPartitionPlan | null, analysis: CodeBehaviorEvidence | undefined, restorations: readonly { id: string }[], hasDecision: boolean, reviewSource?: { operation: SyncOperation; attempt: SyncAttempt }): Promise<SyncCoordinatorResult | undefined> => {
     const p1Evidence = writeEvidence(operation.input.source.commonDir, elaboration)
     const candidate = generated.candidate!
     const attempt = store.readAttempt(activeAttempt.id)
+    const inherited = generated.partitionEvidence?.filter(member => member.inheritedReview) ?? []
+    if (inherited.length) {
+      const source = reviewSource ?? { operation, attempt }, cache: GenerationReadCache = { textByRepository: new Map() }
+      const checkpoints = readSyncCheckpointStageIndex(store, source.operation, source.attempt)
+      const builders = generated.traces.filter(trace => trace.purpose !== 'code_review')
+      for (const member of inherited) {
+        const key = `partition:${member.partitionId}:candidate-review`
+        const saved = partitionStage<SavedGeneration>(store, source.operation, source.attempt, key, undefined, checkpoints)?.result
+        const input = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, source.operation, source.attempt, `${key}:input`, undefined, checkpoints)?.result
+        const approved = input && generated.p2SpecWritePaths && inheritedCandidateReview(store, source.operation, key, restoreGenerationInput(input), candidate, generated.p2SpecWritePaths, builders, cache, member.inheritedReview)
+        if (!approved || canonical(approved.result) !== canonical(saved) || member.candidateDigest !== candidate.digest
+          || canonical(member.review) !== canonical(approved.result.review) || canonical(member.traces) !== canonical(approved.result.traces)) fail('accepted_review_binding', `V2 缺少 ${member.partitionId} 的原批准或等价输入`)
+        builders.push(...member.traces)
+        store.renewLease(fence!, leaseMs); await yieldToControl()
+      }
+    }
     if (attempt.publicationBase) await acquirePublication()
     if (!attempt.candidate) store.freezeCandidate(fence!, candidate)
     else if (canonical(attempt.candidate) !== canonical(candidate)) fail('candidate_binding', '已有候选不能替换')
@@ -3299,7 +3377,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const historical = new Set([...(operation.previousBaselinePair?.retiredIds ?? []), ...(operation.baselineSelection ? selectedRetiredIds(store.readBusinessBaselineSelection(operation.id)!) : [])])
         const retiredIds = elaboration.retiredIds.filter(id => !historical.has(id))
         const before = await readFrozenContracts(operation.input.source.canonicalRoot, priorDeliveryFiles({ ...operation, baselineSelection: store.readBusinessBaselineSelection(operation.id) }, view, [...options.plan.readPaths, ...operation.scope.paths], options.plan))
-        const delivered = await verifyAndDeliver(attempt, { ...generation, validationFindings: findings }, elaboration, source.readyScope, before, retiredIds, view, partitions, analysis, restorations, operation.origin === 'decision')
+        const delivered = await verifyAndDeliver(attempt, { ...generation, validationFindings: findings }, elaboration, source.readyScope, before, retiredIds, view, partitions, analysis, restorations, operation.origin === 'decision', retrySource)
         if (delivered) return delivered
         return current()
       }
@@ -4577,10 +4655,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         load: <T>(key: string) => behaviorAnalysisStage(key) && challengeForKey(key)?.version === 'p0-review-challenge-v2'
           ? null : stage<T>(store, operation, store.readAttempt(attempt!.id), key),
         elaborationDraftTagged: (key, result) => elaborationDraftTagged(store, operation, store.readAttempt(attempt!.id), key, result),
-        loadCompletedCandidateReview: (key, plan, input, candidate, builders, current, cache) => {
+        loadCompletedCandidateReview: (key, plan, input, candidate, builders, current, cache, specWritePaths) => {
           if (signal.aborted) return null
           verifyCandidate(operation.input.source.commonDir, candidate, cache.trees)
           const currentAttempt = store.readAttempt(attempt!.id)
+          if (current?.inheritedReview) {
+            const source = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache, current.inheritedReview)
+            if (!source || canonical(source.result) !== canonical(current)) fail('accepted_review_binding', '跨冻结候选独审缺少等价任务或原候选、Git及Native批准原件')
+            return source.result
+          }
           const currentCheckpoints = current ? candidateHistoryCheckpoints(currentAttempt) : undefined
           const replayInput = (previous: GenerationInput | null): GenerationInput => {
             if (repairContext || readonlyOwnerRepair || refinement || input.repairContext || !previous?.repairContext) return input
@@ -4615,7 +4698,12 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             partitionCheckpoints.save(key, source.result)
             return source.result
           }
-          return null
+          const inherited = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache)
+          if (inherited) {
+            partitionCheckpoints.save(`${key}:input`, freezeGenerationInput(input).inputEvidence)
+            partitionCheckpoints.save(key, inherited.result)
+          }
+          return inherited?.result ?? null
         },
         loadCandidateReviewRepair: async (key, plan, input, candidate, cache) => {
           if (!reviewContinuation) return null

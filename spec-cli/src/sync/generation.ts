@@ -12,7 +12,7 @@ import type { NativeRunCheckpoint, NativeRunPlan } from './native-run.js'
 import { captureStageDraft, readStageDraft, importStageChanges, overlayStageTree, stageWorktree, STAGE_READING_INSTRUCTIONS } from './stage-worktree.js'
 import { CANDIDATE_RESPONSE_SCHEMA, freezeCandidate, isHostPrivatePath, verifyCandidate } from './candidate.js'
 import type { CandidateChanges } from './candidate.js'
-import type { StageDraftBinding } from './stage-worktree.js'
+import type { StageDraftBinding, StageWorktree } from './stage-worktree.js'
 import { isUtf8Text } from './composition.js'
 import type { CandidateRef } from './operation-types.js'
 import type { ElaborationSessionRequest, ElaborationSessionResult } from './elaboration-types.js'
@@ -141,13 +141,14 @@ export function generationStageTree(input: GenerationInput): string {
   return input.stageTree ?? overlayStageTree(input.snapshot.source.commonDir, input.composed?.tree ?? input.snapshot.immutableTree, [...input.elaboratedSpecs, ...(input.nodeChanges ?? []).filter(change => change.action === 'retire' || change.from.path !== change.to.path).map(change => ({ path: change.from.path, source: null }))])
 }
 
-function generationRequest(input: GenerationInput, inputDigest: string, purpose: string, prompt: string, schema: Record<string, unknown>, tree?: string): ElaborationSessionRequest {
-  const worktree = input.nativeWorktree ? stageWorktree(input.snapshot.source.commonDir, input.snapshot.headCommit, tree ?? generationStageTree(input), purpose === 'code_generate' ? 'edit' : 'read') : undefined
+function generationRequest(input: GenerationInput, inputDigest: string, purpose: string, prompt: string, schema: Record<string, unknown>, tree?: string, existingSeed?: StageWorktree): ElaborationSessionRequest {
+  const worktree = input.nativeWorktree ? existingSeed ?? stageWorktree(input.snapshot.source.commonDir, input.snapshot.headCommit, tree ?? generationStageTree(input), purpose === 'code_generate' ? 'edit' : 'read') : undefined
   return { root: input.root, base: worktree?.baseCommit ?? input.snapshot.headCommit, ...(worktree ? { worktree } : {}), prompt, schema: structuredClone(schema), requestKey: `${input.requestKey}:${purpose}`, inputDigest, purpose, timeoutMs: input.timeoutMs, signal: input.signal, model: input.model, effort: input.effort }
 }
 
 /** 从实际候选构造唯一独审请求；历史校验只恢复旧requestKey，不改变其余输入。 */
-export function generationReviewRequest(input: GenerationInput, candidate: CandidateRef, reviewOnly = true, specWritePaths?: readonly string[], cache?: GenerationReadCache) {
+export function generationReviewRequest(input: GenerationInput, candidate: CandidateRef, reviewOnly = true, specWritePaths?: readonly string[], cache?: GenerationReadCache, existingSeed?: StageWorktree) {
+  if (existingSeed && (!input.nativeWorktree || input.reviewRepair || existingSeed.mode !== 'read' || existingSeed.tree !== candidate.tree)) throw new Error('已有独审 seed 必须绑定同一只读候选树')
   frozenEntries(input, cache)
   const { inputDigest, context, partitionReading, priorRole } = freezeGenerationInput(input, !input.nativeWorktree)
   const changed = JSON.parse(readEvidence(input.snapshot.source.commonDir, candidate.actualDiffBlob).toString()) as { path: string; preDigest: string | null }[]
@@ -164,7 +165,7 @@ export function generationReviewRequest(input: GenerationInput, candidate: Candi
     const reviewManifest = candidateEntries.filter(entry => reviewPaths.has(entry.path))
     prompt = `${CANDIDATE_REVIEW_INSTRUCTIONS}\n${partitionReading}${priorRole}冻结原意和基线完整输入:\n${context}\n实际候选身份与 manifest:\n${JSON.stringify({ inputId: input.snapshot.id, candidate, manifest: { version: 1, entries: reviewManifest }, manifestProjection: { scope: 'local-read-set', includedEntryCount: reviewManifest.length, completeEntryCount: candidateEntries.length, complete: reviewManifest.length === candidateEntries.length }, completeManifestDigest: contentHash(JSON.stringify({ version: 1, entries: candidateEntries })) })}\n实际候选 Spec/源码/测试的本地审查投影（本次分派闭包内完整文件及全部 assertions）: 只审本次冻结义务，分区审查时其余分区另审；不能仅据本投影未提供文件就宣称完整候选缺文件。具体义务确需未提供证据时仍返回repair并指出证据不足，不猜测。\n${JSON.stringify(reviewFiles)}`
   }
-  const request = generationRequest(input, inputDigest, 'code_review', prompt, candidateReviewSchema(reviewBinding), candidate.tree)
+  const request = generationRequest(input, inputDigest, 'code_review', prompt, candidateReviewSchema(reviewBinding), candidate.tree, existingSeed)
   let draftBinding: StageDraftBinding | undefined
   if (input.reviewRepair) {
     const commonDir = input.snapshot.source.commonDir

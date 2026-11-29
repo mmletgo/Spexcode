@@ -1,5 +1,7 @@
 import { contentHash } from './snapshot.js'
 import type { CodeBehaviorAnalysis } from './writeback-types.js'
+import type { CandidateRef } from './operation-types.js'
+import type { ElaborationSessionRequest } from './elaboration-types.js'
 
 export function behaviorApprovalTaskDigest(task: Record<string, unknown>): string | undefined {
   const { inputId: _inputId, historicalRoles, ...meaning } = task
@@ -24,4 +26,17 @@ export function behaviorApprovalCandidateDigest(analysis: CodeBehaviorAnalysis):
 export function behaviorApprovalRulesDigest(prompt: string, inputDigest: string, analysisDigest?: string): string {
   const rules = prompt.split('\n任务:\n', 1)[0].replaceAll(inputDigest, 'INPUT_DIGEST')
   return contentHash(analysisDigest ? rules.replaceAll(analysisDigest, 'ANALYSIS_DIGEST') : rules)
+}
+
+export function candidateReviewApprovalDigest(request: ElaborationSessionRequest, candidate: CandidateRef, specWritePaths: readonly string[]): string | undefined {
+  if (request.purpose !== 'code_review' || request.worktree?.mode !== 'read' || request.worktree.tree !== candidate.tree) return undefined
+  const [rules, taskAndBinding] = request.prompt.split('\n任务:\n')
+  const sections = taskAndBinding?.split('\n候选绑定:\n')
+  if (sections?.length !== 2) return undefined
+  const { inputId, ...task } = JSON.parse(sections[0]) as Record<string, unknown>
+  const { inputId: bindingInputId, candidateDigest, ...binding } = JSON.parse(sections[1]) as Record<string, unknown>
+  const { properties, ...schema } = request.schema as { properties: Record<string, unknown> }
+  const { inputId: _inputId, candidateDigest: _candidateDigest, ...validation } = properties
+  if (typeof inputId !== 'string' || bindingInputId !== inputId || candidateDigest !== candidate.digest) return undefined
+  return contentHash(JSON.stringify({ rules, task, binding, schema, validation, specWritePaths }))
 }
