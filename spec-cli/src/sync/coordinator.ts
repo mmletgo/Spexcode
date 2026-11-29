@@ -2428,23 +2428,94 @@ function readLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation)
   return selected
 }
 
+/** 复验本操作实际保存的扩域角色，规划的 Native 继承另沿原阶段校验。 */
+function crossFreezeScopeExpansionStage(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, checkpoints: SyncCheckpointStageView, wrapper: Stage, scope: SyncScope, expanded: SyncScope, plan: SyncCoordinatorPlan): boolean {
+  const commonDir = operation.input.source.commonDir
+  const paths = expanded.paths.filter(path => !scope.paths.includes(path))
+  if (paths.some(path => !within(path, plan.writePaths) || plan.mandatoryTests.some(test => overlap(path, test.testPath)))) return false
+  if (wrapper.stage === 'file-writer-plan') {
+    if (canonical(expanded.contractIds) !== canonical(scope.contractIds) || canonical(expanded.flowIds) !== canonical(scope.flowIds)) return false
+    const filePlan = stage<FileWriterPlan>(store, operation, attempt, wrapper.stage, 'automatic', checkpoints, stage => stage.resultRef.sha256 === wrapper.resultRef.sha256)
+    const partitionPlan = stage<SyncPartitionPlan>(store, operation, attempt, 'candidate-partition-plan', 'automatic', checkpoints)
+    if (filePlan?.version !== 'sync-file-writers-v1' || !partitionPlan || filePlan.writers.length !== filePlan.traces.length
+      || new Set(filePlan.writers.map(writer => writer.partitionId)).size !== filePlan.writers.length) return false
+    const plannedPaths = filePlan.writers.flatMap(writer => writer.paths)
+    if (plannedPaths.some(path => isHostPrivatePath(path) || path.startsWith('.spec/') || /[*?\[\]]/.test(path)
+      || !within(path, plan.writePaths) || plan.mandatoryTests.some(test => overlap(path, test.testPath)))
+      || canonical(paths) !== canonical(unique(plannedPaths.filter(path => !within(path, scope.paths))))) return false
+    return filePlan.writers.every((writer, index) => {
+      const key = `partition:${writer.partitionId}:implementation-plan`
+      const proposal = stage<ImplementationPlanProposal>(store, operation, attempt, key, 'automatic', checkpoints)
+      return partitionPlan.partitions.some(partition => partition.id === writer.partitionId) && proposal?.trace.purpose === 'implementation_plan'
+        && canonical(proposal.paths) === canonical(writer.paths) && canonical(proposal.trace) === canonical(filePlan.traces[index])
+        && (!proposal.inheritedPlan || filePlan.inheritedPlans?.some(item => item.partitionId === writer.partitionId && item.resultRef.sha256 === contentHash(JSON.stringify(proposal))))
+    })
+  }
+  const approved = stage<SavedElaboration>(store, operation, attempt, 'elaboration', 'automatic', checkpoints, stage => stage.resultRef.sha256 === wrapper.resultRef.sha256)
+  const seal = approved?.partitionSeal, partitionPlan = stage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan', 'automatic', checkpoints)
+  if (approved?.phase !== 'partitioned_final' || !approved.structurePassed || !approved.reviewPassed || approved.failure || !seal?.passed || approved.candidateDigest !== seal.candidateDigest
+    || seal.candidateDigest !== contentHash(JSON.stringify({ inputDigest: seal.inputDigest, changes: seal.changes, applicability: seal.applicability, nodeChanges: seal.nodeChanges }))
+    || canonical(approved.changes) !== canonical(seal.changes.map(change => ({ ...change, contentDigest: contentHash(change.source) })))
+    || !attempt.composedInput || wrapper.composedTree !== attempt.composedInput.tree || wrapper.composedContentDigest !== attempt.composedInput.contentDigest || !partitionPlan
+    || !approved.partitionEvidence?.length || !partitionedElaborationCoverageMatches(partitionPlan.partitions.map(partition => partition.id), approved.partitionEvidence.map(member => member.partitionId), approved.analysisOnlyPartitions?.map(member => member.partitionId) ?? [])) return false
+  for (const member of approved.partitionEvidence) {
+    const local = stage<SavedElaboration>(store, operation, attempt, `partition:${member.partitionId}:elaboration`, 'automatic', checkpoints, stage => stage.resultRef.sha256 === member.resultRef.sha256)
+    if (local?.partitionBinding?.planDigest !== partitionPlan.digest || local.partitionBinding.partitionId !== member.partitionId || !hasApprovedElaborationReview(local)) return false
+  }
+  const contracts = approved.changes.flatMap(change => parseContract(change).contract ?? [])
+  const changed = new Set(approved.changes.map(change => change.path))
+  const p1Paths = [...changed, ...(approved.nodeChanges ?? []).flatMap(change => change.action === 'retire' ? [change.from.path] : [change.from.path, change.to.path]), ...p1WritableReferences(contracts, changed, plan)]
+  const retired = new Set(approved.retiredIds)
+  const items = new Map(contracts.flatMap(contract => contract.items.map(item => [item.id, item.kind] as const)))
+  if (!operation.baselineSelection && (['contractIds', 'flowIds'] as const).some(field => expanded[field].some(id => !scope[field].includes(id) && !items.has(id) && !retired.has(id)))) {
+    const removed = new Set((approved.nodeChanges ?? []).map(change => change.from.path))
+    for (const entry of readTree(commonDir, attempt.composedInput.tree)) {
+      if (entry.mode === '120000' || !isSyncSpecPath(entry.path) || changed.has(entry.path) || removed.has(entry.path) || !within(entry.path, plan.readPaths)) continue
+      const source = readObject(commonDir, entry.oid).toString('utf8')
+      for (const item of parseContract({ nodeId: entry.path, path: entry.path, source }).contract?.items ?? []) items.set(item.id, item.kind)
+    }
+  }
+  return paths.every(path => p1Paths.includes(path))
+    && expanded.contractIds.every(id => scope.contractIds.includes(id) || items.has(id) && !['FLOW', 'VERIFY'].includes(items.get(id)!) || retired.has(id) && !id.startsWith('FLOW-'))
+    && expanded.flowIds.every(id => scope.flowIds.includes(id) || items.get(id) === 'FLOW' || retired.has(id) && id.startsWith('FLOW-'))
+}
+
 /** 正式入队已核父操作的读集与写入路径，P2 沿现有扩域原件复核后继增加的 scope。 */
 function crossFreezeApprovedScopeExpansion(store: SyncStore, operation: SyncOperation, parent: SyncOperation, selection: FrozenBaselineSelection | undefined, previous: FrozenBaselineSelection | undefined): boolean {
   const expansions = operation.contractScopeExpansions
-  if (!expansions?.length || !(['paths', 'contractIds', 'flowIds'] as const).every(field =>
+  if (!expansions?.length || !operation.planBlob || operation.planBlob.sha256 !== operation.policyDigest || !(['paths', 'contractIds', 'flowIds'] as const).every(field =>
     canonical(unique([...parent.scope[field], ...expansions.flatMap(record => record[field] ?? [])])) === canonical(operation.scope[field]))) return false
   const ingress = store.findIngressReceipt(operation.ingressKey)
   if (ingress?.operationId !== operation.id || ingress.payloadDigest !== operation.payloadDigest
     || (ingress.baselineSelection?.digest ?? null) !== (previous?.digest ?? null)) return false
-  let digest = previous?.digest
+  const commonDir = operation.input.source.commonDir
+  const plan = JSON.parse(readEvidence(commonDir, operation.planBlob).toString('utf8')) as SyncCoordinatorPlan
+  const attempts = store.listAttempts(operation.id).map(attempt => ({ attempt, checkpoints: readStageCheckpoints(store, operation, attempt, true) }))
+  let digest = previous?.digest, scope = parent.scope
   for (const record of expansions) {
     if (record.previousBaselineSelectionDigest !== digest) return false
-    readEvidence(operation.input.source.commonDir, record.evidenceRef)
+    const expanded: SyncScope = { paths: record.paths ?? scope.paths, contractIds: record.contractIds, flowIds: record.flowIds }
+    if (!(['paths', 'contractIds', 'flowIds'] as const).every(field => scope[field].every(value => expanded[field].includes(value)))) return false
+    const proven = attempts.some(({ attempt, checkpoints }) => checkpoints.json.some(({ value }) => {
+      const stage = value as Stage
+      if (stage.version !== 'sync-stage-v1' || stage.operationId !== operation.id || stage.attemptId !== attempt.id || stage.inputId !== operation.input.id || stage.policyDigest !== operation.policyDigest
+        || !['elaboration', 'file-writer-plan'].includes(stage.stage) || stage.resultRef?.sha256 !== record.evidenceRef.sha256
+        || (digest === previous?.digest && stage.readSetDigest !== parent.readSetDigest)
+        || !stageSelectionMatches(store, operation, stage, selection)) return false
+      const before = stage.baselineSelectionRef && JSON.parse(readEvidence(commonDir, stage.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection | undefined
+      return before?.digest === digest && crossFreezeScopeExpansionStage(store, operation, attempt, checkpoints, stage, scope, expanded, plan)
+    }))
+    if (!proven) return false
+    scope = expanded
     digest = record.baselineSelectionDigest
   }
   if (!selection || !previous) return !selection && !previous && digest === undefined
     && operation.readSetDigest === parent.readSetDigest && canonical(operation.scope.paths) === canonical(parent.scope.paths)
+  const resourceKeys = unique([...previous.bindings.map(baselineResourceKey), ...scope.paths.map(path => `path:${path}`),
+    ...scope.contractIds.map(id => `contract:${id}`), ...scope.flowIds.map(id => `flow:${id}`)])
   return digest === selection.digest && extendsWithUninitializedResources(previous, selection)
+    && (selection.digest !== previous.digest || operation.readSetDigest === parent.readSetDigest)
+    && canonical(resourceKeys) === canonical(selection.bindings.map(baselineResourceKey).sort())
 }
 
 function* crossFreezeRetryOwners(store: SyncStore, operation: SyncOperation, scopeBasis?: 'approved-expansion'): Generator<SyncOperation> {

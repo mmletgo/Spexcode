@@ -42,6 +42,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
   'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
   'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
+  'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -52,6 +53,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const builderThreeFreezes = reuseBuilder && mode.endsWith('three-freezes')
   const plannedBuilder = mode.startsWith('identical-visible-tree-p2-builder-planning')
   const formalP2Retry = mode.startsWith('identical-visible-tree-p2-builder-planning-formal-retry')
+  const wrongExpansionRole = mode === 'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role'
   const formalP2RetryCalls = mode.endsWith('generation-budget') ? 2 : 1
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
@@ -536,8 +538,14 @@ contract-schema: sync-v1
       assert.deepEqual(read<GenerationResult>(carried.inheritedBuilders![0].resultRef).inheritedBuilder?.bindingRef, binding)
       assert.deepEqual(carried.partitionEvidence!.map(member => member.inheritedReview?.bindingRef), [binding])
       if (formalP2RetryCalls === 1) {
-        protocol.withTransaction(tx => tx.exec("UPDATE sync_operations SET record_json=json_remove(record_json,'$.contractScopeExpansions') WHERE id=?", active.id))
-        interruptAfter = undefined
+        protocol.withTransaction(tx => {
+          if (wrongExpansionRole) {
+            const unrelated = currentStages.get('partition-plan')!
+            assert.ok(readEvidence(commonDir, unrelated).length)
+            tx.exec("UPDATE sync_operations SET record_json=json_set(record_json,'$.contractScopeExpansions[0].evidenceRef.sha256',?) WHERE id=?", unrelated.sha256, active.id)
+          } else tx.exec("UPDATE sync_operations SET record_json=json_remove(record_json,'$.contractScopeExpansions') WHERE id=?", active.id)
+        })
+        interruptAfter = wrongExpansionRole ? 'export' : undefined
         reopen()
         const rejected = await runUntilP1()
         assert.equal(rejected.failure?.code, 'cross_freeze_p1_approval_binding', JSON.stringify(rejected.failure))
