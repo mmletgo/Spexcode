@@ -338,12 +338,10 @@ for (const configuration of ['model', 'verification'] as const) for (const mixed
   f.application.start = () => { dispatched++ }; f.application['startNextDispatch'] = () => false
   await f.application.adopt(f.original.id)
   await f.application.startService({ compensationMs: 10000, debounceMs: 5 })
-  await f.application['scanObservedInput']()
   const before = await captureInputSnapshot(f.root, { committed: true })
   assert.equal((f.application.observationStatus().latestDifference as { consumption?: string }).consumption, 'baseline', JSON.stringify(f.application.observationStatus().latestDifference))
-  const scan = f.application['scanObservedInput'].bind(f.application)
-  let observing = false
-  f.application['scanObservedInput'] = async () => { if (observing) await scan() }
+  // 局部收据的受控前置先独占 FIFO，避免配置中间提交被自动准入。
+  await f.application.stopService()
   const configPath = join(f.root, '.spec/spexcode.json'), project = JSON.parse(readFileSync(configPath, 'utf8')) as { sync: SyncSettings }
   if (configuration === 'model') project.sync.model = 'zcode:fixture/GLM'
   else project.sync.verifications[0].environment = { ...project.sync.verifications[0].environment, image: `registry.example.invalid/verified-node@sha256:${'b'.repeat(64)}`, platform: 'linux/amd64' }
@@ -376,13 +374,14 @@ for (const configuration of ['model', 'verification'] as const) for (const mixed
   const delivery = await deliverVerifiedAttempt(f.application.store, claimed.fence, { managedRoot: f.application['managedRoot'], tools: f.application['executionInputs'](operation).tools, beforeApply: () => {} })
   const countBefore = f.application.store.listOperations(input.source.repositoryId).length, dispatchBefore = dispatched
   const readOperation = f.application.readOperation.bind(f.application)
+  const scan = () => f.application['observer']!.scanNow()
   const firstDifferences: { consumption?: string }[] = [], externalSnapshots: string[] = []
   let scannedAdoption = false
   f.application.readOperation = async id => {
     if (id === operation.id && !scannedAdoption && f.git('rev-parse', 'HEAD') === delivery.receipt.actualCommit) {
       scannedAdoption = true
       if (!mixed) await f.application.automaticControl('pause')
-      observing = true; await f.application['scanObservedInput']()
+      await f.application.startService({ compensationMs: 10000, debounceMs: 5 })
       assert.equal(f.application.observationStatus().latest?.failure, undefined, '暂停的只读receipt观察不能调用写入准入而报错')
       firstDifferences.push(f.application.observationStatus().latestDifference as { consumption?: string })
       if (mixed) externalSnapshots.push(JSON.stringify(f.application.store.listOperations(input.source.repositoryId).find(item => item.input.headCommit === delivery.receipt.actualCommit)))
@@ -392,7 +391,7 @@ for (const configuration of ['model', 'verification'] as const) for (const mixed
   }
   await f.application.adopt(operation.id)
   assert.equal(scannedAdoption, true)
-  await f.application['scanObservedInput']()
+  await scan()
   const difference = f.application.observationStatus().latestDifference as { consumption?: string; intents?: { changed: boolean }[]; residualPaths?: string[] }
   const count = f.application.store.listOperations(input.source.repositoryId).length
   if (mixed) {
@@ -408,12 +407,12 @@ for (const configuration of ['model', 'verification'] as const) for (const mixed
   assert.ok(new Set(selected.selection.bindings.flatMap(binding => { const pair = 'bytePair' in binding ? binding.bytePair : binding.intentPair; return pair ? [pair.id] : [] })).size > 1, '真实混合heads保留')
   assert.notEqual(before.headCommit, input.headCommit)
   f.git('commit', '--allow-empty', '-m', 'external same-tree successor')
-  await f.application['scanObservedInput']()
+  await scan()
   assert.equal((f.application.observationStatus().latestDifference as { consumption?: string }).consumption, undefined, '同tree新commit不冒认receipt')
   assert.equal(f.application.store.listOperations(input.source.repositoryId).length, countBefore)
   writeFileSync(join(f.root, 'src/export.js'), readFileSync(join(f.root, 'src/export.js'), 'utf8') + '// NEXT EXTERNAL CODE\n')
   f.git('add', 'src/export.js'); f.git('commit', '-m', 'external code after adopted receipt')
-  await f.application['scanObservedInput']()
+  await scan()
   const successor = f.application.store.listOperations(input.source.repositoryId).find(item => item.input.headCommit === f.git('rev-parse', 'HEAD'))!
   assert.ok(successor); assert.equal(successor.origin, 'code')
   assert.equal(f.calls.length, 0)
