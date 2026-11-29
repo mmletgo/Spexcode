@@ -11,7 +11,7 @@ import type { BlobRef, InputSnapshot } from './operation-types.js'
 import { captureInputSnapshot, readEvidence, writeEvidence } from './snapshot.js'
 import { SyncStore } from './store.js'
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, sameCommit = false) {
   const directory = mkdtempSync(join(tmpdir(), 'spex-cross-freeze-binding-')), root = join(directory, 'source')
   const specPath = '.spec/demo/spec.md'
   mkdirSync(join(root, '.spec', 'demo'), { recursive: true })
@@ -32,8 +32,8 @@ async function fixture(t: TestContext) {
   const store = new SyncStore(protocol, { readBlob: ref => readEvidence(common, ref) })
   const scope = { paths: [specPath], contractIds: [], flowIds: [] }
   const planBlob = put({ version: 'sync-coordinator-v2', intentNodeId: 'demo', targets: [{ nodeId: 'demo', path: specPath }] })
-  const admit = (input: InputSnapshot, name: string) => store.admitAndEnqueue({
-    origin: 'initial', rootCauseId: name, ingressKey: name, input, scope, planBlob, policyDigest: planBlob.sha256,
+  const admit = (input: InputSnapshot, name: string, selectedScope = scope) => store.admitAndEnqueue({
+    origin: 'initial', rootCauseId: name, ingressKey: name, input, scope: selectedScope, planBlob, policyDigest: planBlob.sha256,
     readSetDigest: 'read', impactDigest: 'impact', budget: { mode: 'unlimited' }, delivery: null,
     deliveryPlan: { canonicalRoot: input.source.canonicalRoot, branch: input.source.branch, baseCommit: input.headCommit },
   })
@@ -41,9 +41,12 @@ async function fixture(t: TestContext) {
   store.bindComposedInput(fence, { sourceInputId: first.id, previousBaselinePairId: null, tree: first.immutableTree, manifestBlob: first.manifestBlob, contentDigest: first.contentDigest })
   store.checkpoint(fence, put({ operationId: old.id, attemptId: attempt.id }))
   store.recordFailure(fence, { code: 'fixture_failed', message: 'Fixture failure.', kind: 'unsupported', evidenceRefs: [] })
-  write('shared.txt', 'Current freeze.\n')
-  commit()
-  const current = admit(await captureInputSnapshot(root, { committed: true }), 'current')
+  if (!sameCommit) {
+    write('shared.txt', 'Current freeze.\n')
+    commit()
+  }
+  const current = admit(await captureInputSnapshot(root, { committed: true }), 'current',
+    sameCommit ? { ...scope, paths: ['.spec/demo'] } : scope)
   return { root, store, old, attempt, current, git, write, commit, put }
 }
 
@@ -59,12 +62,14 @@ test('freezes the clean main binding once and restores it after HEAD advances', 
   const original = lockCrossFreezeSource(f.store, f.current, stored.persistence, options)
   assert.ok(original.source)
   assert.equal(original.binding.oldOperationId, f.old.id)
+  assert.equal(original.source.legacyImpactEligible, true)
+  assert.equal('equivalenceOnly' in original.binding, false)
   assert.equal(original.binding.operationId, f.current.id)
   assert.equal(original.binding.inputId, f.current.input.id)
   assert.equal(original.binding.policyDigest, f.current.policyDigest)
   assert.equal(original.binding.provenanceDigest, original.source.provenance.digest)
   assert.deepEqual(original.binding.attemptIds, [f.attempt.id])
-  assert.deepEqual(lockCrossFreezeSource(f.store, f.current, stored.persistence), original)
+  assert.deepEqual(lockCrossFreezeSource(f.store, f.current, stored.persistence, { allowEquivalenceOnly: true }), original)
   f.write('shared.txt', 'Later main commit.\n')
   f.commit()
   f.write('untracked-newer.txt', 'Appeared after the source selection.\n')
@@ -73,6 +78,36 @@ test('freezes the clean main binding once and restores it after HEAD advances', 
   const late = lockCrossFreezeSource(f.store, f.current, slot().persistence, options)
   assert.equal(late.source, null)
   assert.equal(late.reason, 'source_head_changed')
+})
+
+test('persists a same-commit source for equivalence only and preserves that limit on cold reads', async t => {
+  const f = await fixture(t, true)
+  assert.notEqual(f.current.id, f.old.id)
+  assert.equal(f.current.input.id, f.old.input.id)
+  const { fence } = f.store.claimAttempt({ operationId: f.current.id, source: f.current.input.source, scope: f.current.scope, leaseMs: 10000 })
+  const persistence: CrossFreezeBindingPersistence = {
+    load: () => f.store.readOperation(f.current.id).crossFreezeBinding?.ref ?? null,
+    save: ref => f.store.lockCrossFreezeBinding(fence, ref),
+  }
+  const options = { allowEquivalenceOnly: true } as const
+  const locked = lockCrossFreezeSource(f.store, f.current, persistence, options)
+  assert.ok(locked.source)
+  assert.equal(locked.binding.version, 'cross-freeze-binding-v1')
+  assert.equal(locked.binding.equivalenceOnly, true)
+  assert.equal(locked.source.legacyImpactEligible, false)
+  assert.equal(locked.binding.oldOperationId, f.old.id)
+  assert.deepEqual(f.store.readOperation(f.current.id).crossFreezeBinding, { ref: locked.bindingRef, provenanceRef: locked.binding.provenanceRef })
+  const cold = { ...persistence, save: () => assert.fail('Replaced durable binding') }
+  const strictRead = lockCrossFreezeSource(f.store, f.current, cold)
+  assert.equal(strictRead.source, null)
+  assert.equal(strictRead.reason, 'binding_source_ineligible')
+  f.write('shared.txt', 'Advanced after the recorded decision.\n')
+  f.commit()
+  assert.deepEqual(lockCrossFreezeSource(f.store, f.current, cold, options), locked)
+  const { equivalenceOnly: _scope, ...legacyShape } = locked.binding
+  const uncovered = lockCrossFreezeSource(f.store, f.current, { load: () => f.put(legacyShape), save: () => assert.fail('Replaced durable binding') }, options)
+  assert.equal(uncovered.source, null)
+  assert.equal(uncovered.reason, 'binding_source_ineligible')
 })
 
 test('checks staged, unstaged, untracked, assume-unchanged and wrong-branch state before binding', async t => {

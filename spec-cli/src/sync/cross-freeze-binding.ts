@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { selectCrossFreezeSource, type CrossFreezeSource } from './cross-freeze-source.js'
 import type { BlobRef, SyncOperation } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import { identifyWorktree, readEvidence, sourceGit, writeEvidence } from './snapshot.js'
 import { frozenSyncCanonicalBranch } from './settings.js'
 import type { SyncStore } from './store.js'
@@ -24,6 +25,7 @@ type SelectedBinding = BindingBasis & {
   attemptIds: string[]
   provenanceRef: BlobRef
   provenanceDigest: string
+  equivalenceOnly?: true
 }
 type DeclinedBinding = BindingBasis & { kind: 'no-source'; reason: NoSourceReason }
 export type CrossFreezeBinding = SelectedBinding | DeclinedBinding
@@ -38,7 +40,7 @@ export type CrossFreezeBindingPersistence = {
   /** 原子保留首个决定并返回已持久化的胜出引用。 */
   save: (proposed: BlobRef) => BlobRef
 }
-type BindingOptions = { oldOperationId?: string; canonicalBranch?: string }
+type BindingOptions = { oldOperationId?: string; canonicalBranch?: string; allowEquivalenceOnly?: true }
 type Discovery = { source: CrossFreezeSource } | { reason: NoSourceReason; cause?: unknown }
 type Unavailable = Extract<Discovery, { reason: NoSourceReason }>
 
@@ -55,8 +57,8 @@ function isBinding(value: unknown): value is CrossFreezeBinding {
   const binding = value as Partial<SelectedBinding> & { reason?: unknown }
   if (binding.version !== 'cross-freeze-binding-v1' || ![binding.operationId, binding.inputId, binding.policyDigest, binding.canonicalBranch].every(field => typeof field === 'string' && field.length)
     || (binding.requestedOldOperationId !== null && (typeof binding.requestedOldOperationId !== 'string' || !binding.requestedOldOperationId))) return false
-  if ((value as { kind?: unknown }).kind === 'no-source') return NO_SOURCE_REASONS.some(reason => reason === binding.reason)
-  return binding.kind === 'selected' && typeof binding.oldOperationId === 'string' && binding.oldOperationId.length > 0
+  if ((value as { kind?: unknown }).kind === 'no-source') return binding.equivalenceOnly === undefined && NO_SOURCE_REASONS.some(reason => reason === binding.reason)
+  return (binding.equivalenceOnly === undefined || binding.equivalenceOnly === true) && binding.kind === 'selected' && typeof binding.oldOperationId === 'string' && binding.oldOperationId.length > 0
     && Array.isArray(binding.attemptIds) && binding.attemptIds.length > 0
     && binding.attemptIds.every(id => typeof id === 'string' && id.length > 0)
     && new Set(binding.attemptIds).size === binding.attemptIds.length && evidenceRef(binding.provenanceRef)
@@ -98,14 +100,17 @@ function restore(store: SyncStore, current: SyncOperation, basis: BindingBasis, 
     return invalid('binding_current_mismatch', bindingRef)
   if (value.kind === 'no-source') return { source: null, binding: value, bindingRef, reason: value.reason }
   if (value.requestedOldOperationId && value.oldOperationId !== value.requestedOldOperationId) return invalid('binding_invalid', bindingRef)
+  if (value.equivalenceOnly && !options.allowEquivalenceOnly) return invalid('binding_source_ineligible', bindingRef)
   let provenance: Buffer
   try { provenance = readEvidence(commonDir, value.provenanceRef) }
   catch (cause) { return invalid('binding_provenance_unreadable', bindingRef, cause) }
   let source: CrossFreezeSource | null
   try {
-    source = selectCrossFreezeSource(store, current, { canonicalBranch: value.canonicalBranch, oldOperationId: value.oldOperationId, expectedAttemptIds: value.attemptIds })
+    source = selectCrossFreezeSource(store, current, { canonicalBranch: value.canonicalBranch, oldOperationId: value.oldOperationId,
+      expectedAttemptIds: value.attemptIds, allowEquivalenceOnly: value.equivalenceOnly })
   } catch (cause) { return invalid('binding_source_ineligible', bindingRef, cause) }
-  if (!source) return invalid('binding_source_ineligible', bindingRef)
+  const legacyImpactEligible = value.equivalenceOnly !== true
+  if (!source || source.legacyImpactEligible !== legacyImpactEligible) return invalid('binding_source_ineligible', bindingRef)
   if (source.provenance.digest !== value.provenanceDigest || !provenance.equals(Buffer.from(JSON.stringify(source.provenance))))
     return invalid('binding_provenance_mismatch', bindingRef)
   return { source, binding: value, bindingRef }
@@ -121,7 +126,8 @@ export function lockCrossFreezeSource(store: SyncStore, operation: SyncOperation
   try { current = store.readOperation(operation.id) }
   catch (cause) { return invalid('binding_current_mismatch', saved, cause) }
   const canonicalBranch = frozenSyncCanonicalBranch(current.input)
-  if (options.canonicalBranch !== undefined && options.canonicalBranch !== canonicalBranch || current.origin !== 'initial' || current.retryOf || current.requestBlob || current.input.captureKind !== 'commit'
+  if (options.canonicalBranch !== undefined && options.canonicalBranch !== canonicalBranch
+    || !(options.allowEquivalenceOnly ? isCommittedApprovalOrigin(current.origin) : current.origin === 'initial') || current.retryOf || current.requestBlob || current.input.captureKind !== 'commit'
     || current.input.source.branch !== canonicalBranch || current.policyDigest !== operation.policyDigest
     || !isDeepStrictEqual(current.input, operation.input) || options.oldOperationId === '')
     return invalid('binding_current_mismatch', saved)
@@ -136,7 +142,8 @@ export function lockCrossFreezeSource(store: SyncStore, operation: SyncOperation
     if ('source' in outcome) {
       const { source } = outcome
       const binding: SelectedBinding = { ...basis, kind: 'selected', oldOperationId: source.operation.id,
-        attemptIds: source.attempts.map(attempt => attempt.id), provenanceRef: writeEvidence(commonDir, source.provenance), provenanceDigest: source.provenance.digest }
+        attemptIds: source.attempts.map(attempt => attempt.id), provenanceRef: writeEvidence(commonDir, source.provenance), provenanceDigest: source.provenance.digest,
+        ...(source.legacyImpactEligible ? {} : { equivalenceOnly: true }) }
       proposal = { source, binding, bindingRef: writeEvidence(commonDir, binding) }
     } else {
       const binding: DeclinedBinding = { ...basis, kind: 'no-source', reason: outcome.reason }

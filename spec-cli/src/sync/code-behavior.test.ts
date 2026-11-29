@@ -3616,6 +3616,7 @@ test('P0 作者证据拒绝后沿原 Git 草稿修复，先验完再派独审', 
       assert.equal(readFileSync(join(workspace, path), 'utf8'), oldText)
       assert.match(request.prompt, /原草稿的证据预检问题/)
       assert.match(request.prompt, /\/changes\/0\/deliveryBehavior/)
+      assert.match(request.prompt, /省略对运行假设的否定[^\n]+\/changes\/0\/counterexample/)
       assert.match(request.prompt, /\/facts\/0\/source/)
       assert.match(request.prompt, /code:src\/shutdown\.sh#cleanup[^"]*没有可信锚点解析器[^"]*不要更换符号重试[^"]*"[^\n]*\/facts\/1\/source/)
       assert.match(request.prompt, /code:src\/AGENTS\.md#shutdown[^"]*没有可信锚点解析器[^"]*"[^\n]*\/facts\/2\/source/)
@@ -3625,7 +3626,8 @@ test('P0 作者证据拒绝后沿原 Git 草稿修复，先验完再派独审', 
       ? { inputDigest: request.inputDigest, analysisDigest: pending.analysisDigest, verdict: 'accept', checkedPaths: task.requiredChangedPaths, checkedChangeIds: pending.analysis.changes.map(change => change.id), findings: [] }
       : { changes: task.requiredChangedPaths.map(path => ({ kind: 'refactor', paths: [path], affectedIds: ['RULE-EXPORT-05'], ruleIds: ['RULE-EXPORT-05'], originalIntent: '保留原业务', previousBehavior: '原业务', sourceBehavior: '原业务',
         deliveryBehavior: repaired ? `依赖事实 [[fact:${source}]]` : 'import app.entry 先抛 ImportError，属于第 7 行',
-        evidence: repaired ? `本轮正式必验 [[mandatory:${oracle.verificationId}:${oracle.testPath}#${oracle.testId}]]` : `错误归属 [[mandatory:${oracle.verificationId}:tests/export.test.mjs#focused-only]]`, counterexample: '不得改变权限' })),
+        evidence: repaired ? `本轮正式必验 [[mandatory:${oracle.verificationId}:${oracle.testPath}#${oracle.testId}]]` : `错误归属 [[mandatory:${oracle.verificationId}:tests/export.test.mjs#focused-only]]`,
+        counterexample: repaired ? '依赖声明保留，权限行为不变' : '这里没有观察到导入异常或首个失败位置' })),
       facts: [{ source, text: '可核对原函数定义' }, ...(repaired ? [] : [
         { source: 'code:src/shutdown.sh#cleanup', text: '退出时清理' },
         { source: 'code:src/AGENTS.md#shutdown', text: '记录退出故障' },

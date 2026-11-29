@@ -25,6 +25,8 @@ P1 只读独审的 `cancellation_pending` 在正式停止后按原请求和身�
 
 含analysisOnlyPartitions的全局P1读取另核共同whole P0、同计划、每区精确原P0 ref/正文及两种分区证据的完整互斥并集，并用同一聚合算法重算新inputDigest。仅分析P0 ref保活为JSON证据，不作为P1 round或raw；原局部强认证继续仅沿partitionEvidence进行。
 
+跨冻结 P1 等价证明属于精确局部结果。读取核对分区、旧作者/冻结身份、当前完整输入摘要和实际 Native seed。复用独审沿紧邻已批准局部原件核对原结论、输出、独审身份及其输入绑定，并引用当前只读请求以重算等价证明。原独审和真实草稿可属于不同冻结。全图仍按有序局部引用读取，经 [[sync-coordinator]] 核对真实旧 Git、Native 和 CAS。
+
 新SyncCheckpointRef在一次正常store动作中登记JSON wrapper与全部typed artifacts，保留原resultRef、JSON材料及精确UTF8 raw引用，避免中间出现无认证来源的raw pin。raw即使是合法JSON或形似sync-stage-v1也不取得stage、candidate、review或证据引用可达权限。
 
 保活收集与应用证据BFS共用精确BlobRef形状：只含合法sha256的引用及带artifacts的SyncCheckpointRef扩展建立CAS边，扩展中的真实引用继续递归收集。内联字节包（如bytes/sha256/gzip）的摘要不建立独立CAS引用；其原字节、长度和SHA继续由原运输协议核验。真正引用的缺失或损坏仍显式失败，untrusted_final仍只沿精确原文/ref专门分支和原失败身份认证。

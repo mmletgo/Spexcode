@@ -95,6 +95,8 @@ export type SyncOperation = {
   dispatchMessageId: string; delivery: WorktreeIdentity | null; deliveryPlan: DeliveryPlan; createdAtMs: number; updatedAtMs: number
 }
 export type DeliveryPlan = { canonicalRoot: string; branch: string; baseCommit: string }
+export const isCommittedApprovalOrigin = (origin: SyncOperation['origin'] | undefined): boolean =>
+  origin === 'initial' || origin === 'code' || origin === 'spec' || origin === 'combined'
 export type ComposedInputRef = { sourceInputId: string; previousBaselinePairId: string | null; baselineSelectionDigest?: string; tree: string; manifestBlob: BlobRef; contentDigest: string; requestBlob?: BlobRef; authorProjectionBlob?: BlobRef; compositionEvidenceBlob?: BlobRef }
 export type PublicationHeads = { selection: FrozenBaselineSelection; unknownPaths: { path: string; reason: string }[] }
 export type PublicationBase = { parentCommit: string; parentTree: string; parentManifestBlob: BlobRef; provenanceBlob: BlobRef; composed: ComposedInputRef }

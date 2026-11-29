@@ -12,6 +12,7 @@ import { configuredSessionApplication } from '../session-application.js'
 import { readRecord, writeRecord } from '../session-record.js'
 import { StructuredSessionError, structuredExecutionPolicy } from '../session-structured-policy.js'
 import { sessionIdForCreateKey } from '../sessions.js'
+import { syncCheckpointArtifacts } from './checkpoint-evidence.js'
 import { readCodeBehaviorContext } from './code-behavior.js'
 import { prepareP1ReviewChallenge, prepareSyncAdmission, runSyncOperation } from './coordinator.js'
 import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-types.js'
@@ -19,6 +20,7 @@ import { CROSS_FREEZE_IMPACT_PURPOSE, type CrossFreezeImpactEvidence, type Cross
 import { p1ReviewDiagnosticEvidence, p1ReviewDiagnosticMarker } from './elaboration-review-challenge.js'
 import { ELABORATION_BOUNDARIES, type ElaborationResult } from './elaboration-types.js'
 import { outputErrors } from './elaboration-schema.js'
+import type { GenerationResult } from './generation-types.js'
 import type { NativeRunCheckpoint } from './native-run.js'
 import { migrateSyncStore } from './migrations.js'
 import type { BlobRef, P1ReviewChallenge, SyncAttempt } from './operation-types.js'
@@ -30,10 +32,39 @@ const fixture = new URL('../../test/fixtures/spec-sync/export-repo/', import.met
 const targetPath = '.spec/export/export-contract/spec.md'
 const sourcePath = 'src/export.js'
 const stopBeforeGeneration = 'fixture reached P1 whole before generation'
+const stopAfterCandidateReview = 'fixture reached P2 whole after independent review'
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1 复用与冷验 ' + mode, async t => {
+const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes',
+  'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
+  'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
+  'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
+  'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
+  'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
+  'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role',
+  'identical-visible-tree-p2-builder-planning-formal-retry-precise',
+  'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
+  'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
+  'impact-format-formal-retry-missing-sibling-reviewer'] as const
+for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
+  const identical = mode.startsWith('identical-visible-tree')
+  const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
+  const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
+  const builderThreeFreezes = reuseBuilder && mode.endsWith('three-freezes')
+  const plannedBuilder = mode.startsWith('identical-visible-tree-p2-builder-planning')
+  const formalP2Retry = mode.startsWith('identical-visible-tree-p2-builder-planning-formal-retry')
+  const wrongExpansionRole = mode === 'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role'
+  const preciseP2Retry = mode === 'identical-visible-tree-p2-builder-planning-formal-retry-precise'
+  const formalP2RetryCalls = mode.endsWith('generation-budget') ? 2 : 1
+  const candidateReview = mode.startsWith('identical-visible-tree-p2')
+  const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
+  const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
+  const specToCode = mode === 'identical-visible-tree-spec-to-code'
+  const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview && !plannedBuilder
+  const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
+  const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
+  const missingOldReviewer = mode === 'identical-visible-tree-missing-old-reviewer'
   const oldApproved = mode !== 'old-unapproved', operatorChallenge = mode === 'operator-challenge'
   const formalImpactRetry = mode.startsWith('impact-format-formal-retry')
   const retryImpactFormat = mode === 'impact-format-retry' || formalImpactRetry
@@ -73,6 +104,34 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
       writeFileSync(join(root, to), source, 'utf8')
     }
   }
+  const parentPath = '.spec/export/spec.md', parentId = 'REQ-PARENT-EXPORT'
+  if (parentInterface) {
+    writeFileSync(join(root, parentPath), `---
+title: 导出接口
+contract-schema: sync-v1
+---
+
+## raw source
+
+任务完成后允许所有者下载首次发布的导出结果。
+
+## expanded spec
+
+### REQ
+
+| id | goal | source | constraints | success | depends-on |
+| --- | --- | --- | --- | --- | --- |
+| ${parentId} | 下载首次导出结果 | user:raw | 仅所有者可下载 | 返回首次发布结果 | - |
+`, 'utf8')
+    const leaf = readFileSync(join(root, targetPath), 'utf8')
+      .replace('| FLOW-EXPORT-01 | REQ-EXPORT-01 |', `| FLOW-EXPORT-01 | REQ-EXPORT-01,${parentId} |`)
+      .replace('| AC-EXPORT-03 | RULE-EXPORT-01 |', `| AC-EXPORT-03 | ${parentId},RULE-EXPORT-01 |`)
+    writeFileSync(join(root, targetPath), leaf, 'utf8')
+  }
+  if (plannedBuilder) {
+    const leaf = readFileSync(join(root, targetPath), 'utf8').replace(/^code:\n  - src\/export\.js#ExportService\n/m, '')
+    writeFileSync(join(root, targetPath), leaf, 'utf8')
+  }
   writeFileSync(join(root, '.spec/spexcode.json'), JSON.stringify({ mainBranch: 'main', harnesses: [] }), 'utf8')
   git(root, 'init', '-q', '-b', 'main')
   commit('old clean committed initial')
@@ -86,26 +145,30 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
     store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
   }
   const targets = [{ nodeId: 'export-contract', path: targetPath, decision: 'EXPORT-POLICY' },
-    ...(retryImpactFormat ? [{ nodeId: 'import-contract', path: siblingTarget, decision: 'IMPORT-POLICY' }] : [])]
+    ...(retryImpactFormat ? [{ nodeId: 'import-contract', path: siblingTarget, decision: 'IMPORT-POLICY' }] : []),
+    ...(parentInterface ? [{ nodeId: 'export', path: parentPath, decision: 'EXPORT-INTERFACE' }] : [])]
   const targetSources = new Map(targets.map(({ path }) => [path, readFileSync(join(root, path), 'utf8')]))
   const environment = { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
     memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } as const
   const verifications = targets.flatMap(({ nodeId, path }) => parseContract({ nodeId, path, source: targetSources.get(path)! }).contract!.items
     .filter(item => item.kind === 'VERIFY').map(({ id, command, cwd, timeoutMs }) => ({ definition: { id, command, cwd, timeoutMs }, environment })))
   const sourcePaths = retryImpactFormat ? [sourcePath, siblingSource] : [sourcePath]
-  const plan: SyncCoordinatorPlan = {
-    version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
-    intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
+  let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
+    version: 'sync-coordinator-v2', direction: mode === 'identical-visible-tree-p2-builder-combined' ? 'combined' : specToCode || reuseBuilder ? 'spec_to_code' : 'code_to_spec', agentWorkflow: 'native-worktree-v1',
+    intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: reuseBuilder ? ['.spec', 'src', 'tests'] : ['.spec'],
     targets: targets.map(({ nodeId, path }) => ({ nodeId, path })),
     facts: targets.map(({ path, decision }) => ({ source: 'decision:' + decision, text: targetSources.get(path)! })), verifications, mandatoryTests: [],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
   }
   const admit = async (input: typeof oldInput, name: string) => {
-    const executionScope = { paths: [...targets.map(target => target.path), ...sourcePaths], contractIds: [], flowIds: [] }
-    const selected = operatorChallenge || retryImpactFormat ? store.readBaselineSelection(input.source, executionScope.paths.map(path => ({ kind: 'path' as const, path }))) : undefined
+    const executionScope = { paths: [...targets.map(target => target.path), ...sourcePaths, ...(preciseP2Retry ? ['tests/export.test.mjs'] : [])], contractIds: [], flowIds: [] }
+    const resources = executionScope.paths.map(path => ({ kind: 'path' as const, path }))
+    const ids = preciseP2Retry ? parseContract({ nodeId: 'export-contract', path: targetPath, source: targetSources.get(targetPath)! }).contract!.items
+      .filter(item => item.kind !== 'VERIFY').map(item => ({ kind: item.kind === 'FLOW' ? 'flow' as const : 'contract' as const, id: item.id })) : []
+    const selected = operatorChallenge || retryImpactFormat || preciseP2Retry ? store.readBaselineSelection(input.source, [...resources, ...ids]) : undefined
     if (selected && !('selection' in selected)) assert.fail(selected.failure.message)
     const next = store.admitAndEnqueue(await prepareSyncAdmission(input, plan, {
-      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
+      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && !reuseBuilder && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
       managedRoot, model: 'claude:default', ...(selected ? { baselineSelection: selected.selection, executionScope } : {}),
     }))
     assert.equal(next.retryOf, undefined)
@@ -120,6 +183,7 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   let firstImpactOwner: string | undefined, failedImpactOwner: string | undefined
   const old = await admit(oldInput, 'p1-old-initial')
   let active = old
+  let stopBeforeP2 = false
   let challenge: P1ReviewChallenge | undefined
   let rejectedReviewSeed: { baseCommit: string; tree: string; mode: 'read' } | undefined
   const options: SyncCoordinatorOptions = {
@@ -139,8 +203,8 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as CrossFreezeImpactEvidence['binding']
             & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[]; approvalFile: string | null }
           impact = material.stage; owner = material.owner
-          assert.deepEqual(material.changes.map(change => change.path), sourcePaths)
-          assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 comment only/)
+          assert.deepEqual(material.changes.map(change => change.path), identical ? [] : sourcePaths)
+          if (!identical) assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 comment only/)
           assert.equal(material.previous.commit, oldInput.headCommit)
           assert.equal(material.current.commit, active.input.headCommit)
           if (impact === 'p1') {
@@ -174,7 +238,7 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
           const { task, pendingAnalysis } = readCodeBehaviorContext(request, commonDir)
           const paths = task.requiredChangedPaths as string[]
           owner = (task.partition as { id: string }).id
-          const rule = paths.includes(siblingSource) ? 'RULE-IMPORT-05' : 'RULE-EXPORT-05'
+          const rule = paths.includes(parentPath) ? parentId : paths.includes(siblingSource) ? 'RULE-IMPORT-05' : 'RULE-EXPORT-05'
           draft = pendingAnalysis ? {
             inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept',
             checkedPaths: paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id), findings: [],
@@ -185,6 +249,28 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
         } else if (request.purpose === 'elaboration_generate') {
           draft = { version: 'elaboration-target-rows-v3', changes: [],
             applicability: ELABORATION_BOUNDARIES.map(boundary => ({ boundary, applies: false, basis: '现有冻结契约逐值保留', affectedIds: [] })) }
+        } else if (plannedBuilder && request.purpose === 'implementation_plan') {
+          assert.equal(seed.mode, 'read')
+          output = { version: 'sync-implementation-plan-v1', paths: [sourcePath] }
+        } else if (reuseBuilder && request.purpose === 'code_generate') {
+          assert.equal(seed.mode, 'edit')
+          owner = request.requestKey.split(':generation:partition:')[1].slice(0, -':code_generate'.length)
+          const source = join(workspace, sourcePath)
+          writeFileSync(source, readFileSync(source, 'utf8') + '\n// Real implementation builder commit\n', 'utf8')
+          if (plannedBuilder) {
+            const spec = join(workspace, targetPath)
+            writeFileSync(spec, readFileSync(spec, 'utf8').replace('contract-schema: sync-v1\n', 'contract-schema: sync-v1\ncode:\n  - src/export.js#ExportService\n'), 'utf8')
+          }
+          git(workspace, 'add', sourcePath, ...(plannedBuilder ? [targetPath] : []))
+          git(workspace, 'commit', '-qm', 'Native fixture implements the authorized source')
+          output = { summary: 'Native fixture changed the source in Git' }
+        } else if (candidateReview && request.purpose === 'code_review') {
+          assert.equal(seed.mode, 'read')
+          const binding = JSON.parse(request.prompt.split('\n候选绑定:\n')[1]) as { inputId: string; candidateDigest: string; requiredIds: string[]; candidateTree: string }
+          assert.equal(binding.candidateTree, seed.tree)
+          const reviewOnly = request.requestKey.split(':generation:final:')[1]
+          owner = reviewOnly.slice(0, -':code_review'.length)
+          output = { inputId: binding.inputId, candidateDigest: binding.candidateDigest, verdict: 'accept', checkedIds: binding.requiredIds, findings: [] }
         } else {
           assert.equal(request.purpose, 'elaboration_review')
           assert.equal(seed.mode, 'read')
@@ -192,7 +278,7 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
           owner = task.partitionBinding.partitionId
           const reviewedPath = task.targets[0].path
           assert.equal(readFileSync(join(workspace, reviewedPath), 'utf8'), targetSources.get(reviewedPath))
-          if (active.id !== old.id) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
+          if (active.id !== old.id && !identical) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
           if (operatorChallenge && active.id !== old.id && !challenge) {
             rejectedReviewSeed = { ...seed, mode: 'read' }
             output = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{
@@ -243,27 +329,47 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   const runUntilP1 = async () => {
     const checkpoint = store.checkpoint.bind(store)
     store.checkpoint = (fence, ref) => {
-      const { stage, resultRef } = read<{ stage?: string; resultRef: BlobRef }>(ref)
+      const wrapper = read<{ stage?: string; resultRef: BlobRef }>(ref)
+      const { stage, resultRef } = wrapper
+      if (reviewRules && active.id !== old.id && stage === 'elaboration-draft-protocol') {
+        const { reviewItemIdGuidance, ...changed } = read<Record<string, unknown>>(resultRef)
+        assert.equal(reviewItemIdGuidance, 'contract-item-ids-v1')
+        const replacement = writeEvidence(commonDir, changed)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(changed, replacement) })
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with frozen review guidance')
+      }
       if (retryImpactFormat && active.id !== old.id && stage === 'partition-budget' && store.readAttempt(fence.attemptId).number === 2) {
         store.assertWriteFence(fence)
         omittedBudgetHint = read(resultRef)
         return store.readAttempt(fence.attemptId)
       }
+      if (omitV2Edge && active.id !== old.id && stage === 'generation' && interruptAfter === stage) {
+        const original = read<GenerationResult>(resultRef), edge = original.partitionEvidence?.find(item => item.partitionId.startsWith('edge:'))
+        assert.ok(edge?.inheritedReview)
+        const filtered = { ...original, partitionEvidence: original.partitionEvidence!.filter(item => item !== edge), traces: original.traces.filter(trace => trace.sessionId !== edge.traces[0].sessionId) }
+        const replacement = writeEvidence(commonDir, filtered)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(filtered, replacement) })
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture resumes with a missing independently required edge')
+      }
       const saved = checkpoint(fence, ref)
       if (failAfterP0 && stage === 'analysis') throw new StructuredSessionError('unsupported', 'fixture stopped after P0 and before P1 dispatch')
       if (stage && stage === interruptAfter) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture exits after saving ' + stage)
-      if (stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
+      if (candidateReview && stage === 'generation' && (active.id === old.id || builderThreeFreezes)) throw new StructuredSessionError('unsupported', stopAfterCandidateReview)
+      if ((!candidateReview || stopBeforeP2) && stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
       return saved
     }
     try { return await runSyncOperation(store, active.id, options) }
     finally { store.checkpoint = checkpoint }
   }
   const first = await runUntilP1()
-  assert.equal(first.failure?.message, stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
+  assert.equal(first.failure?.message, candidateReview ? stopAfterCandidateReview : stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
   assert.equal(first.operation.phase, 'failed')
   assert.deepEqual(calls.map(call => call.purpose), [
-    ...targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
+    ...((!specToCode && !reuseBuilder) || preciseP2Retry ? targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']) : []),
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
+    ...plannedBuilder ? ['implementation_plan'] : [],
+    ...reuseBuilder ? ['code_generate'] : [],
+    ...candidateReview ? plannedBuilder ? ['code_review'] : ['code_review', 'code_review'] : [],
   ])
   const [oldAttempt] = store.listAttempts(old.id), oldStages = stages(oldAttempt)
   const oldStage = [...oldStages].find(([key]) => /^partition:[^:]+:elaboration$/.test(key))
@@ -277,13 +383,312 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   assert.equal(store.readRetryEligibility(old.id).eligible, true)
   const oldDraft = readStageDraft(commonDir, oldRound.draft, oldRound.draft)
 
-  for (const path of sourcePaths) writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8') + '\n// H2 comment only\n', 'utf8')
-  commit('new clean committed initial')
+  if (changedParallel) {
+    plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
+    options.plan = plan
+  } else if (identical) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
+  else {
+    for (const path of sourcePaths) writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8') + '\n// H2 comment only\n', 'utf8')
+    commit('new clean committed initial')
+  }
   const currentInput = await captureInputSnapshot(root, { committed: true })
   reopen()
   active = await admit(currentInput, 'p1-current-initial')
   const oldBefore = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }
   assert.equal(oldBefore.operation.phase, 'superseded')
+  if (candidateReview) {
+    const previous = read<GenerationResult>(oldStages.get('generation')!), oldEvidence = previous.partitionEvidence!
+    assert.ok(previous.reviewPassed && previous.candidateValidated)
+    assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, plannedBuilder ? 0 : 1)
+    const originalCurrent = active
+    if (formalP2Retry) {
+      stopBeforeP2 = true
+      const stopped = await runUntilP1()
+      assert.equal(stopped.failure?.message, stopBeforeGeneration, JSON.stringify(stopped.failure))
+      assert.equal(stopped.operation.phase, 'failed')
+      assert.ok(stopped.operation.crossFreezeBinding)
+      assert.equal(store.readRetryEligibility(active.id).eligible, true)
+      assert.ok(stages(store.listAttempts(active.id)[0]).has('elaboration'))
+      assert.equal(stages(store.listAttempts(active.id)[0]).has('partition-generation-budget'), false)
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      stopBeforeP2 = false
+      reopen()
+      const retry = store.admitAndEnqueue(await prepareSyncAdmission(currentInput, plan, {
+        ingressKey: 'p2-formal-retry-before-generation', rootCauseId: 'p2-formal-retry-before-generation', retryOf: originalCurrent.id,
+        origin: originalCurrent.origin, budget: { maxAttempts: 1, maxCalls: formalP2RetryCalls, maxRepairs: 0, timeoutMs: 120_000 },
+        managedRoot, model: 'claude:default', baselineSelection: store.readBusinessBaselineSelection(originalCurrent.id),
+        executionScope: originalCurrent.scope, impactDigest: originalCurrent.impactDigest,
+      }))
+      active = store.ackDispatch(currentInput.source.repositoryId, retry.dispatchMessageId)
+      assert.equal(active.input.id, originalCurrent.input.id)
+      assert.equal(active.crossFreezeBinding, undefined)
+    }
+    if (!builderThreeFreezes) interruptAfter = 'generation'
+    const oldEdge = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!
+    const edgeRecord = builderReviewOnly ? realpathSync(sessionRecordPath(oldEdge.traces[0].sessionId)) : undefined
+    const hiddenEdge = join(parent, 'previous-edge-reviewer.runtime.json')
+    if (edgeRecord) {
+      assert.ok(edgeRecord.startsWith(realpathSync(testHome) + sep))
+      renameSync(edgeRecord, hiddenEdge)
+    }
+    let result: Awaited<ReturnType<typeof runUntilP1>>
+    try { result = await runUntilP1() }
+    finally { if (edgeRecord) renameSync(hiddenEdge, edgeRecord) }
+    const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
+    const current = store.listAttempts(active.id)[0], currentStages = stages(current)
+    if (builderThreeFreezes) assert.equal(result.failure?.message, stopAfterCandidateReview, JSON.stringify(result.failure))
+    else assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
+    const expectedCalls = builderReviewOnly ? ['code_review'] : []
+    assert.deepEqual(currentCalls(), expectedCalls, '保留等价实际构建，独审只派缺失分区')
+    if (formalP2Retry) {
+      const partitionBudget = read<{ minimumCalls: number }>(currentStages.get('partition-budget')!)
+      const generationBudget = read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!)
+      assert.equal(partitionBudget.minimumCalls > formalP2RetryCalls, formalP2RetryCalls === 1)
+      assert.ok(generationBudget.minimumCalls > formalP2RetryCalls)
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const expanded = store.readOperation(active.id)
+      assert.equal(expanded.crossFreezeBinding, undefined)
+      assert.ok(expanded.contractScopeExpansions?.length)
+      assert.notDeepEqual(expanded.scope.contractIds, originalCurrent.scope.contractIds)
+      if (preciseP2Retry) {
+        assert.ok(originalCurrent.baselineSelection)
+        assert.equal(expanded.baselineSelection?.digest, originalCurrent.baselineSelection.digest)
+        assert.equal(expanded.readSetDigest, originalCurrent.readSetDigest)
+      }
+    }
+    if (!reuseBuilder) {
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const budget = active.budget
+      assert.ok('maxCalls' in budget)
+      assert.ok(read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!).minimumCalls > budget.maxCalls)
+    }
+    const carried = read<GenerationResult>(currentStages.get('generation')!)
+    assert.ok(carried.reviewPassed && carried.candidateValidated)
+    assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
+    assert.equal(carried.candidate?.tree, previous.candidate?.tree)
+    if (omitV2Edge) {
+      assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.filter(member => !member.partitionId.startsWith('edge:')).map(member => member.partitionId))
+      interruptAfter = undefined
+      reopen()
+      const rejected = await runUntilP1()
+      assert.equal(rejected.failure?.code, 'accepted_review_binding')
+      assert.match(rejected.failure?.message ?? '', /完整分区及依赖边/)
+      assert.deepEqual(currentCalls(), [])
+      assert.equal(stages(store.listAttempts(active.id)[0]).has('export'), false)
+      return
+    }
+    if (reuseBuilder) {
+      const builder = previous.traces.find(trace => trace.purpose === 'code_generate')
+      assert.ok(builder)
+      assert.deepEqual(carried.traces.filter(trace => trace.purpose === 'code_generate'), [builder])
+      assert.match(git(root, 'show', `${carried.candidate!.tree}:${sourcePath}`), /Real implementation builder commit/)
+    }
+    assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.map(member => member.partitionId))
+    for (const member of carried.partitionEvidence!) {
+      const original = oldEvidence.find(item => item.partitionId === member.partitionId)!
+      if (builderReviewOnly && member.partitionId === oldEdge.partitionId) {
+        assert.equal(member.inheritedReview, undefined)
+        assert.notEqual(member.traces[0].sessionId, original.traces[0].sessionId)
+        assert.equal(member.review.candidateDigest, carried.candidate?.digest)
+        continue
+      }
+      const originalReview = oldStages.get(`partition:${member.partitionId}:candidate-review`)
+      assert.deepEqual(member.inheritedReview?.resultRef, originalReview)
+      assert.equal(member.inheritedReview?.fromOperationId, old.id)
+      assert.equal(member.inheritedReview?.fromAttemptId, oldAttempt.id)
+      assert.deepEqual(member.traces, original.traces)
+      assert.deepEqual(member.review, original.review)
+    }
+    if (builderThreeFreezes) {
+      const middle = active
+      git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical Git tree')
+      reopen()
+      active = await admit(await captureInputSnapshot(root, { committed: true }), 'p2-third-initial')
+      const third = await runUntilP1()
+      assert.equal(third.failure?.message, stopAfterCandidateReview, JSON.stringify(third.failure))
+      assert.deepEqual(currentCalls(), [])
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const lastStages = stages(store.listAttempts(active.id)[0]), last = read<GenerationResult>(lastStages.get('generation')!)
+      assert.equal(last.candidate?.tree, previous.candidate?.tree)
+      assert.deepEqual(last.traces, previous.traces)
+      assert.equal(last.inheritedBuilders?.length, 1)
+      const builder = read<GenerationResult>(last.inheritedBuilders![0].resultRef)
+      assert.equal(builder.inheritedBuilder?.fromOperationId, middle.id)
+      assert.deepEqual(builder.inheritedBuilder?.resultRef, carried.inheritedBuilders![0].resultRef)
+      assert.deepEqual(last.partitionEvidence?.map(item => item.inheritedReview?.fromOperationId), oldEvidence.map(() => middle.id))
+      if (plannedBuilder) {
+        const plan = read<import('./partition-execution.js').FileWriterPlan>(last.fileWriterPlanRef!)
+        const previousPlan = read<import('./partition-execution.js').FileWriterPlan>(carried.fileWriterPlanRef!)
+        assert.equal(plan.inheritedPlans?.length, 1)
+        assert.deepEqual(plan.traces, previousPlan.traces)
+        const local = read<import('./partition-execution.js').ImplementationPlanProposal>(plan.inheritedPlans![0].resultRef)
+        assert.equal(local.inheritedPlan?.fromOperationId, middle.id)
+        assert.deepEqual(local.inheritedPlan?.resultRef, previousPlan.inheritedPlans![0].resultRef)
+      }
+      return
+    }
+    if (builderReviewOnly || plannedBuilder) {
+      interruptAfter = 'export-intent'
+      reopen()
+      const resumed = await runUntilP1()
+      assert.equal(resumed.status, 'recovery_required', JSON.stringify(resumed.failure))
+      assert.ok(stages(store.listAttempts(active.id)[0]).has('export-intent'), '冷验已承接构建和新独审后进入当前正式验收')
+      assert.deepEqual(currentCalls(), expectedCalls)
+    }
+    if (plannedBuilder) {
+      const planner = previous.traces.find(trace => trace.purpose === 'implementation_plan')
+      assert.ok(planner)
+      assert.deepEqual(carried.traces.filter(trace => trace.purpose === 'implementation_plan'), [planner])
+    }
+    if (formalP2Retry) {
+      const binding = store.readOperation(originalCurrent.id).crossFreezeBinding!.ref
+      const fileWriterPlan = read<import('./partition-execution.js').FileWriterPlan>(carried.fileWriterPlanRef!)
+      const proposal = read<import('./partition-execution.js').ImplementationPlanProposal>(fileWriterPlan.inheritedPlans![0].resultRef)
+      assert.deepEqual(proposal.inheritedPlan?.bindingRef, binding)
+      assert.deepEqual(read<GenerationResult>(carried.inheritedBuilders![0].resultRef).inheritedBuilder?.bindingRef, binding)
+      assert.deepEqual(carried.partitionEvidence!.map(member => member.inheritedReview?.bindingRef), [binding])
+      if (formalP2RetryCalls === 1) {
+        protocol.withTransaction(tx => {
+          if (wrongExpansionRole) {
+            const unrelated = currentStages.get('partition-plan')!
+            assert.ok(readEvidence(commonDir, unrelated).length)
+            tx.exec("UPDATE sync_operations SET record_json=json_set(record_json,'$.contractScopeExpansions[0].evidenceRef.sha256',?) WHERE id=?", unrelated.sha256, active.id)
+          } else tx.exec("UPDATE sync_operations SET record_json=json_remove(record_json,'$.contractScopeExpansions') WHERE id=?", active.id)
+        })
+        interruptAfter = wrongExpansionRole ? 'export' : undefined
+        reopen()
+        const rejected = await runUntilP1()
+        assert.equal(rejected.failure?.code, 'cross_freeze_p1_approval_binding', JSON.stringify(rejected.failure))
+        assert.deepEqual(currentCalls(), [])
+        assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
+        assert.deepEqual({ operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }, oldBefore)
+        return
+      }
+    }
+    const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === (plannedBuilder ? 'implementation_plan' : 'code_generate'))!.sessionId
+      : oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
+    const path = realpathSync(sessionRecordPath(lost)), backup = join(parent, 'historical-edge-reviewer.runtime.json')
+    assert.ok(path.startsWith(realpathSync(testHome) + sep))
+    renameSync(path, backup)
+    try {
+      interruptAfter = undefined
+      reopen()
+      const rejected = await runUntilP1()
+      assert.equal(rejected.failure?.code, plannedBuilder ? 'accepted_implementation_plan_binding' : reuseBuilder ? 'accepted_builder_binding' : 'accepted_review_binding', JSON.stringify(rejected.failure))
+      assert.deepEqual(currentCalls(), expectedCalls, '缺失的原构建或独审不静默补签或重派')
+      assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
+    } finally {
+      renameSync(backup, path)
+    }
+    assert.deepEqual({ operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }, oldBefore)
+    return
+  }
+  if (identical) {
+    assert.equal(currentInput.headCommit === oldInput.headCommit, changedParallel)
+    assert.equal(currentInput.immutableTree, oldInput.immutableTree)
+    interruptAfter = localKey
+    if (reviewRules) {
+      const prepared = await runUntilP1()
+      assert.equal(prepared.status, 'recovery_required', JSON.stringify(prepared.failure))
+      assert.equal(stages(store.listAttempts(active.id)[0]).has(localKey), false)
+      reopen()
+    }
+    const interrupted = await runUntilP1()
+    assert.equal(interrupted.status, 'recovery_required', JSON.stringify(interrupted.failure))
+    const approvedRef = stages(store.listAttempts(active.id)[0]).get(localKey)
+    assert.ok(approvedRef)
+    const approved = read<ElaborationResult>(approvedRef), round = approved.rounds.at(-1)!
+    const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
+    const expectedCalls = reviewRules ? ['elaboration_review'] : []
+    assert.deepEqual(currentCalls(), expectedCalls)
+    assert.equal(store.readBudgetUsage(active.id).callsUsed, expectedCalls.length)
+    assert.notEqual(approved.inputDigest, original.inputDigest)
+    assert.deepEqual(round.draft, oldRound.draft)
+    if (reviewRules) {
+      assert.equal(round.inheritedReview, undefined)
+      assert.notEqual(round.traces[1].sessionId, oldRound.traces[1].sessionId)
+      assert.deepEqual(round.traces[0], oldRound.traces[0])
+      assert.equal(round.review?.inputDigest, approved.inputDigest)
+    } else {
+      assert.ok(round.inheritedReview)
+      assert.deepEqual(round.review, oldRound.review)
+      assert.deepEqual(round.traces, oldRound.traces)
+    }
+    assert.equal(round.crossFreezeAuthor?.oldOperationId, old.id)
+    assert.deepEqual(round.crossFreezeAuthor?.oldResultRef, oldRef)
+    interruptAfter = undefined
+    reopen()
+    if (missingOldReviewer) {
+      const path = realpathSync(sessionRecordPath(oldRound.traces[1].sessionId)), backup = join(parent, 'historical-reviewer.runtime.json')
+      assert.ok(path.startsWith(realpathSync(testHome) + sep))
+      assert.equal(readRecord(oldRound.traces[1].sessionId)?.structuredExecution?.state, 'completed')
+      renameSync(path, backup)
+      try {
+        const rejected = await runUntilP1()
+        assert.equal(rejected.failure?.code, 'cross_freeze_p1_approval_binding', JSON.stringify(rejected.failure))
+        assert.equal(stages(store.listAttempts(active.id)[0]).has('elaboration'), false)
+        assert.deepEqual(currentCalls(), expectedCalls)
+        assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), approvedRef)
+      } finally {
+        renameSync(backup, path)
+      }
+      return
+    }
+    const replay = await runUntilP1()
+    assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
+    assert.deepEqual(currentCalls(), expectedCalls)
+    assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), approvedRef)
+    if (threeFreezes) {
+      const middle = active
+      git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical Git tree')
+      const thirdInput = await captureInputSnapshot(root, { committed: true })
+      assert.notEqual(thirdInput.headCommit, currentInput.headCommit)
+      assert.equal(thirdInput.immutableTree, oldInput.immutableTree)
+      reopen()
+      active = await admit(thirdInput, 'p1-third-initial')
+      if (reviewRules) {
+        const order = await runUntilP1()
+        assert.equal(order.status, 'recovery_required', JSON.stringify(order.failure))
+        reopen()
+      }
+      interruptAfter = localKey
+      const saved = await runUntilP1()
+      assert.equal(saved.status, 'recovery_required', JSON.stringify(saved.failure))
+      assert.deepEqual(currentCalls(), [])
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const thirdRef = stages(store.listAttempts(active.id)[0]).get(localKey)!
+      const third = read<ElaborationResult>(thirdRef), thirdRound = third.rounds.at(-1)!
+      assert.ok(thirdRound.inheritedReview)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldOperationId, middle.id)
+      assert.deepEqual(thirdRound.crossFreezeAuthor?.oldResultRef, approvedRef)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldAttemptId, oldAttempt.id)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldInputId, oldInput.id)
+      assert.equal(thirdRound.crossFreezeAuthor?.oldInputDigest, original.inputDigest)
+      assert.deepEqual(thirdRound.draft, oldRound.draft)
+      assert.deepEqual(thirdRound.review, round.review)
+      assert.deepEqual(thirdRound.traces, round.traces)
+      interruptAfter = undefined
+      reopen()
+      const cold = await runUntilP1()
+      assert.equal(cold.failure?.message, stopBeforeGeneration, JSON.stringify(cold.failure))
+      assert.deepEqual(currentCalls(), [])
+      assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), thirdRef)
+      assert.deepEqual(read<ElaborationResult>(approvedRef), approved)
+    }
+    if (parentInterface) {
+      const whole = read<ElaborationResult>(stages(store.listAttempts(active.id)[0]).get('elaboration')!)
+      assert.equal(whole.partitionSeal?.passed, true)
+      const locals = whole.partitionEvidence!.map(({ resultRef }) => read<ElaborationResult>(resultRef))
+      const parent = locals.find(result => result.phase === 'interface_seed')!
+      assert.ok(parent.rounds.at(-1)?.inheritedReview)
+      const parentSpec = parseContract({ nodeId: 'export', path: parentPath, source: parent.changes[0].source }).contract!
+      assert.ok(parentSpec.items.some(item => item.id === parentId && item.kind === 'REQ'))
+      assert.ok(locals.find(result => result.phase === undefined)?.rounds.at(-1)?.inheritedReview)
+    }
+    assert.deepEqual(read<ElaborationResult>(oldRef), original)
+    assert.deepEqual({ operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }, oldBefore)
+    return
+  }
   let p0Carrier: string | undefined
   if (mode === 'formal-retry-before-p1') {
     const originalCurrent = active
@@ -560,7 +965,8 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   assert.equal(round.crossFreezeAuthor?.oldOperationId, old.id)
   assert.equal(round.crossFreezeAuthor?.oldAttemptId, oldAttempt.id)
   assert.deepEqual(round.crossFreezeAuthor?.oldResultRef, oldRef)
-  assert.deepEqual(round.crossFreezeAuthor?.impactReviewRef, impactRef)
+  assert.equal(round.crossFreezeAuthor?.version, 'elaboration-cross-freeze-author-v1')
+  assert.deepEqual(round.crossFreezeAuthor.impactReviewRef, impactRef)
   assert.deepEqual(round.draft, oldRound.draft)
   assert.deepEqual(round.output, oldRound.output)
   assert.deepEqual(round.traces[0], oldRound.traces[0])

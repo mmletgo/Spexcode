@@ -14,6 +14,7 @@ import type { CrossFreezeBinding } from './cross-freeze-binding.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
 import type { ElaborationResult } from './elaboration-types.js'
 import type { P0ReviewChallenge, P1ReviewChallenge, PublicationBase, PublicationHeads, SyncCheckpointRef } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import type { SyncPartitionPlan } from './partitioning.js'
 import { SYNC_COMPONENT, SYNC_MIGRATIONS, syncCoordinatorAddress, syncSemanticDigest } from './migrations.js'
 import type { BaselineResource, BaselineBinding, FrozenBaselineSelection, BaselineSelectionResult, PhysicalScope, PhysicalControl, ClaimQueuedAttemptInput, SyncObserverHealth, SyncObservationInput, SyncObservation, ObserveAndAdmitResult, AdmitSyncInput, ApplyFilePlan, ApplyJournal, ApplyPlan, ApplyReceipt, ApplyStep, BaselinePair, BlobRef, CandidateRef, ClaimedAttempt, ClaimAttemptInput, ComposedInputRef, RecoverableSyncResource, SyncResourceCheckpoint, SyncResourcePlan, SyncResourceRecord, DispatchPlan, InputSnapshot, NativeSessionRef, RecoverableSync, ScopeLease, SyncAttempt, SyncControl, SyncDispatchEnvelope, SyncFailure, SyncOperation, SyncIngressReceipt, SyncScope, VerificationRef, VerificationResultBlob, WorktreeIdentity, WriteFence } from './operation-types.js'
@@ -850,9 +851,10 @@ export class SyncStore {
       if (proposal.version !== 'cross-freeze-binding-v1' || proposal.operationId !== operation.id || proposal.inputId !== operation.input.id
         || proposal.policyDigest !== operation.policyDigest || proposal.canonicalBranch !== operation.input.source.branch
         || !['selected', 'no-source'].includes(proposal.kind)
-        || operation.origin !== 'initial' || operation.retryOf || operation.requestBlob || operation.input.captureKind !== 'commit'
+        || !isCommittedApprovalOrigin(operation.origin) || operation.origin !== 'initial' && proposal.kind === 'selected' && !proposal.equivalenceOnly
+        || operation.retryOf || operation.requestBlob || operation.input.captureKind !== 'commit'
         || attempt.number !== 1 || attempt.dispatchPlans.length)
-        fail('SYNC_CROSS_FREEZE_BINDING_INVALID', '跨冻结来源必须随首次正式 committed initial 的固定输入登记')
+        fail('SYNC_CROSS_FREEZE_BINDING_INVALID', '跨冻结来源必须随首次正式提交快照的固定输入登记')
       operation.crossFreezeBinding = {
         ref: clone(ref), ...(proposal.kind === 'selected' ? { provenanceRef: clone(proposal.provenanceRef) } : {}),
       }

@@ -1,4 +1,5 @@
 import { authorEvidenceInstructions, checkAuthorEvidence } from './code-behavior-author-evidence.js'
+import { behaviorApprovalCandidateDigest, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest } from './cross-freeze-approval.js'
 import { diagnoseFrozenFactAnchors } from './frozen-anchors.js'
 import { requiredBehaviorReviewPaths, type P0ReviewDiagnostic } from './behavior-review-challenge.js'
 import { captureStageDraft, DRAFT_RECEIPT_INSTRUCTIONS, DRAFT_RECEIPT_SCHEMA, overlayStageTree, readStageDraft, StageDraftCommitMissingError, stageWorktree, STAGE_READING_INSTRUCTIONS, type StageDraftBinding } from './stage-worktree.js'
@@ -17,13 +18,14 @@ import { controlledDecisionIdentity, readControlledChanges, readControlledDecisi
 import { isSyncSpecPath, readFrozenContracts } from './frozen-contracts.js'
 import { ownerNodesForPath } from './governance-owners.js'
 import type { BlobRef, BaselinePair, ComposedInputRef, FrozenBaselineSelection, InputSnapshot } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import { canonicalSnapshotSource, contentHash, objectGit, readEvidence, readObject, readObjectBatch, readTree, validateRepositoryPath, verifySnapshot, writeEvidence, writeTree } from './snapshot.js'
 import type { TreeEntry, TreeReadCache } from './snapshot.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
 import { StructuredSessionError, assertRejectedOutput } from '../session-structured-policy.js'
 import { nativeWorktreePrompt } from '../native-worktree-runtime.js'
 import type { FrozenEntryJson, FrozenReadProof } from '../frozen-context.js'
-import type { AcceptanceChangeProposal, ContractChangeProposal, CodeBehaviorAnalysis, CodeBehaviorChange, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorFinding, ContractNodeProposal, SyncDecisionAuthority, SyncDecisionInput } from './writeback-types.js'
+import type { AcceptanceChangeProposal, ContractChangeProposal, CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorChange, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorFinding, ContractNodeProposal, SyncDecisionAuthority, SyncDecisionInput } from './writeback-types.js'
 
 const string = { type: 'string', minLength: 1 }, strings = { type: 'array', items: string }
 const object = (properties: Record<string, unknown>): Record<string, unknown> => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) })
@@ -40,7 +42,7 @@ export function codeBehaviorReviewSchema(inputDigest: string, analysisDigest: st
   }
   return schema
 }
-export type CodeBehaviorApprovalBinding = { analysisSchemaDigest: string; changedPaths: readonly string[] }
+export type CodeBehaviorApprovalBinding = { analysisSchemaDigest: string; changedPaths: readonly string[]; identicalInputs?: CodeBehaviorApprovalInputs }
 export const CODE_BEHAVIOR_GUIDANCE_VERSION = 'code-behavior-guidance-v9'
 export const LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION = 'code-behavior-guidance-v7'
 export const CODE_BEHAVIOR_FAILURE_STATUS = 'P0 行为校验未通过'
@@ -109,6 +111,7 @@ export type CodeBehaviorCrossFreezeAuthor = {
   trace: ElaborationTrace
   proof: CodeBehaviorCrossFreezeAuthorProof
   independentOf?: readonly ElaborationTrace[]
+  approvalComparison?: { authorRules: string; reviewRules: string; candidate: string; review: ElaborationTrace }
 }
 export type CodeBehaviorCheckpoints = {
   replayDraft?(requestKey: string, purpose: BehaviorPurpose): { request: ElaborationSessionRequest; result: ElaborationSessionResult } | null
@@ -690,7 +693,9 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
   let analysisRequest: { requestRef: BlobRef; receipt: unknown } | undefined
   const inputDigest = contentHash(worktree ? JSON.stringify({ context, worktree, logicalInput: contentHash(JSON.stringify(frozen)) }) : context), traces: ElaborationTrace[] = []
   const analysisSchemaDigest = contentHash(JSON.stringify(analysisSchema))
-  const binding = { analysisSchemaDigest, changedPaths }
+  const taskDigest = input.contextTransport === 'git-json-v6' && worktree ? behaviorApprovalTaskDigest(JSON.parse(context)) : undefined
+  const identicalInputs = taskDigest ? { sourceTree: input.snapshot.immutableTree, composedTree: input.composed.tree, taskDigest, analysisSchemaDigest } : undefined
+  const binding = { analysisSchemaDigest, changedPaths, identicalInputs } satisfies CodeBehaviorApprovalBinding
   if (runner === null) return { inputDigest, binding }
   const previous = accepted?.(inputDigest, binding)
   if (previous) return previous
@@ -699,7 +704,7 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
     if (continuation.version !== input.draftProtocol || continuation.inputDigest !== inputDigest) throw new Error('P0草稿续修完整输入绑定不匹配')
   }
   const savedCrossFreezeAuthor = continuation?.crossFreezeAuthor
-  const canLoadCrossFreezeAuthor = input.origin === 'initial' && input.contextTransport === 'git-json-v6' && input.partition
+  const canLoadCrossFreezeAuthor = isCommittedApprovalOrigin(input.origin) && input.contextTransport === 'git-json-v6' && input.partition
     && (savedCrossFreezeAuthor || !input.operatorReviewDiagnostic) && !input.postGateReview?.length && !input.decision
     && !continuation?.readyAnalysis && !continuation?.drafts.code_behavior_analyze && !continuation?.errors?.code_behavior_analyze
     && (savedCrossFreezeAuthor || !continuation?.drafts.code_behavior_review && !continuation?.reviewResult && !continuation?.errors?.code_behavior_review)
@@ -732,15 +737,15 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
     return issues
   }
   let reviewWorktree = worktree
-  const dispatch = async (purpose: BehaviorPurpose, prompt: string, schema: Record<string, unknown>, pendingAnalysis?: CodeBehaviorContext['pendingAnalysis'], previousInstructions?: string): Promise<unknown> => {
+  const dispatch = async (purpose: BehaviorPurpose, prompt: string, schema: Record<string, unknown>, pendingAnalysis?: CodeBehaviorContext['pendingAnalysis'], previousInstructions?: string, previewRules = false): Promise<unknown> => {
     if (signal?.aborted) throw Object.assign(new Error('行为分析已停止'), { code: 'cancelled' })
     const base = purpose === 'code_behavior_review' ? reviewWorktree : worktree
     const binding = stageDraftBinding(purpose, contentHash(JSON.stringify(schema)))
     const { ownerDigest } = binding
-    const prior = continuation?.drafts[purpose]
+    const prior = previewRules ? undefined : continuation?.drafts[purpose]
     if (prior && (prior.ownerDigest !== ownerDigest || prior.path !== binding.path || prior.schemaDigest !== binding.schemaDigest
       || crossFreezeAuthor && prior.sourceInputId !== input.snapshot.id)) throw new Error('P0草稿owner/schema与当前阶段不匹配')
-    if (purpose === 'code_behavior_analyze' && continuation?.readyAnalysis) {
+    if (!previewRules && purpose === 'code_behavior_analyze' && continuation?.readyAnalysis) {
       const ready = continuation.readyAnalysis, trace = ready.trace
       if (!prior || ready.draftOid !== prior.oid || ready.resultCommit !== prior.resultCommit || prior.errors.length || trace.purpose !== purpose || trace.inputDigest !== inputDigest || !trace.sessionId || !trace.threadId || !trace.turnId) throw new Error('P0已校验分析缺少原草稿及真实trace')
       const output: unknown = JSON.parse(readStageDraft(commonDir, prior, binding))
@@ -749,15 +754,15 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
       diagnostic.proposal = output; traces.push(trace)
       return output
     }
-    if (continuation && purpose === 'code_behavior_analyze') {
+    if (!previewRules && continuation && purpose === 'code_behavior_analyze') {
       delete continuation.drafts.code_behavior_review
       delete continuation.reviewResult
       delete continuation.readyAnalysis
       delete continuation.challengedAnalysisDigest
     }
     const requestKey = `${input.requestKey}:${purpose}`
-    const material = draftMode ? await checkpoints?.loadMaterial?.(purpose, binding.schemaDigest, inputDigest, { prompt, worktree: base, previousInstructions }, prior) : undefined
-    const replay = input.contextTransport === 'git-json-v6' && draftMode ? checkpoints?.replayDraft?.(requestKey, purpose) : null
+    const material = !previewRules && draftMode ? await checkpoints?.loadMaterial?.(purpose, binding.schemaDigest, inputDigest, { prompt, worktree: base, previousInstructions }, prior) : undefined
+    const replay = !previewRules && input.contextTransport === 'git-json-v6' && draftMode ? checkpoints?.replayDraft?.(requestKey, purpose) : null
     const repairErrors = statusOnly ? [] : material?.errors ?? prior?.errors ?? continuation?.errors?.[purpose] ?? []
     const repairDiagnostics = statusOnly ? [] : material?.repairDiagnostics ? [...new Map([...material.repairDiagnostics, ...input.repairDiagnostics ?? []].map(item => [JSON.stringify(item), item])).values()] : input.repairDiagnostics ?? []
     const contextPath = binding.path.replace(/\.json$/, '.context.json')
@@ -832,8 +837,7 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
         schema: original.schema, timeoutMs: original.timeoutMs, signal, model: syncModel(input), effort: 'high' }, replay.result)
     }
     const source = material?.source ?? (prior ? readStageDraft(commonDir, prior, binding) : undefined)
-    const reviewFeedback = statusOnly && purpose === 'code_behavior_analyze' ? checkpoints?.loadReviewFeedback?.(inputDigest) : undefined
-    const seed = draftMode ? stageWorktree(commonDir, input.snapshot.headCommit, overlayStageTree(commonDir, base!.tree, [{ path: binding.path.replace(/\.json$/, '.schema.json'), source: JSON.stringify(schema) }, ...(source === undefined ? [] : [{ path: binding.path, source }]), ...(contextSource === undefined ? [] : [{ path: contextPath, source: contextSource }])]), 'edit') : base
+    const reviewFeedback = !previewRules && statusOnly && purpose === 'code_behavior_analyze' ? checkpoints?.loadReviewFeedback?.(inputDigest) : undefined
     if (contextPointer !== undefined) {
       prompt = prompt.replace(`\n任务:\n${context}`, `\n任务:\n${contextPointer}`)
       if (pendingAnalysis) prompt = prompt.replace(`\n待审分析:\n${JSON.stringify(pendingAnalysis)}`, '')
@@ -919,6 +923,8 @@ const duplicateChangeIds = duplicateValues(checkedChangeIds)
 ` : ''}console.log(JSON.stringify({ invalidCheckedPaths${reviewCoverage ? ', missingCheckedPaths, missingChangeIds, unknownChangeIds' : ''}${reviewDuplicates ? ', duplicateCheckedPaths, duplicateChangeIds' : ''} }, null, 2))
 if (invalidCheckedPaths.length${reviewCoverage ? ' || missingCheckedPaths.length || missingChangeIds.length || unknownChangeIds.length' : ''}${reviewDuplicates ? ' || duplicateCheckedPaths.length || duplicateChangeIds.length' : ''}) process.exitCode = 1
 SPEX_P0_REVIEW_PATHS`
+    if (previewRules) return behaviorApprovalRulesDigest(prompt, inputDigest, pendingAnalysis?.analysisDigest)
+    const seed = draftMode ? stageWorktree(commonDir, input.snapshot.headCommit, overlayStageTree(commonDir, base!.tree, [{ path: binding.path.replace(/\.json$/, '.schema.json'), source: JSON.stringify(schema) }, ...(source === undefined ? [] : [{ path: binding.path, source }]), ...(contextSource === undefined ? [] : [{ path: contextPath, source: contextSource }])]), 'edit') : base
     const nativeSchema = draftMode ? DRAFT_RECEIPT_SCHEMA : schema
     const request = { root: input.snapshot.source.canonicalRoot, base: seed?.baseCommit ?? input.snapshot.headCommit, ...(seed ? { worktree: seed } : {}), requestKey, inputDigest, purpose, prompt, schema: nativeSchema, timeoutMs: input.timeoutMs, signal, model: syncModel(input), effort: 'high' as const, ...(frozenEntries?.length ? { frozenEntries } : {}) }
     let result: Awaited<ReturnType<ElaborationRunner>>
@@ -965,8 +971,11 @@ SPEX_P0_REVIEW_PATHS`
     if (signal?.aborted) throw Object.assign(new Error('行为分析已停止'), { code: 'cancelled' })
     validatingCrossFreezeAuthor = true
     const { draft, proof, trace } = crossFreezeAuthor
-    if (draft.sourceInputId !== proof.oldInputId || draft.sourceInputId === input.snapshot.id || draft.errors.length
-      || trace.purpose !== 'code_behavior_analyze' || trace.inputDigest !== proof.oldInputDigest || trace.inputDigest === inputDigest
+    const comparison = crossFreezeAuthor.approvalComparison
+    if (comparison && comparison.authorRules !== await dispatch('code_behavior_analyze', analysisPrompt, analysisSchema, undefined, previousInstructions, true)) reject('原P0作者规则已改变')
+    const sameFreeze = draft.sourceInputId === input.snapshot.id || trace.inputDigest === inputDigest
+    if (draft.sourceInputId !== proof.oldInputId || sameFreeze && proof.version !== 'code-behavior-identical-author-v1' || draft.errors.length
+      || trace.purpose !== 'code_behavior_analyze' || trace.inputDigest !== proof.oldInputDigest
       || !trace.sessionId || !trace.threadId || !trace.turnId) reject('跨冻结分析缺少原Git草稿及真实作者trace')
     const authorBinding = stageDraftBinding('code_behavior_analyze', draft.schemaDigest, proof.oldInputId, proof.oldPartitionId)
     const source = readStageDraft(commonDir, draft, authorBinding)
@@ -1163,6 +1172,8 @@ SPEX_P0_REVIEW_PATHS`
   })
   const analysis: CodeBehaviorAnalysis = { version: 'code-behavior-v1', ...(input.contextTransport === 'git-json-v6' ? { guidanceContractVersion: CODE_BEHAVIOR_GUIDANCE_VERSION } : {}), inputId: input.snapshot.id, baselinePairId: input.baseline?.id ?? null, ...(input.baselineSelection ? { baselineSelectionDigest: input.baselineSelection.digest } : {}), composedDigest: input.composed.contentDigest, readSetDigest: input.readSetDigest, policyDigest: input.policyDigest, inputDigest, decisionAuthorities, ...(input.decision && input.composed.requestBlob ? { decision: { requestRef: input.composed.requestBlob, analysisRef: input.decision.previous.ref, findingIds: input.decision.request.findingIds } } : {}), authorChanges, rawIntegrations, changes, findings, facts: proposal.facts, authorizedChanges, nodeChanges, newNodes, resolutions: proposal.resolutions, traces: [], reviewPassed: false }
   diagnostic.analysis = analysis
+  const approved = crossFreezeAuthor?.approvalComparison
+  if (approved && approved.candidate !== behaviorApprovalCandidateDigest(analysis)) reject('当前P0候选与原批准的业务输出不一致')
   validatingCrossFreezeAuthor = false
   if (crossFreezeAuthor) {
     const proof = savedCrossFreezeAuthor ?? crossFreezeAuthor.proof
@@ -1178,7 +1189,14 @@ SPEX_P0_REVIEW_PATHS`
   const reviewSchema = codeBehaviorReviewSchema(inputDigest, analysisDigest, challengeEvidencePaths ? requiredCheckedPaths : undefined)
   if (worktree) reviewWorktree = stageWorktree(commonDir, input.snapshot.headCommit, overlayStageTree(commonDir, worktree.tree, proposal.resolutions.map(resolution => ({ path: resolution.path, source: resolution.content, mode: resolution.mode }))))
   const reviewStage = { analysisDigest, analysis, newNodeProposals: proposal.newNodes }
-  const review = await dispatch('code_behavior_review', worktree ? `${STAGE_READING_INSTRUCTIONS}\n${nativeBusinessSemantics}${authorIntentInstructions}\n只读独立复查本区全部真实changedPaths、分析的change.id及引用行为，读取当前工作树及historicalRoles的Spec、源码、调用方和完整测试断言。核分类、原意/作者差量、整合与AC授权、新治理父nodeId和叶职责；不能采用构建者结论或编造政策。checkedPaths填写实际核对的具体仓库文件；必须覆盖全部changedPaths，checkedChangeIds覆盖全部本轮change.id。accept只能findings为空；否则repair并给具体证据/反例。schema已固定inputDigest=${inputDigest}及analysisDigest=${analysisDigest}，只返回JSON，不修改文件。\n任务:\n${context}\n待审分析:\n${JSON.stringify(reviewStage)}` : `${readingInstructions}${reviewNewNodeInstructions}你是独立代码行为审查者。必须独立重读全部三方源码、调用/测试assertions与raw/显式规则，重走变化路径。核对分类、完整范围、文本相容整合、原意与双方差异/反例、新归属节点与每项AC授权。代码自身错误不能授权弱化AC/REQ/VERIFY，不凭builder总结判通过。覆盖changedPaths和每项change.id；checkedPaths只填实际冻结完整读取且在plan.readPaths内的具体文件路径，baseline/manifest中的路径清单、目录名或只有链接目标路径不代表读取全文，不能填入；已完整读取nonTextFiles时可检查该binary或链接对象路径，链接仍不代表其目标文件全文。缺上下文/不相容解决方案/遗漏必要边界返回repair具体证据。真实业务conflict/GAP是被正确识别的输出，可accept分析但不能授予其依赖写权。verdict=accept时findings必须为空数组；findings只写需要修正的问题，不写通过说明或肯定评价。inputDigest必须为${inputDigest}，analysisDigest必须为${analysisDigest}，两者已固定在schema中，不从其他上下文摘要猜测。\n冻结三方输入:\n${context}\n待审分析:\n${JSON.stringify(reviewStage)}`, reviewSchema, reviewStage) as { inputDigest: string; analysisDigest: string; verdict: string; checkedPaths: string[]; checkedChangeIds: string[]; findings: unknown[] }
+  const reviewPrompt = worktree ? `${STAGE_READING_INSTRUCTIONS}\n${nativeBusinessSemantics}${authorIntentInstructions}\n只读独立复查本区全部真实changedPaths、分析的change.id及引用行为，读取当前工作树及historicalRoles的Spec、源码、调用方和完整测试断言。核分类、原意/作者差量、整合与AC授权、新治理父nodeId和叶职责；不能采用构建者结论或编造政策。checkedPaths填写实际核对的具体仓库文件；必须覆盖全部changedPaths，checkedChangeIds覆盖全部本轮change.id。accept只能findings为空；否则repair并给具体证据/反例。schema已固定inputDigest=${inputDigest}及analysisDigest=${analysisDigest}，只返回JSON，不修改文件。\n任务:\n${context}\n待审分析:\n${JSON.stringify(reviewStage)}` : `${readingInstructions}${reviewNewNodeInstructions}你是独立代码行为审查者。必须独立重读全部三方源码、调用/测试assertions与raw/显式规则，重走变化路径。核对分类、完整范围、文本相容整合、原意与双方差异/反例、新归属节点与每项AC授权。代码自身错误不能授权弱化AC/REQ/VERIFY，不凭builder总结判通过。覆盖changedPaths和每项change.id；checkedPaths只填实际冻结完整读取且在plan.readPaths内的具体文件路径，baseline/manifest中的路径清单、目录名或只有链接目标路径不代表读取全文，不能填入；已完整读取nonTextFiles时可检查该binary或链接对象路径，链接仍不代表其目标文件全文。缺上下文/不相容解决方案/遗漏必要边界返回repair具体证据。真实业务conflict/GAP是被正确识别的输出，可accept分析但不能授予其依赖写权。verdict=accept时findings必须为空数组；findings只写需要修正的问题，不写通过说明或肯定评价。inputDigest必须为${inputDigest}，analysisDigest必须为${analysisDigest}，两者已固定在schema中，不从其他上下文摘要猜测。\n冻结三方输入:\n${context}\n待审分析:\n${JSON.stringify(reviewStage)}`
+  if (approved && approved.reviewRules === await dispatch('code_behavior_review', reviewPrompt, reviewSchema, reviewStage, undefined, true)) {
+    analysis.traces = [...traces, approved.review]
+    analysis.reviewPassed = true
+    analysis.inheritedReview = true
+    return analysis
+  }
+  const review = await dispatch('code_behavior_review', reviewPrompt, reviewSchema, reviewStage) as { inputDigest: string; analysisDigest: string; verdict: string; checkedPaths: string[]; checkedChangeIds: string[]; findings: unknown[] }
   const reviewDetails = {
     missingPaths: requiredCheckedPaths.filter(path => !review.checkedPaths.includes(path)),
     missingChangeIds: changes.filter(item => !review.checkedChangeIds.includes(item.id)).map(item => item.id),

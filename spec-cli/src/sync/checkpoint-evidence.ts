@@ -10,7 +10,7 @@ import { managedRoute, type ManagedRoute } from '../llm-manager-route.js'
 import { contentHash, readEvidence } from './snapshot.js'
 import { matchesNativeDispatchModel, type NativeRunCheckpoint, type NativeRunPlan } from './native-run.js'
 import { partitionedElaborationCoverageMatches, partitionedElaborationInputDigest } from './elaboration-types.js'
-import type { ElaborationResult, ElaborationRound } from './elaboration-types.js'
+import type { ElaborationApprovalRequest, ElaborationResult, ElaborationRound } from './elaboration-types.js'
 import type { CodeBehaviorAnalysis } from './writeback-types.js'
 import { extendsWithUninitializedResources, verifyBaselineSelection } from './composition.js'
 import { syncModel } from './model-selection.js'
@@ -465,7 +465,29 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
         if (!inputMatches) fail('聚合诊断必须保留原局部身份或精确重算全局输入，不能替代原owner认证')
         if (saved.repairDiagnostics && (!saved.partitionBinding || !isDeepStrictEqual(saved.repairDiagnostics, locals[0].repairDiagnostics))) fail('聚合的续审诊断必须是原局部诊断的精确副本')
         for (const member of owners) inspect(member.resultRef, owner, current)
-      } else for (const round of Array.isArray(saved.rounds) ? saved.rounds : []) if (round.rejectedOutput) authenticate(owner, saved, round)
+      } else for (const round of Array.isArray(saved.rounds) ? saved.rounds : []) {
+        const marker = round.crossFreezeAuthor
+        if (round.inheritedReview && marker?.version !== 'elaboration-identical-author-v1') fail('继承P1批准缺少等价作者证明')
+        if (marker?.version === 'elaboration-identical-author-v1') {
+          if (marker.oldPartitionId !== saved.partitionBinding?.partitionId || marker.oldOperationId === owner.id
+            || !isDeepStrictEqual(round.draft?.sourceInputId, marker.oldInputId) || round.traces[0]?.inputDigest !== marker.oldAuthorRequestDigest) fail('P1等价证明必须绑定精确旧作者和当前owner')
+          const verifyRequest = (ref: BlobRef, purpose: string, mode: 'read' | 'edit') => {
+            const request = read<ElaborationApprovalRequest>(ref)
+            if (request.purpose !== purpose || request.worktree?.mode !== mode
+              || request.inputDigest !== contentHash(JSON.stringify({ inputDigest: saved.inputDigest, purpose, prompt: request.prompt, schema: request.schema, worktree: request.worktree }))) fail('P1等价证明缺少当前完整请求及Git seed')
+          }
+          verifyRequest(marker.authorRequestRef, 'elaboration_generate', 'edit')
+          if (round.inheritedReview) {
+            const prior = read<Saved>(marker.oldResultRef), original = prior.rounds.at(-1)
+            if (saved.rounds.at(-1) !== round || !saved.reviewPassed || !prior.reviewPassed
+              || prior.partitionBinding?.partitionId !== marker.oldPartitionId || !original?.review || !round.review
+              || !isDeepStrictEqual(original.review, round.review) || !isDeepStrictEqual(original.reviewOutput, round.reviewOutput)
+              || !isDeepStrictEqual(original.traces[1], round.traces[1])) fail('P1继承批准须保留原独审输入和真实结论')
+            verifyRequest(round.inheritedReview.requestRef, 'elaboration_review', 'read')
+          }
+        }
+        if (round.rejectedOutput) authenticate(owner, saved, round)
+      }
       const diagnostic = !owners && Array.isArray(saved.rounds) ? saved.repairDiagnostics : undefined
       if (diagnostic) {
         const original = read<Saved>(diagnostic.resultRef), last = original.rounds.at(-1)

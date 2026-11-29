@@ -101,7 +101,7 @@ function impactFiles(input: ImpactReviewInput) {
   const { operation, attemptId, source, prior, owner, stage, seed } = input
   const { commonDir } = operation.input.source
   const { operation: oldOperation, provenance } = source, { digest, patch, ...delta } = provenance
-  if (oldOperation.id === operation.id || oldOperation.policyDigest !== operation.policyDigest
+  if (!source.legacyImpactEligible || oldOperation.id === operation.id || oldOperation.policyDigest !== operation.policyDigest
     || !source.attempts.some(attempt => attempt.id === prior.attemptId && attempt.operationId === oldOperation.id)
     || !isDeepStrictEqual(provenance.previous, freeze(oldOperation.input)) || !isDeepStrictEqual(provenance.current, freeze(operation.input))
     || !isDeepStrictEqual(provenance.source, operation.input.source) || hash({ ...delta, patch }) !== digest

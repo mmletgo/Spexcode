@@ -162,4 +162,4 @@ SyncCheckpointRef可含typed artifacts，单次checkpoint在事务外校验wrapp
 
 `listAutomaticAdoptionCandidates(source, headCommit)` 在既有事务按完整来源和精确父 HEAD 查询有新政策的完整已结算操作。当前 attempt 和其 receipt journal 须已 settled，全部历史 journal 也须 settled，deliveredScope 完整且无 blockedScope/blockedReason。父取冻结 publicationBase.parentCommit，缺席时取原 deliveryPlan.baseCommit；receipt.actualCommit 已等于 HEAD 的无动作交付跳过。按 generation、ID 升序返回，不受展示列表上限影响，不以当前资源 heads 遮蔽仍待采纳的父交付。候选只提供查询，不授予写权；应用仍须在同来源发布锁内复核真实 Git、完整 receipt、授权及资源结算。
 
-跨冻结来源决定由当前首轮正式写入围栏一次保存。绑定同一 operation、input 和 policy，保留已选或无来源的原记录。并发提议返回已保存的决定；清理保活同时包含绑定和完整 Git 差量的 CAS。历史操作原样保留。
+跨冻结来源决定由当前首轮正式写入围栏一次保存。绑定同一 operation、input 和 policy，保留已选或无来源的原记录。`initial`、`code`、`spec`、`combined` 须绑定真实提交快照，`code`、`spec`、`combined` 的选定来源须标为只供等价核验。并发提议返回已保存的决定。清理保活同时包含绑定和完整 Git 差量的 CAS。历史操作原样保留。

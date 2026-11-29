@@ -12,6 +12,7 @@ import { readRecord, writeRecord } from '../session-record.js'
 import { StructuredSessionError, structuredExecutionPolicy } from '../session-structured-policy.js'
 import { sessionIdForCreateKey } from '../sessions.js'
 import { p0ReviewDiagnosticEvidence } from './behavior-review-challenge.js'
+import { syncCheckpointArtifacts } from './checkpoint-evidence.js'
 import { readCodeBehaviorContext, type CodeBehaviorContinuation } from './code-behavior.js'
 import { prepareP0ReviewChallenge, prepareSyncAdmission, readCurrentSyncAnalysis, runSyncOperation } from './coordinator.js'
 import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-types.js'
@@ -43,13 +44,24 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true, formalImpactRetry: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryBeforeImpact: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', pauseAfterLocalApproval: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', challengeApproval: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, hideCurrentReview: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true, scopedOracle: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, newReviewRule: true },
 ] as const
 
 for (const scenario of scenarios) test(
   '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
-    : 'hideCurrentReview' in scenario ? 'whole 冷恢复缺少当前独审原件'
+    : 'hideCurrentReview' in scenario ? ('unchangedTree' in scenario ? 'whole 冷恢复缺少承接的原独审' : 'whole 冷恢复缺少当前独审原件')
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
+    : 'pauseAfterLocalApproval' in scenario ? '局部已批准后暂停恢复沿用原作者和当前独审'
+    : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
+    : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
+    : 'newReviewRule' in scenario ? '三次冻结沿用原作者与中间更新规则后完成的独审'
+    : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
   async t => {
   const { useBaseline, mainBranch, checkout } = scenario
@@ -58,6 +70,10 @@ for (const scenario of scenarios) test(
   const formalImpactRetry = 'formalImpactRetry' in scenario
   const retryBeforeImpact = 'retryBeforeImpact' in scenario
   const challengeApproval = 'challengeApproval' in scenario
+  const unchangedTree = 'unchangedTree' in scenario
+  const sameCommitPolicy = 'sameCommitPolicy' in scenario
+  const scopedOracle = 'scopedOracle' in scenario
+  const newReviewRule = 'newReviewRule' in scenario
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -87,7 +103,7 @@ for (const scenario of scenarios) test(
     .replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', importTest)
   write(importSpec, renamed(exportSpec))
   write(importSource, 'export class ImportService {}\n')
-  write(importTest, 'import assert from "node:assert/strict"\n')
+  write(importTest, 'import assert from "node:assert/strict"\nimport test from "node:test"\nimport { ImportService } from "../src/import.js"\ntest("import-oracle", () => assert.equal(ImportService.name, "ImportService"))\n')
   write('.spec/spexcode.json', JSON.stringify({ mainBranch, harnesses: [] }))
   git(root, 'init', '-q', '-b', mainBranch)
   const commit = (message: string) => {
@@ -106,11 +122,12 @@ for (const scenario of scenarios) test(
     protocol = openProtocol(join(parent, 'sync.sqlite'))
     store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
   }
-  const plan: SyncCoordinatorPlan = {
+  let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
     version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths: ['src'], readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
     targets: [{ nodeId: 'export-contract', path: exportSpec }, { nodeId: 'import-contract', path: importSpec }],
-    facts: [], verifications: [], mandatoryTests: [],
+    facts: [], verifications: scopedOracle ? [{ definition: { id: 'VERIFY-IMPORT-ORACLE', command: ['node', '--test', importTest], cwd: '.', timeoutMs: 10_000 },
+      environment: { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64', memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } }] : [], mandatoryTests: [],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
   }
   const admit = async (input: typeof oldInput, name: string, retryOf?: string) => {
@@ -150,11 +167,14 @@ for (const scenario of scenarios) test(
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as
             CrossFreezeImpactEvidence['binding'] & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[] }
           owner = material.owner
-          assert.deepEqual(material.changes.map(change => change.path), [importSource, importTest])
-          assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 import dependency/)
-          const affected = oldOwners.IMPORT === owner
+          assert.deepEqual(material.changes.map(change => change.path), unchangedTree ? [] : [importSource, importTest])
+          const diff = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
+          if (unchangedTree) assert.equal(diff, '')
+          else assert.match(diff, /H2 import dependency/)
+          const affected = !unchangedTree && oldOwners.IMPORT === owner
           const impact: CrossFreezeImpactOutput = { inputDigest: request.inputDigest, verdict: affected ? 'affected' : 'reuse',
-            history: { previousCommit: material.previous.commit, currentCommit: active.input.headCommit, evidence: importSource, reason: 'Compare frozen call paths for this contract.' },
+            history: { previousCommit: material.previous.commit, currentCommit: active.input.headCommit, evidence: importSource,
+              reason: unchangedTree ? 'Both frozen commits have identical Git trees.' : 'Compare frozen call paths for this contract.' },
             paths: material.changes.map(({ path }) => ({ path, verdict: affected ? 'affected' : 'reuse',
               evidence: 'Read the complete frozen path and surrounding calls: ' + path, reason: 'Import dependency changes are material to ImportService only.' })),
           }
@@ -209,13 +229,28 @@ for (const scenario of scenarios) test(
   let interruptAfterImpact: string | undefined
   let interruptAfterWhole = false
   let pauseAfterWhole = false
+  let pauseAfterLocalApproval: string | undefined
   let failBeforeImpact = false
   const impactWrites: string[] = []
   const runUntilP0 = async () => {
     const checkpoint = store.checkpoint.bind(store)
+    let restartForReviewProtocol = false
     store.checkpoint = (fence, ref) => {
+      const wrapper = read<{ stage?: string; resultRef: BlobRef }>(ref)
+      if (newReviewRule && active.id !== old.id && wrapper.stage === 'behavior-draft-protocol') {
+        const { reviewDuplicatePreflight, ...differentReviewRules } = read<Record<string, unknown>>(wrapper.resultRef)
+        assert.equal(reviewDuplicatePreflight, true)
+        const replacement = writeEvidence(commonDir, differentReviewRules)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(differentReviewRules, replacement) })
+        restartForReviewProtocol = true
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with frozen P0 review rules')
+      }
       const saved = checkpoint(fence, ref)
-      const stage = read<{ stage?: string }>(ref).stage
+      const stage = wrapper.stage
+      if (stage && stage === pauseAfterLocalApproval) {
+        store.requestControl(fence.operationId, 'pause')
+        throw new StructuredSessionError('cancelled', '测试在 P0 局部批准持久化后正式暂停')
+      }
       if (failBeforeImpact && stage === 'behavior-draft-protocol') {
         throw new StructuredSessionError('unsupported', 'fixture stopped after the source was locked and before first dispatch')
       }
@@ -231,8 +266,13 @@ for (const scenario of scenarios) test(
       if (stage && stage === interruptAfterImpact) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture process stops after impact checkpoint')
       return saved
     }
-    try { return await runSyncOperation(store, active.id, options) }
-    finally { store.checkpoint = checkpoint }
+    const result = await runSyncOperation(store, active.id, options).finally(() => { store.checkpoint = checkpoint })
+    if (restartForReviewProtocol) {
+      assert.equal(result.status, 'recovery_required')
+      reopen()
+      return runUntilP0()
+    }
+    return result
   }
   const first = await runUntilP0()
   assert.equal(first.failure?.message, boundary, JSON.stringify(first.failure))
@@ -264,15 +304,23 @@ for (const scenario of scenarios) test(
     assert.equal(ancestry.fromOperationId, old.id)
     assert.equal(ancestry.fromAttemptId, oldAttempt.id)
   }
-  write(importSource, 'export class ImportService {} // H2 import dependency\n')
-  write(importTest, readFileSync(join(root, importTest), 'utf8') + '// H2 test discovery assertion context\n')
-  commit('new clean committed initial')
+  if (sameCommitPolicy) {
+    plan = scopedOracle ? { ...plan, mandatoryTests: [{ verificationId: 'VERIFY-IMPORT-ORACLE', testPath: importTest, testId: 'import-oracle' }] }
+      : { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
+    options.plan = plan
+  } else if (unchangedTree) {
+    git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
+  } else {
+    write(importSource, 'export class ImportService {} // H2 import dependency\n')
+    write(importTest, readFileSync(join(root, importTest), 'utf8') + '// H2 test discovery assertion context\n')
+    commit('new clean committed initial')
+  }
   const currentInput = await captureInputSnapshot(root, { committed: true })
   reopen()
   active = await admit(currentInput, 'new-initial')
-  assert.notEqual(active.input.headCommit, old.input.headCommit)
+  assert.equal(active.input.headCommit === old.input.headCommit, sameCommitPolicy)
   assert.equal(active.input.source.branch, `refs/heads/${checkout}`)
-  assert.equal(active.policyDigest, first.operation.policyDigest)
+  assert.equal(active.policyDigest === first.operation.policyDigest, !sameCommitPolicy)
   assert.equal(active.retryOf, undefined)
   const before = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id) }
   assert.equal(before.operation.phase, 'superseded')
@@ -290,8 +338,40 @@ for (const scenario of scenarios) test(
   interruptAfterWhole = hideCurrentReview
   pauseAfterWhole = challengeApproval
   failBeforeImpact = retryBeforeImpact
+  const carriedKey = 'partition:' + unaffected + ':analysis'
+  if ('pauseAfterLocalApproval' in scenario) pauseAfterLocalApproval = carriedKey
   let second = await runUntilP0()
   const originalCurrent = active
+  if ('pauseAfterLocalApproval' in scenario) {
+    assert.equal(second.operation.phase, 'paused', JSON.stringify(second.failure))
+    const [pausedAttempt] = store.listAttempts(active.id)
+    const pausedStages = stages(pausedAttempt)
+    const local = pausedStages.get(carriedKey)
+    assert.ok(local)
+    assert.equal(pausedStages.has('analysis'), false)
+    const approved = read<CodeBehaviorAnalysis>(local.resultRef)
+    assert.equal(approved.crossFreezeAuthor?.version, 'code-behavior-cross-freeze-author-v1')
+    assert.equal(approved.reviewPassed, true)
+    const callCount = calls.length
+    reopen()
+    assert.equal(store.requestControl(active.id, 'run').phase, 'queued')
+    pauseAfterLocalApproval = undefined
+    const resumed = await runUntilP0()
+    assert.equal(resumed.failure?.message, boundary, JSON.stringify(resumed.failure))
+    assert.deepEqual(resumed.operation.input, second.operation.input)
+    const [, resumedAttempt] = store.listAttempts(active.id)
+    assert.ok(resumedAttempt)
+    assert.deepEqual(calls.slice(callCount).filter(call => call.owner === unaffected), [])
+    assert.deepEqual(resumedAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)), [])
+    const resumedStages = stages(resumedAttempt)
+    const whole = read<CodeBehaviorAnalysis>(resumedStages.get('analysis')!.resultRef)
+    assert.deepEqual(whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysisRef, local.resultRef)
+    assert.deepEqual(whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysis, approved)
+    assert.deepEqual(stages(store.readAttempt(pausedAttempt.id)).get(carriedKey), local)
+    assert.deepEqual(store.listRecoverableResources(), [])
+    assert.equal(git(root, 'status', '--porcelain'), '')
+    return
+  }
   if (formalImpactRetry || retryBeforeImpact) {
     assert.equal(second.operation.phase, formalImpactRetry ? 'budget_exhausted' : 'failed', JSON.stringify(second.failure))
     assert.equal(store.readRetryEligibility(active.id).eligible, true)
@@ -328,7 +408,55 @@ for (const scenario of scenarios) test(
   assert.equal(attempts.length, retryImpactFormat ? 2 : 1)
   const currentAttempt = attempts.at(-1)!, currentStages = stages(currentAttempt)
   const currentCalls = calls.filter(call => [originalCurrent.id, active.id].includes(call.freeze))
-  if (canonicalCheckout) {
+  if (unchangedTree) {
+    assert.equal(active.input.id === old.input.id, sameCommitPolicy)
+    assert.equal(currentInput.immutableTree, oldInput.immutableTree)
+    assert.ok(currentAttempt.composedInput && oldAttempt.composedInput)
+    assert.equal(currentAttempt.composedInput.tree, oldAttempt.composedInput.tree)
+    if (sameCommitPolicy) {
+      const locked = read<{ equivalenceOnly?: true; oldOperationId: string }>(store.readOperation(active.id).crossFreezeBinding!.ref)
+      assert.equal(locked.equivalenceOnly, true)
+      assert.equal(locked.oldOperationId, old.id)
+    } else {
+      assert.deepEqual(active.planBlob, old.planBlob)
+      assert.deepEqual(currentStages.get('partition-plan')?.resultRef, oldStages.get('partition-plan')?.resultRef)
+    }
+
+    const analysisKey = 'partition:' + unaffected + ':analysis'
+    const whole = read<CodeBehaviorAnalysis>(currentStages.get('analysis')!.resultRef)
+    const accepted = whole.partitionEvidence?.find(item => item.partitionId === unaffected)
+    assert.ok(accepted?.analysis.reviewPassed)
+    assert.deepEqual(accepted.analysis.changes, original.changes)
+
+    const authorDraft = oldContinuation.drafts.code_behavior_analyze
+    const reviewDraft = oldContinuation.drafts.code_behavior_review
+    assert.ok(authorDraft && reviewDraft && oldContinuation.reviewResult)
+    const reviewRequest = read<ElaborationSessionRequest>(oldContinuation.reviewResult.requestRef)
+    const reviewContext = readCodeBehaviorContext(reviewRequest, commonDir)
+    const requiredPaths = reviewContext.requiredCheckedPaths ?? reviewContext.task.requiredChangedPaths
+    assert.deepEqual(accepted.changedPaths, requiredPaths)
+    assert.deepEqual(JSON.parse(readStageDraft(commonDir, reviewDraft, reviewDraft)), {
+      inputDigest: original.inputDigest, analysisDigest: reviewContext.pendingAnalysis!.analysisDigest,
+      verdict: 'accept', checkedPaths: requiredPaths, checkedChangeIds: original.changes.map(change => change.id), findings: [],
+    })
+    assert.deepEqual(JSON.parse(readStageDraft(commonDir, authorDraft, authorDraft)).changes,
+      original.changes.map(({ id: _id, ...change }) => change))
+    assert.deepEqual(read<CodeBehaviorAnalysis>(oldStages.get(analysisKey)!.resultRef), original)
+
+    assert.deepEqual(currentCalls.filter(call => call.owner === unaffected).map(call => call.purpose), newReviewRule ? ['code_behavior_review'] : [],
+      '局部 Git 输入不变时只核已变化的审查规则')
+    assert.deepEqual(currentAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)).map(dispatch => dispatch.purpose), newReviewRule ? ['code_behavior_review'] : [])
+    assert.equal(currentStages.has(impactKey), false)
+    assert.deepEqual(accepted.analysis.traces[0], original.traces[0])
+    if (newReviewRule) assert.notEqual(accepted.analysis.traces[1].sessionId, original.traces[1].sessionId)
+    else assert.deepEqual(accepted.analysis.traces[1], original.traces[1])
+    assert.equal(accepted.analysis.inheritedReview, newReviewRule ? undefined : true)
+    assert.equal(accepted.analysis.crossFreezeAuthor?.version, 'code-behavior-identical-author-v1')
+    assert.deepEqual(accepted.analysis.crossFreezeAuthor?.oldResultRef, oldStages.get(analysisKey)!.resultRef)
+    assert.deepEqual(currentCalls.map(({ owner, purpose }) => ({ owner, purpose })), newReviewRule ? [affected, unaffected].sort().map(owner => ({ owner, purpose: 'code_behavior_review' })) : scopedOracle ? [
+      { owner: affected, purpose: 'code_behavior_analyze' }, { owner: affected, purpose: 'code_behavior_review' },
+    ] : [])
+  } else if (canonicalCheckout) {
     const reusedCalls = currentCalls.filter(call => call.owner === unaffected)
     assert.deepEqual(reusedCalls.map(call => call.purpose), [
       ...(retryImpactFormat ? [CROSS_FREEZE_IMPACT_PURPOSE] : []), CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review',
@@ -354,7 +482,8 @@ for (const scenario of scenarios) test(
     assert.equal(newImpact.binding.current.operationId, active.id)
     assert.equal(reused.crossFreezeAuthor?.oldAttemptId, oldAttempt.id)
     assert.equal(reused.crossFreezeAuthor?.oldInputDigest, original.inputDigest)
-    assert.deepEqual(reused.crossFreezeAuthor?.impactReviewRef, impactStage.resultRef)
+    assert.ok(reused.crossFreezeAuthor?.version === 'code-behavior-cross-freeze-author-v1')
+    assert.deepEqual(reused.crossFreezeAuthor.impactReviewRef, impactStage.resultRef)
     assert.deepEqual(impactWrites.filter(stage => stage === impactKey), [impactKey], '冷重启必须直接读取已认证的影响复核')
     assert.equal(impactStage.readSetDigest, second.operation.readSetDigest)
     assert.equal(newImpact.verdict, 'reuse')
@@ -398,26 +527,27 @@ for (const scenario of scenarios) test(
     assert.equal(local.reviewPassed, true)
     assert.notEqual(local.traces[0].sessionId, original.traces[0].sessionId)
   }
-  assert.equal(read<CodeBehaviorAnalysis>(currentStages.get('partition:' + affected + ':analysis')!.resultRef).crossFreezeAuthor, undefined)
+  if (!unchangedTree) assert.equal(read<CodeBehaviorAnalysis>(currentStages.get('partition:' + affected + ':analysis')!.resultRef).crossFreezeAuthor, undefined)
   if (hideCurrentReview) {
     const whole = currentStages.get('analysis')!
     const local = read<CodeBehaviorAnalysis>(currentStages.get('partition:' + unaffected + ':analysis')!.resultRef)
-    const currentReview = currentAttempt.dispatchPlans.find(dispatch => dispatch.purpose === 'code_behavior_review' && dispatch.session?.sessionId === local.traces[1].sessionId)
+    const reviewAttempt = unchangedTree ? oldAttempt : currentAttempt
+    const currentReview = reviewAttempt.dispatchPlans.find(dispatch => dispatch.purpose === 'code_behavior_review' && dispatch.session?.sessionId === local.traces[1].sessionId)
     assert.ok(currentReview)
-    const resource = store.findResource(currentAttempt.id, currentReview.key)
+    const resource = store.findResource(reviewAttempt.id, currentReview.key)
     assert.equal(resource?.phase, 'removed')
     reopen()
     const findResource = store.findResource.bind(store)
     const reserveDispatch = store.reserveDispatch.bind(store)
     const attempted: string[] = []
-    store.findResource = (attemptId, key) => attemptId === currentAttempt.id && key === currentReview.key ? null : findResource(attemptId, key)
+    store.findResource = (attemptId, key) => attemptId === reviewAttempt.id && key === currentReview.key ? null : findResource(attemptId, key)
     store.reserveDispatch = (_fence, dispatch) => {
       attempted.push(dispatch.purpose)
       throw new SyncStoreError('SYNC_FENCE_EXPIRED', '测试在试图新增 Native 派发处停止')
     }
     try {
       const cold = await runSyncOperation(store, active.id, options)
-      assert.deepEqual(attempted, [], '当前独审原件缺席时，冷恢复不能进入 P1 或重派 P0')
+      assert.deepEqual(attempted, [], '独审原件缺席时，冷恢复不能进入 P1 或重派 P0')
       assert.equal(cold.failure?.code, 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
       assert.equal(cold.operation.callsUsed, second.operation.callsUsed)
       const recovered = store.readAttempt(currentAttempt.id)
@@ -428,7 +558,7 @@ for (const scenario of scenarios) test(
       store.findResource = findResource
       store.reserveDispatch = reserveDispatch
     }
-    assert.deepEqual(store.findResource(currentAttempt.id, currentReview.key), resource)
+    assert.deepEqual(store.findResource(reviewAttempt.id, currentReview.key), resource)
   }
   if (challengeApproval) {
     const paused = second.operation
@@ -488,4 +618,23 @@ for (const scenario of scenarios) test(
   }
   assert.equal(git(root, 'rev-parse', 'HEAD'), currentInput.headCommit)
   assert.equal(git(root, 'status', '--porcelain'), '')
+  if (unchangedTree && !hideCurrentReview && !sameCommitPolicy) {
+    const previous = active
+    git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical visible Git tree')
+    const finalInput = await captureInputSnapshot(root, { committed: true })
+    reopen()
+    active = await admit(finalInput, 'third-initial')
+    const third = await runUntilP0()
+    assert.equal(third.failure?.message, boundary, JSON.stringify(third.failure))
+    assert.equal(third.operation.callsUsed, 0)
+    assert.deepEqual(calls.filter(call => call.freeze === active.id), [])
+    const analysisKey = 'partition:' + unaffected + ':analysis'
+    const [latest] = store.listAttempts(active.id)
+    const carried = read<CodeBehaviorAnalysis>(stages(latest).get(analysisKey)!.resultRef)
+    assert.equal(carried.inheritedReview, true)
+    const earlier = read<CodeBehaviorAnalysis>(currentStages.get(analysisKey)!.resultRef)
+    assert.deepEqual(carried.traces, earlier.traces)
+    assert.equal(carried.crossFreezeAuthor?.oldOperationId, previous.id)
+    assert.deepEqual(carried.crossFreezeAuthor?.oldResultRef, currentStages.get(analysisKey)!.resultRef)
+  }
 })

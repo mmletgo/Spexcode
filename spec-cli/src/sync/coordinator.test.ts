@@ -1738,7 +1738,7 @@ function gitReadCounter(directory: string): { reset(): void; entries(): string[]
     },
   }
 }
-async function fixture(t: test.TestContext, budget: import('./operation-types.js').SyncBudget = { maxAttempts: 3, maxCalls: 16, maxRepairs: 2, timeoutMs: 300_000 }, adopt = false, specSource = original, projectId = 'project', factsSource = specSource, planPatch: Partial<SyncCoordinatorPlan> = {}, controlledEdit?: { original: string; replacement: string; intent: string; testPath: string }, origin: 'spec' | 'code' | 'combined' = 'spec', model?: string, precise: boolean | SyncOperation['scope'] = false, extraSpecs: Readonly<Record<string, string>> = {}, committedInput = false, syncSettings?: import('./settings.js').SyncSettings, postCommitOracleEdit = false, canonicalProtocol = false) {
+async function fixture(t: test.TestContext, budget: import('./operation-types.js').SyncBudget = { maxAttempts: 3, maxCalls: 16, maxRepairs: 2, timeoutMs: 300_000 }, adopt = false, specSource = original, projectId = 'project', factsSource = specSource, planPatch: Partial<SyncCoordinatorPlan> = {}, controlledEdit?: { original: string; replacement: string; intent: string; testPath: string }, origin: 'initial' | 'spec' | 'code' | 'combined' = 'spec', model?: string, precise: boolean | SyncOperation['scope'] = false, extraSpecs: Readonly<Record<string, string>> = {}, committedInput = false, syncSettings?: import('./settings.js').SyncSettings, postCommitOracleEdit = false, canonicalProtocol = false) {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'sync-coordinator-'))), root = join(parent, 'source'), managedRoot = join(parent, 'managed'), artifactRoot = join(parent, 'artifacts')
   mkdirSync(root); mkdirSync(managedRoot, { mode: 0o700 }); mkdirSync(artifactRoot, { mode: 0o700 }); cpSync(fixturePath, root, { recursive: true })
   const targetPath = `.spec/${projectId}/export-contract/spec.md`
@@ -10578,8 +10578,8 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale
 })
 
 test('Coordinator 合法file-writer新增源码测试null扩域后仅续原候选评审', async t => {
-  const raw = original.split('## expanded spec')[0].replace(/^code:\n(?:  -.*\n)+/m, '').replace('contract-schema: sync-v1\n', '')
-  const f = await fixture(t, { mode: 'unlimited' }, false, raw, 'project', original, { version: 'sync-coordinator-v2', agentWorkflow: 'native-worktree-v1', direction: 'spec_to_code', writePaths: ['.spec', 'src', 'tests/planned-new.test.mjs'], sourcePaths: ['src'], partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 }, commitTrigger: { before: null, paths: [contractPath] } }, undefined, 'spec', 'claude:default', true)
+  const unmappedSpec = original.replace(/^code:\n  - src\/export\.js#ExportService\n/m, '')
+  const f = await fixture(t, { mode: 'unlimited' }, false, unmappedSpec, 'project', unmappedSpec, { version: 'sync-coordinator-v2', agentWorkflow: 'native-worktree-v1', direction: 'spec_to_code', writePaths: ['.spec', 'src', 'tests/planned-new.test.mjs'], sourcePaths: ['src'], partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 }, commitTrigger: { before: null, paths: [contractPath] } }, undefined, 'initial', 'claude:default', true)
   const newSource = 'src/planned-new.js', newTest = 'tests/planned-new.test.mjs', calls: { attempt: number; purpose: string }[] = []
   f.options.runner = async request => {
     f.calls.push(request)
@@ -10588,14 +10588,12 @@ test('Coordinator 合法file-writer新增源码测试null扩域后仅续原候�
     let output: unknown, witness: ReturnType<typeof nativeWorktreeResult> | undefined
     if (request.purpose === 'code_behavior_analyze') {
       const { task } = readCodeBehaviorContext(request, f.input.source.commonDir)
-      output = { changes: (task.requiredChangedPaths as string[]).map(path => ({ kind: 'refactor', paths: [path], affectedIds: [], ruleIds: [], originalIntent: '遵守导出明确原意', previousBehavior: '导出任务结果不变', sourceBehavior: '内部实现文字编辑，导出结果不变', deliveryBehavior: '共同已验证语义不变', evidence: `冻结源码/断言 ${path}`, counterexample: '重复COMPLETE保首次结果，未改变此断言' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
+      output = { changes: (task.requiredChangedPaths as string[]).map(path => ({ kind: 'refactor', paths: [path], affectedIds: ['RULE-EXPORT-05'], ruleIds: ['RULE-EXPORT-05'], originalIntent: '遵守导出原意', previousBehavior: '现有测试固定导出义务', sourceBehavior: '导出业务和验收保持', deliveryBehavior: '将既有义务绑定到新实现', evidence: `冻结规范及验收 ${path}`, counterexample: '重复COMPLETE保首次结果' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
     } else if (request.purpose === 'code_behavior_review') {
       const { task, pendingAnalysis } = readCodeBehaviorContext(request, f.input.source.commonDir)
       output = { inputDigest: request.inputDigest, analysisDigest: pendingAnalysis!.analysisDigest, verdict: 'accept', checkedPaths: task.requiredChangedPaths, checkedChangeIds: pendingAnalysis!.analysis.changes.map(change => change.id), findings: [] }
     } else if (request.purpose === 'elaboration_generate') {
-      const generated = rows(original)
-      for (const change of generated.changes) { change.code = []; for (const rows of Object.values(change.tables)) for (const row of rows) if (typeof row.source === 'string' && row.source.startsWith('code:')) row.source = 'derived:REQ-EXPORT-01' }
-      output = adaptElaborationNativeOutput(request, generated)
+      output = elaborationDraftFixtureOutput(request, f.input.source.commonDir, rows(unmappedSpec))
     } else if (request.purpose === 'elaboration_review') output = { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
     else if (request.purpose === 'implementation_plan') output = { version: 'sync-implementation-plan-v1', paths: [newSource, newTest] }
     else if (request.purpose === 'code_generate') {
@@ -11040,22 +11038,25 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
 
 for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none', 'review-identity', 'newer-review', 'seal-repair', 'seal-anchor', 'seal-dispatched', 'seal-request', 'seal-fence'] as const : ['none'] as const) test(`P1正式retry保留局部accept与原Native模型，SQLite冷恢复后仅派发未审owner parent=${parentSeed} defect=${defect}`, async t => {
   const parentPath = '.spec/project/spec.md', parentId = 'REQ-PARENT-01', importPath = '.spec/project/beta/import-contract/spec.md'
+  const verificationPath = parentSeed ? '.spec/project/verification/spec.md' : parentPath
   const sealRepair = defect.startsWith('seal-')
   const afterDispatch = defect === 'seal-dispatched' || defect === 'seal-request' || defect === 'seal-fence'
   const raw = '保留导出与导入两个模块的已有业务。'
   const parent = `---\ntitle: 共享接口\nstatus: pending\n---\n## raw source\n\n${raw}\n`
   const parentSource = `${parent}\n## expanded spec\n\n### REQ\n\n| id | goal | source | constraints | success | depends-on |\n| --- | --- | --- | --- | --- | --- |\n| ${parentId} | 保留两个模块 | user:raw | 保持既有业务 | 既有验收通过 | - |\n`.replace('status: pending', 'status: active\ncontract-schema: sync-v1')
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', 'src/beta/import.js').replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
-  const rawOnly = (source: string) => source.slice(0, source.indexOf('## expanded spec')).replace('contract-schema: sync-v1\n', '')
+  const rawOnly = (source: string) => source.slice(0, source.indexOf('## expanded spec')).replace('contract-schema: sync-v1\n', `related:\n  - ${verificationPath}\n`)
   const environment = { version: 'trusted-test-v1' as const, image: 'node@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392', platform: 'linux/arm64' as const, memoryBytes: 128 * 1024 * 1024, cpus: 1, pidsLimit: 64, scratchBytes: 16 * 1024 * 1024, logBytes: 128 * 1024 }
   const verifications = [original, other].map(source => { const definition = parseContract({ nodeId: 'fixture', path: contractPath, source }).contract!.items.find(item => item.kind === 'VERIFY')!; assert.equal(definition.kind, 'VERIFY'); return { definition: { id: definition.id, command: definition.command, cwd: definition.cwd, timeoutMs: definition.timeoutMs }, environment } })
   const mandatoryTests = [original, other].map(source => { const acceptance = parseContract({ nodeId: 'fixture', path: contractPath, source }).contract!.items.find(item => item.kind === 'AC')!; assert.equal(acceptance.kind, 'AC'); const [testPath, testId] = acceptance.test.split('#'); return { verificationId: acceptance.command, testPath, testId } })
+  const verificationRows = verifications.map(({ definition }) => `| ${definition.id} | ${JSON.stringify(definition.command)} | ${definition.cwd} | ${definition.timeoutMs} |`).join('\n')
+  const frozenVerifications = `---\ntitle: 固定验收命令\ncontract-schema: sync-v1\n---\n## raw source\n\n使用原有导出和导入测试。\n\n## expanded spec\n\n### VERIFY\n\n| id | command | cwd | timeout-ms |\n| --- | --- | --- | --- |\n${verificationRows}\n`
   const f = await fixture(t, { maxAttempts: sealRepair ? 2 : 1, maxCalls: 24, maxRepairs: sealRepair ? 1 : 0, timeoutMs: 180_000 }, false, rawOnly(original), 'project', original, {
     version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', intentNodeId: parentSeed ? 'project' : 'export-contract', sourcePaths: ['src'], verifications, mandatoryTests,
     targets: [...(parentSeed ? [{ nodeId: 'project', path: parentPath, rawSource: raw }] : []), { nodeId: 'export-contract', path: contractPath }, { nodeId: 'import-contract', path: importPath }],
     ...(!parentSeed ? { executionScope: { paths: [contractPath, importPath], contractIds: [], flowIds: [] } } : {}),
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 },
-  }, undefined, 'spec', 'claude:MiniMax-M3.1-Flash', true, { ...(parentSeed ? { [parentPath]: parent } : {}), [importPath]: rawOnly(other), 'src/beta/import.js': readFileSync(new URL('src/export.js', fixturePath), 'utf8'), 'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('src/export.js', 'src/beta/import.js') })
+  }, undefined, 'spec', 'claude:MiniMax-M3.1-Flash', true, { ...(parentSeed ? { [parentPath]: parent } : {}), [importPath]: rawOnly(other), [verificationPath]: frozenVerifications, 'src/beta/import.js': readFileSync(new URL('src/export.js', fixturePath), 'utf8'), 'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('src/export.js', 'src/beta/import.js') })
   let store = f.store, active = f.operation, approvedLeaf = '', retryRound = 0
   let sealRef: BlobRef | undefined, approvedLeafDraft: ElaborationDraft | undefined, interruptedRepair: SyncAttempt | undefined
   const calls: { operation: string; nodeId: string; purpose: string; model?: string }[] = [], records = new Map<string, NativeRunRecord>(), workspaces: string[] = []
@@ -11091,11 +11092,13 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
       const generated = rows(nodeId === 'project' ? parentSource : nodeId === 'export-contract' ? original : other, path)
       generated.changes[0].nodeId = nodeId
       generated.applicability = generated.applicability.map(entry => ({ ...entry, applies: nodeId !== 'project', affectedIds: [nodeId === 'project' ? parentId : nodeId === 'export-contract' ? 'REQ-EXPORT-01' : 'REQ-IMPORT-01'] }))
+      if (nodeId !== 'project') generated.changes[0].related = [verificationPath]
+      generated.changes[0].tables.VERIFY = []
       if (parentSeed && nodeId !== 'project') {
         if (!sealRepair || retryRound === 2) for (const row of generated.changes[0].tables.FLOW) row.req = [...row.req as string[], parentId]
         for (const row of generated.changes[0].tables.AC) row.covers = [...row.covers as string[], parentId]
       }
-      output = adaptElaborationNativeOutput(request, generated)
+      output = elaborationDraftFixtureOutput(request, f.input.source.commonDir, generated)
     } else if (active.id === f.operation.id && nodeId !== 'project') approvedLeaf = nodeId
     const writing = behavior || request.purpose === 'elaboration_generate', workspace = join(f.parent, `partial-p1-${calls.length}`)
     if (!writing) f.git('worktree', 'add', '--detach', workspace, request.worktree!.baseCommit)
@@ -11256,6 +11259,218 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   }
   assert.deepEqual(store.listRecoverableResources(), [])
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
+})
+
+for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
+  const closedRejection = mode === 'closed-rejection', routeChanged = mode.startsWith('route-'), foreignDraft = mode === 'route-foreign'
+  const mismatchedFrozenInput = mode === 'route-frozen-input'
+  const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
+  const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
+    .replace(routeChanged ? `code:\n  - ${importSource}#ExportService\n` : /$^/, '')
+  const verificationOnly = (source: string) => source.split('## expanded spec')[0] + '## expanded spec\n\n### VERIFY\n' + source.split('### VERIFY\n')[1].split('\n\n当前')[0] + '\n'
+  const environment = { version: 'trusted-test-v1' as const, image: 'node@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392', platform: 'linux/arm64' as const, memoryBytes: 128 * 1024 * 1024, cpus: 1, pidsLimit: 64, scratchBytes: 16 * 1024 * 1024, logBytes: 128 * 1024 }
+  const contracts = [original, other].map(text => parseContract({ nodeId: 'fixture', path: contractPath, source: text }).contract!)
+  const verifications = contracts.map(contract => {
+    const verify = contract.items.find(item => item.kind === 'VERIFY')!; assert.equal(verify.kind, 'VERIFY')
+    return { definition: { id: verify.id, command: verify.command, cwd: verify.cwd, timeoutMs: verify.timeoutMs }, environment }
+  })
+  const mandatoryTests = contracts.map(contract => {
+    const accepted = contract.items.find(item => item.kind === 'AC')!; assert.equal(accepted.kind, 'AC')
+    const [testPath, testId] = accepted.test.split('#')
+    return { verificationId: accepted.command, testPath, testId }
+  })
+  const f = await fixture(t, { maxAttempts: closedRejection || routeChanged ? 3 : 2, maxCalls: 16, maxRepairs: 2, timeoutMs: 120_000 }, false, verificationOnly(original), 'project', original, {
+    version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', sourcePaths: ['src'], verifications, mandatoryTests,
+    targets: [{ nodeId: 'export-contract', path: contractPath }, { nodeId: 'import-contract', path: importPath }],
+    executionScope: { paths: [contractPath, importPath, 'src/export.js', importSource], contractIds: [], flowIds: [] },
+    partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 },
+  }, undefined, 'initial', 'claude:default', true, {
+    [importPath]: verificationOnly(other), [importSource]: readFileSync(new URL('src/export.js', fixturePath), 'utf8'),
+    'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('src/export.js', importSource),
+  })
+  const commonDir = f.input.source.commonDir, records = new Map<string, NativeRunRecord>()
+  const calls: { attempt: number; owner: string; purpose: string }[] = []
+  const load = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString()) as ElaborationResult
+  let failedSeal: ElaborationResult | undefined, sealRef: BlobRef | undefined, affectedDraft: ElaborationDraft | undefined, initialReviewer: string | undefined
+  let legacyDraft: ElaborationDraft | undefined
+  if (routeChanged) f.options.nativeExecution = { runtime: {
+    readRecord: id => records.get(id) ?? null,
+    run: async () => assert.fail('夹具禁止真实 Native 派发'),
+    cancel: async () => assert.fail('夹具禁止真实 Native 停止'),
+  } }
+  f.options.runner = async request => {
+    if (!request.purpose.startsWith('elaboration_') && !request.purpose.startsWith('code_behavior_')) throw Object.assign(new Error('fixture在严格P1封口后停止'), { code: 'unsupported' })
+    const operation = f.store.readOperation(f.operation.id), attempt = f.store.readAttempt(operation.currentAttemptId!)
+    const writing = request.worktree!.mode === 'edit'
+    let output: unknown
+    if (request.purpose.startsWith('code_behavior_')) {
+      const { task, pendingAnalysis } = readCodeBehaviorContext(request, commonDir), paths = task.requiredChangedPaths as string[]
+      output = pendingAnalysis ? { inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept', checkedPaths: paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id), findings: [] }
+        : { changes: paths.map(path => ({ kind: 'allowed_change', paths: [path], affectedIds: [], ruleIds: [], originalIntent: '保留独立模块原意', previousBehavior: '已冻结原实现', sourceBehavior: '模块行为不变', deliveryBehavior: '保留现有业务', evidence: path, counterexample: '不能弱化原验收' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
+    } else {
+      const task = nativeTask(request, commonDir) as { targets: { nodeId: string; path: string }[]; repair?: Pick<ReadonlySpecRepair, 'kind' | 'generationRef' | 'findings'> }
+      const target = task.targets[0], importing = target.nodeId === 'import-contract', first = attempt.number === 1
+      calls.push({ attempt: attempt.number, owner: target.nodeId, purpose: request.purpose })
+      if (!first) {
+        assert.equal(target.nodeId, 'import-contract')
+        assert.equal(task.repair?.kind, 'partition_seal')
+        assert.deepEqual(task.repair.generationRef, sealRef)
+        const errors = failedSeal!.partitionSeal!.findings.filter(finding => finding.severity === 'error')
+        const updated = routeChanged && attempt.number === 3
+        assert.deepEqual(task.repair.findings, updated ? errors.filter(finding => finding.code !== 'missing-implementation') : errors)
+        if (writing && (!routeChanged || updated && request.requestKey.endsWith(':0:elaboration_generate'))) {
+          const expected = updated && !foreignDraft ? legacyDraft! : affectedDraft!
+          assert.equal(f.git('rev-parse', `${request.worktree!.baseCommit}:${expected.path}`), expected.oid, '续修种子须采用最新已结算的本区原稿')
+        }
+      }
+      if (writing) {
+        const source = importing ? first || routeChanged && attempt.number === 2 ? other.replaceAll('REQ-IMPORT-01', duplicateId) : other : original
+        const generated = rows(source, target.path)
+        generated.changes[0].nodeId = target.nodeId
+        generated.applicability = generated.applicability.map(entry => ({ ...entry, affectedIds: [importing && !first ? 'REQ-IMPORT-01' : duplicateId] }))
+        if (routeChanged && attempt.number === 2) generated.changes[0].description = '本区旧路由下实际提交的最新草稿'
+        output = elaborationDraftFixtureOutput(request, commonDir, generated)
+      } else output = importing && first && !routeChanged ? { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{ kind: 'repair', code: 'implementation-review', affectedIds: ['RULE-IMPORT-05'], message: '保留业务契约，按原授权修复实现', evidence: `${importSource}#ExportService 重复完成必须保留首次结果`, decision: '只修实现并执行原验收' }] }
+        : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
+    }
+    const workspace = join(f.parent, `seal-deferred-${++nativeSequence}`)
+    if (!writing) f.git('worktree', 'add', '--detach', workspace, request.worktree!.baseCommit)
+    const worktree = writing ? committedDraftFixture(f, request, output, workspace) : nativeWorktreeResult(workspace, request.worktree!)
+    const receipt = writing ? { summary: '已正常提交真实 Git 草稿' } : output
+    const fence = { operationId: operation.id, attemptId: attempt.id, generation: attempt.generation, leaseToken: attempt.leaseToken, sourceFingerprint: operation.input.source.physicalFingerprint }
+    return createAttemptRunner(f.store, fence, { pollMs: 2, runtime: {
+      readRecord: id => records.get(id) ?? null, cancel: async () => { throw new Error('fixture不得控制真实进程') },
+      run: async native => {
+        const sessionId = sessionIdForCreateKey(native.sessionCreateKey!), identity = { threadId: `seal-deferred-${sessionId}`, turnId: 'turn' }
+        const execution = structuredExecutionPolicy(native), resultDigest = contentHash(JSON.stringify(receipt))
+        records.set(sessionId, { session: sessionId, status: 'awaiting', harnessSessionId: identity.threadId, createRequestId: contentHash(native.sessionCreateKey!), createPayloadHash: contentHash(JSON.stringify({ prompt: nativeWorktreePrompt(native.prompt, native.worktree!), parent: null, launcher: null, base: native.base, structuredExecution: execution })), structuredExecution: { ...execution, ...identity, state: 'completed', output: receipt, resultDigest, resultWorktree: worktree } })
+        return { sessionId, ...identity, output: receipt, resultDigest, worktree }
+      },
+    } })(request)
+  }
+  if (routeChanged) {
+    const checkpoint = f.store.checkpoint.bind(f.store)
+    f.store.checkpoint = (fence, ref) => {
+      const attempt = f.store.readAttempt(fence.attemptId)
+      const wrapper = JSON.parse(readEvidence(commonDir, ref).toString())
+      if (mismatchedFrozenInput && attempt.number === 3 && wrapper.stage?.endsWith(':seal-routed-draft-provenance')) {
+        const proof = JSON.parse(readEvidence(commonDir, wrapper.resultRef).toString())
+        const foreign = { ...proof, inputDigest: 'e'.repeat(64) }
+        const resultRef = writeEvidence(commonDir, foreign)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef }), artifacts: [...syncCheckpointArtifacts(foreign, resultRef), { kind: 'json', ref: wrapper.baselineSelectionRef }] })
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture 冷恢复核验已冻结稿身份')
+      }
+      if (attempt.number !== 2) return checkpoint(fence, ref)
+      if (wrapper.stage === 'elaboration-draft-protocol') {
+        const { sealRepairProtocol: _currentRoute, ...olderProtocol } = JSON.parse(readEvidence(commonDir, wrapper.resultRef).toString())
+        const resultRef = writeEvidence(commonDir, olderProtocol)
+        return checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef }), artifacts: [...syncCheckpointArtifacts(olderProtocol, resultRef), { kind: 'json', ref: wrapper.baselineSelectionRef }] })
+      }
+      if (wrapper.stage?.endsWith(':elaboration')) {
+        const local = load(wrapper.resultRef)
+        if (local.readonlySpecRepair?.kind === 'partition_seal') legacyDraft = local.rounds.at(-1)?.draft
+      }
+      return checkpoint(fence, ref)
+    }
+  }
+  let nativeSequence = 0
+  const stageRef = (attempt: SyncAttempt, name: string): BlobRef => attempt.checkpointRefs.map(ref => JSON.parse(readEvidence(commonDir, ref).toString())).find(stage => stage.stage === name)!.resultRef
+  const recordFailure = f.store.recordFailure.bind(f.store)
+  f.store.recordFailure = (fence, failure, continueRepair) => {
+    const attempt = f.store.readAttempt(fence.attemptId)
+    if (failure.code === 'partition_final_seal_failed' && !sealRef) {
+      sealRef = stageRef(attempt, 'elaboration')
+      failedSeal = load(sealRef)
+      const round = failedSeal.partitionEvidence!.map(item => load(item.resultRef)).find(local => local.changes.some(change => change.path === importPath))!.rounds.at(-1)!
+      affectedDraft = round.draft
+      initialReviewer = round.traces.find(trace => trace.purpose === 'elaboration_review')!.sessionId
+    }
+    if (foreignDraft && attempt.number === 2) {
+      const dispatch = attempt.dispatchPlans.find(dispatch => dispatch.purpose === 'elaboration_generate')!
+      assert.equal(f.store.findResource(attempt.id, dispatch.key)?.phase, 'removed')
+      const sessionId = dispatch.session!.sessionId
+      records.set(sessionId, { ...records.get(sessionId)!, harnessSessionId: 'foreign-draft-thread' })
+    }
+    return recordFailure(fence, failure, continueRepair)
+  }
+  const findResource = f.store.findResource.bind(f.store)
+  if (closedRejection) f.store.findResource = (attemptId, key) => {
+    const resource = findResource(attemptId, key)
+    if (!initialReviewer || !resource) return resource
+    const requested = f.store.readAttempt(attemptId), active = f.store.readOperation(f.operation.id)
+    if (f.store.readAttempt(active.currentAttemptId!).number !== 2 || requested.number !== 1
+      || !requested.dispatchPlans.some(dispatch => dispatch.key === key && dispatch.session?.sessionId === initialReviewer)) return resource
+    const original = JSON.parse(readEvidence(commonDir, resource.checkpointRef).toString()) as NativeRunCheckpoint
+    return { ...resource, checkpointRef: writeEvidence(commonDir, { ...original, result: { ...original.result!, resultDigest: 'invalid-review-digest' } }) }
+  }
+  let result = await runSyncOperation(f.store, f.operation.id, f.options)
+  if (mismatchedFrozenInput) {
+    assert.equal(result.status, 'recovery_required', JSON.stringify(result.failure))
+    const interrupted = f.store.readAttempt(result.operation.currentAttemptId!)
+    assert.equal(interrupted.number, 3)
+    assert.deepEqual(interrupted.dispatchPlans, [])
+    f.closeForRestart()
+    const protocol = openProtocol(join(f.parent, 'sync.sqlite'))
+    t.after(() => protocol.close())
+    f.store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
+    f.useStore(f.store)
+    result = await runSyncOperation(f.store, f.operation.id, f.options)
+    assert.equal(result.failure?.code, 'draft_material_binding', JSON.stringify(result.failure))
+    assert.deepEqual(f.store.readAttempt(interrupted.id).dispatchPlans, [])
+    return
+  }
+  let rejected: SyncAttempt | undefined
+  if (closedRejection) {
+    assert.equal(result.failure?.code, 'partition_final_seal_binding')
+    rejected = f.store.readAttempt(result.operation.currentAttemptId!)
+    assert.equal(rejected.status, 'failed')
+    assert.deepEqual(rejected.dispatchPlans, [])
+    assert.deepEqual(f.store.listResources(rejected.id), [])
+    f.store.findResource = findResource
+    f.store.requestControl(f.operation.id, 'pause'); f.store.requestControl(f.operation.id, 'run')
+    result = await runSyncOperation(f.store, f.operation.id, f.options)
+    assert.deepEqual(f.store.readAttempt(rejected.id), { ...rejected, status: 'superseded' })
+  }
+  const attempts = f.store.listAttempts(f.operation.id), initial = attempts[0], resumed = attempts.at(-1)!
+  assert.equal(initial.failure?.code, 'partition_final_seal_failed', JSON.stringify({ failure: initial.failure, calls, findings: load(stageRef(initial, 'elaboration')).rounds.flatMap(round => round.findings).filter(finding => finding.severity === 'error').slice(0, 8) }))
+  assert.equal(failedSeal?.partitionSeal?.passed, false)
+  const errors = failedSeal!.partitionSeal!.findings.filter(finding => finding.severity === 'error')
+  assert.deepEqual(errors.filter(finding => finding.code !== 'missing-implementation').map(({ code, path, itemId }) => ({ code, path, itemId })), [{ code: 'duplicate-id', path: importPath, itemId: duplicateId }])
+  if (routeChanged) {
+    assert.ok(errors.some(finding => finding.code === 'missing-implementation' && finding.path === importPath))
+    assert.ok(legacyDraft && legacyDraft.oid !== affectedDraft!.oid)
+    assert.equal(attempts[1].failure?.kind, 'repairable')
+  } else assert.equal(errors.length, 1)
+  const affected = failedSeal!.partitionEvidence!.find(item => load(item.resultRef).changes.some(change => change.path === importPath))!
+  const sibling = failedSeal!.partitionEvidence!.find(item => item.partitionId !== affected.partitionId)!
+  const prior = load(affected.resultRef), priorRound = prior.rounds.at(-1)!
+  assert.equal(priorRound.review!.verdict, routeChanged ? 'accept' : 'repair')
+  assert.deepEqual(priorRound.review!.findings.map(finding => finding.code), routeChanged ? [] : ['implementation-review'])
+  assert.equal(hasApprovedElaborationReview(prior), true)
+  const retry = closedRejection || routeChanged ? 3 : 2
+  assert.deepEqual(calls.filter(call => call.attempt >= (routeChanged ? 3 : 2)), [{ attempt: retry, owner: 'import-contract', purpose: 'elaboration_generate' }, { attempt: retry, owner: 'import-contract', purpose: 'elaboration_review' }], JSON.stringify(resumed.failure))
+  assert.equal(result.failure?.message, 'fixture在严格P1封口后停止', JSON.stringify(result.failure))
+  const final = load(stageRef(resumed, 'elaboration'))
+  assert.equal(final.partitionSeal?.passed, true)
+  assert.deepEqual(final.partitionEvidence!.find(item => item.partitionId === sibling.partitionId)!.resultRef, sibling.resultRef)
+  assert.notDeepEqual(final.partitionEvidence!.find(item => item.partitionId === affected.partitionId)!.resultRef, affected.resultRef)
+  if (routeChanged) {
+    const stage = `partition:${affected.partitionId}:elaboration:seal-routed-draft-provenance`
+    if (foreignDraft) assert.equal(resumed.checkpointRefs.some(ref => JSON.parse(readEvidence(commonDir, ref).toString()).stage === stage), false)
+    else {
+      const proof = JSON.parse(readEvidence(commonDir, stageRef(resumed, stage)).toString())
+      assert.equal(proof.fromAttemptId, attempts[1].id)
+      assert.equal(proof.oid, legacyDraft!.oid)
+    }
+  }
+  const approved = priorRound.traces.find(trace => trace.purpose === 'elaboration_review')!
+  const reviewer = initial.dispatchPlans.find(dispatch => dispatch.session?.sessionId === approved.sessionId)!
+  assert.equal(records.get(approved.sessionId)!.structuredExecution!.resultDigest, approved.resultDigest)
+  assert.equal(f.store.findResource(initial.id, reviewer.key)?.phase, 'removed')
+  assert.deepEqual(load(affected.resultRef), prior)
+  assert.deepEqual(f.store.listRecoverableResources(), [])
+  assert.equal(f.store.listJournals(f.operation.id).length, 0)
+  t.diagnostic(JSON.stringify({ firstSealPassed: failedSeal!.partitionSeal!.passed, finalSealPassed: final.partitionSeal!.passed, retryDispatches: calls.filter(call => call.attempt > 1), originalReviewer: approved.sessionId, originalVerdict: priorRound.review!.verdict, reusedSibling: sibling.resultRef.sha256 }))
 })
 
 for (const mode of ['observation', 'ordinary', 'mixed', 'recovered', 'empty-control', 'cached-control'] as const) test(`P1已结算进程观测失败仅收紧下一次真实返修，恢复后回到计划并发 failure=${mode}`, async t => {

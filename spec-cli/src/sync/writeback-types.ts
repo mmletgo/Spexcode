@@ -25,11 +25,17 @@ export type CodeBehaviorFinding = {
   originalIntent: string; sourceBehavior: string; deliveryBehavior: string; evidence: string
   counterexample: string; decision: string
 }
-export type CodeBehaviorCrossFreezeAuthorProof = {
-  version: 'code-behavior-cross-freeze-author-v1'
+type CodeBehaviorPriorAuthor = {
   oldOperationId: string; oldAttemptId: string; oldPartitionId: string; oldResultRef: BlobRef
-  oldInputId: string; oldInputDigest: string; bindingRef: BlobRef; impactReviewRef: BlobRef
+  oldInputId: string; oldInputDigest: string; bindingRef: BlobRef
 }
+export type CodeBehaviorApprovalInputs = { sourceTree: string; composedTree: string; taskDigest: string; analysisSchemaDigest: string }
+export type CodeBehaviorIdenticalAuthorProof = CodeBehaviorPriorAuthor & {
+  version: 'code-behavior-identical-author-v1'; inputs: CodeBehaviorApprovalInputs; oldReviewInputDigest?: string
+}
+export type CodeBehaviorCrossFreezeAuthorProof = CodeBehaviorIdenticalAuthorProof | (CodeBehaviorPriorAuthor & {
+  version: 'code-behavior-cross-freeze-author-v1'; impactReviewRef: BlobRef
+})
 export type CodeBehaviorAnalysis = {
   version: 'code-behavior-v1'; inputId: string; baselinePairId: string | null; baselineSelectionDigest?: string
   guidanceContractVersion?: 'code-behavior-guidance-v8' | 'code-behavior-guidance-v9'
@@ -44,6 +50,7 @@ export type CodeBehaviorAnalysis = {
   resolutions: { path: string; content: string | null; mode: '100644' | '100755' | '120000' | null }[]
   reviewDiagnosticRef?: BlobRef
   crossFreezeAuthor?: CodeBehaviorCrossFreezeAuthorProof
+  inheritedReview?: true
   partitionCoverage?: { planDigest: string; partitionIds: string[]; changedPaths: string[] }
   partitionEvidence?: { partitionId: string; changedPaths: string[]; analysisRef: BlobRef; analysis: CodeBehaviorAnalysis }[]
   traces: ElaborationTrace[]; reviewPassed: boolean

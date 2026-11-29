@@ -14,6 +14,8 @@ related:
 
 本地生成与 CI 重新检查必须沿用同一候选独审协议，不允许新增只返回 passed 的平行语义判定。
 
+当前全树候选的 local 或真实依赖边，可按 [[cross-freeze-approval]] 承接原独审批准。用当前候选树、实际审查任务、两端业务 ID 覆盖、测试及写权限逐单元比较，并按原 Git seed、正式 Native 原件和原候选身份核准旧批准。旧 verdict 和 trace 逐字保留。含继承项的 V2 在进入 V3 前仍核对完整冻结 local 与 edge 清单，包括冷恢复已经保存的候选。V1、V3、V4 执行当前原门禁。
+
 ## expanded spec
 
 Native 完成交付、冻结候选身份和 checkedIds 均正确的拒绝结论若没有任何 finding，按原 `review_invalid` 记录未完成的独审。只有冷复现该错误且核对原请求、完整输出与真实结算后，才能沿同一候选继续独审。
