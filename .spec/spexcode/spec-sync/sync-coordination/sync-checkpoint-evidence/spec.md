@@ -21,7 +21,7 @@ P1 的 Grok 只读独审若在原生回合发布前获 Manager 确认额度结�
 
 P1 只读独审的 `cancellation_pending` 在正式停止后按原请求和身份认证。原正式资源须见到同次 `created/cancelling`，且该检查点无结果、失败签名或停止回执。已有公开回合须核对原启动和回合身份。Grok 在回合未发布时须有原调用已请求、thread/turn 始终空缺的正式记录，并沿 [[grok-structured-runtime]] 核对实际原生启动、取消及停止原件。核对后续 canonical Native 的取消终态、原中断消息、精确停止回执和原只读归档。该来源供同候选续审，原检查点和未批准状态保持。
 
-托管线路切换的正式额度重试以唯一实际失败资源为游标。核对同 operation、attempt、generation、输入、请求摘要、持久派发路线、候选和原生精确停止；缺证或歧义不派发。记录了派发级路线的 attempt 还须核对协调器选定的失败引用。未记录派发级路线的历史资源仍核对原准入路线和实际额度结算。
+托管线路切换的正式额度重试以唯一实际失败资源的路线和会话 ID 为游标。核对同 operation、attempt、generation、输入、请求摘要、持久派发路线、候选和原生精确停止；缺证或歧义不派发。记录了派发级路线的 attempt 还须核对协调器选定的失败引用。未记录派发级路线的历史资源仍核对原准入路线和实际额度结算。
 
 含analysisOnlyPartitions的全局P1读取另核共同whole P0、同计划、每区精确原P0 ref/正文及两种分区证据的完整互斥并集，并用同一聚合算法重算新inputDigest。仅分析P0 ref保活为JSON证据，不作为P1 round或raw；原局部强认证继续仅沿partitionEvidence进行。
 

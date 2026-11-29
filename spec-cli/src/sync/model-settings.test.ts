@@ -53,6 +53,8 @@ test('settings and operation selection share the authoritative Manager bridge', 
   t.after(() => rmSync(root, { force: true, recursive: true }))
   const python = join(root, 'rpc'), config = join(root, 'config.json'), html = join(root, 'manager.html')
   const route = { routeId: 'a'.repeat(64), vendor: 'claude', model: 'fixture-model', kind: 'anthropic-messages' } as const
+  const actualSuccessor = { ...route, routeId: 'b'.repeat(64), model: 'actual-successor' }
+  const laterSuccessor = { ...route, routeId: 'c'.repeat(64), model: 'later-successor' }
   writeFileSync(config, JSON.stringify({ ok: true, value: route }))
   writeFileSync(html, '<!doctype html><title>Manager fixture</title>')
   const packagedEntry = new URL('../../llm-manager/native-runtime.mjs', import.meta.url).href
@@ -67,7 +69,12 @@ if (process.env.SPEX_LLM_MANAGER_TEST_ENV_TRAP || process.argv[2] !== '-I') proc
 if (process.argv[3] === '-m' && process.argv[4] === 'llm_manager.native_runtime') {
   process.stdout.write(JSON.stringify({version: 1, path: ${JSON.stringify(nativeEntry)}}))
 } else if (process.argv[4] === 'rpc') {
-  readFileSync(0)
+  const envelope = JSON.parse(readFileSync(0, 'utf8'))
+  if (envelope.nextAfter?.routeId === ${JSON.stringify(route.routeId)} && envelope.sameGroupAs?.routeId === ${JSON.stringify(route.routeId)}) {
+    const value = envelope.failedSessionId === 'actual-failed-session' ? ${JSON.stringify(actualSuccessor)} : ${JSON.stringify(laterSuccessor)}
+    process.stdout.write(JSON.stringify({ ok: true, value }))
+    process.exit(0)
+  }
   process.stdout.write(readFileSync(process.argv[5]))
 } else process.exit(2)
 `, { mode: 0o700 })
@@ -80,6 +87,9 @@ if (process.argv[3] === '-m' && process.argv[4] === 'llm_manager.native_runtime'
   })
   assert.equal(configuredSyncModel({ model: 'grok:default' }, true), 'llm-manager')
   assert.equal(await resolveSyncModel('llm-manager', true), managedModel(route))
+  assert.equal(await resolveSyncModel('llm-manager', true, {
+    quotaRetry: { route, failedSessionId: 'actual-failed-session' }, sameGroupAs: route,
+  }), managedModel(actualSuccessor))
   assert.deepEqual(managedRoute(managedModel(route)), route)
   assert.equal(nativeModelValue(managedModel(route), 'claude'), route.model)
   await assert.rejects(resolveSyncModel(managedModel(route), true), { code: 'sync_llm_manager_untrusted_route' })

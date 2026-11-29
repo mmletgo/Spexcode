@@ -280,14 +280,14 @@ export function managedQuotaFailureRef(store: SyncStore, operation: SyncOperatio
 }
 
 /** 只有原已结算额度资源能提供游标；动态派发还要匹配正式选定的失败引用。 */
-export function readManagedQuotaRetryRoute(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt): ManagedRoute | undefined {
+export function readManagedQuotaRetryCursor(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt): { route: ManagedRoute; failedSessionId: string } | undefined {
   if (!managedRoute(operation.model) || attempt.failure?.code !== 'provider_quota_exhausted') return
   const requireFailureRef = attempt.dispatchPlans.some(item => item.managedModel !== undefined)
   const refs = new Set(attempt.failure.evidenceRefs.map(ref => ref.sha256))
   const sources = store.listResources(attempt.id).flatMap(item => {
     if (item.plan.kind !== 'native_session' || requireFailureRef && !refs.has(item.checkpointRef.sha256)) return []
     const quota = managedQuotaDispatch(store, operation, attempt, item.plan.key)
-    return quota ? [quota.route] : []
+    return quota ? [{ route: quota.route, failedSessionId: quota.failedSessionId }] : []
   })
   if (sources.length === 1) return sources[0]
 }
