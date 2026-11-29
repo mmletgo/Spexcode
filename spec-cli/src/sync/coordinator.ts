@@ -1239,8 +1239,13 @@ function authenticatedImplementationPlanSet(
 
 async function inheritedGenerationBuilder(
   store: SyncStore, operation: SyncOperation, key: string, plan: SyncPartitionPlan, input: GenerationInput, request: ElaborationSessionRequest,
-  marker?: GenerationBuilderInheritance,
+  marker?: GenerationBuilderInheritance, readPreparedRecord: (id: string) => NativeRunRecord | null = readRecord,
 ): Promise<GenerationBuilderMaterial | null> {
+  if (marker?.version === 'generation-builder-formal-retry-v1') {
+    const origin = store.readAttempt(marker.fromAttemptId)
+    const source = input.composed && sealedWriterRetrySource(store, operation, origin, input.composed)
+    return source ? preparedRetryBuilder(store, source, key, plan, input, request, readPreparedRecord, marker) : null
+  }
   const projection = generationBuilderApprovalDigest(input, request)
   if (!projection) return null
   const partitionId = key.slice('partition:'.length, -':generation'.length)
@@ -1296,12 +1301,44 @@ async function inheritedGenerationBuilder(
   return null
 }
 
+async function preparedRetryBuilder(
+  store: SyncStore, source: NonNullable<ReturnType<typeof sealedWriterRetrySource>>, key: string, plan: SyncPartitionPlan,
+  input: GenerationInput, request: ElaborationSessionRequest, readPreparedRecord: (id: string) => NativeRunRecord | null, marker?: GenerationBuilderInheritance,
+): Promise<GenerationBuilderMaterial | null> {
+  const { parent, origin } = source, partitionId = key.slice('partition:'.length, -':generation'.length)
+  const checkpoints = readStageCheckpoints(store, parent, origin, true)
+  const oldPlan = stage<SyncPartitionPlan>(store, parent, origin, 'candidate-partition-plan', 'automatic', checkpoints)
+  const oldBuilder = partitionStage<SavedGeneration>(store, parent, origin, key, undefined, checkpoints)
+  if (!oldBuilder || !oldPlan || canonical(oldPlan) !== canonical(plan) || request.purpose !== 'code_generate' || request.worktree?.mode !== 'edit') return null
+  const { result } = oldBuilder, trace = result.traces[0]
+  if (result.status !== 'prepared' || result.failure || result.candidate || result.candidateValidated || result.reviewPassed || result.review || !result.preparedChanges
+    || result.inheritedBuilder || result.traces.length !== 1 || trace.purpose !== 'code_generate' || result.inputId !== parent.input.id) return null
+  const builderInput = { ...input, requestKey: `sync:${origin.id}:generation:partition:${partitionId}` }
+  const projectionDigest = freezeGenerationInput(builderInput, false).inputDigest
+  if (result.inputDigest !== projectionDigest) return null
+  const proof: GenerationBuilderInheritance = { version: 'generation-builder-formal-retry-v1', bindingRef: source.resultRef,
+    fromOperationId: parent.id, fromAttemptId: origin.id, resultRef: oldBuilder.resultRef, projectionDigest }
+  if (marker && canonical(marker) !== canonical(proof)) return null
+  let native: ElaborationSessionResult | null = null, original: ElaborationSessionRequest | undefined
+  const replay = await runGeneration(builderInput, { prepareOnly: true, validateCandidate: async () => [], runner: async previous => {
+    if (!store.findResource(origin.id, previous.requestKey) || canonical(previous.worktree) !== canonical(request.worktree)) throw new Error('原分区作者缺少正式资源或同一Git seed')
+    original = previous
+    native = completedNativeStageResult(store, parent, origin, previous, trace, result.output, '', checkpoints, readPreparedRecord)
+    if (!native) throw new Error('原分区作者的Native请求、结果或正式结算失配')
+    return native
+  } })
+  const { candidateFiles: _files, ...compact } = replay
+  if (!native || !original || replay.status !== 'prepared' || canonical(compact) !== canonical(result)) return null
+  return { proof, request: original, native, trace }
+}
+
 async function authenticateInheritedGenerationBuilder(
   store: SyncStore, operation: SyncOperation, plan: SyncPartitionPlan, key: string, input: GenerationInput, original: SavedGeneration, candidate: CandidateRef,
+  readPreparedRecord?: (id: string) => NativeRunRecord | null,
 ): Promise<boolean> {
   if (!original.inheritedBuilder || !original.preparedChanges) return false
   const replay = await runGeneration(input, { prepareOnly: true, validateCandidate: async () => [],
-    loadBuilder: (frozen, request) => inheritedGenerationBuilder(store, operation, key, plan, frozen, request, original.inheritedBuilder),
+    loadBuilder: (frozen, request) => inheritedGenerationBuilder(store, operation, key, plan, frozen, request, original.inheritedBuilder, readPreparedRecord),
     runner: async () => { throw new Error('冷验跨冻结构建不得启动新 Native 会话') },
   })
   const { candidateFiles: _files, ...compact } = replay
@@ -1311,6 +1348,7 @@ async function authenticateInheritedGenerationBuilder(
 
 async function authenticateGenerationBuilderSet(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, generated: SavedGeneration, candidate: CandidateRef, renew: () => Promise<void>,
+  readPreparedRecord?: (id: string) => NativeRunRecord | null,
 ): Promise<Set<string>> {
   const verified = new Set<string>()
   const recorded = generated.inheritedBuilders ?? []
@@ -1325,7 +1363,7 @@ async function authenticateGenerationBuilderSet(
     const trace = canonical(source.result.traces[0])
     if (partitions.has(item.partitionId) || verified.has(trace) || source.resultRef.sha256 !== item.resultRef.sha256 || !input || !plan
       || generated.traces.filter(item => canonical(item) === trace).length !== 1
-      || !await authenticateInheritedGenerationBuilder(store, source.operation, plan, key, restoreGenerationInput(input.result), source.result, candidate))
+      || !await authenticateInheritedGenerationBuilder(store, source.operation, plan, key, restoreGenerationInput(input.result), source.result, candidate, readPreparedRecord))
       fail('accepted_builder_binding', `最终候选缺少 ${item.partitionId} 的原构建、完整等价输入或实际 Git 差量`, [item.resultRef])
     partitions.add(item.partitionId); verified.add(trace)
     await renew()
@@ -3639,7 +3677,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         fail('accepted_implementation_plan_binding', '最终候选缺少原 Native 文件规划或完整等价输入')
       await authenticateGenerationBuilderSet(store, source.operation, source.attempt, generated, candidate, async () => {
         store.renewLease(fence!, leaseMs); await yieldToControl()
-      })
+      }, options.nativeExecution?.runtime?.readRecord)
     }
     const inherited = generated.partitionEvidence?.filter(member => member.inheritedReview) ?? []
     if (inherited.length) {
@@ -5340,8 +5378,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           ? null : stage<T>(store, operation, store.readAttempt(attempt!.id), key),
         elaborationDraftTagged: (key, result) => elaborationDraftTagged(store, operation, store.readAttempt(attempt!.id), key, result),
         loadCrossFreezeImplementationPlan: (key, input, marker) => signal.aborted ? null : inheritedImplementationPlan(store, operation, key, input, marker),
-        loadCrossFreezeBuilder: (key, plan, input, request, marker) => signal.aborted ? Promise.resolve(null)
-          : inheritedGenerationBuilder(store, operation, key, plan, input, request, marker),
+        loadCrossFreezeBuilder: async (key, plan, input, request, marker) => {
+          if (signal.aborted) return null
+          const readPreparedRecord = options.nativeExecution?.runtime?.readRecord ?? readRecord
+          if (!marker && sealedWriterRetry) {
+            const previous = await preparedRetryBuilder(store, sealedWriterRetry, key, plan, input, request, readPreparedRecord)
+            if (previous) return previous
+          }
+          return inheritedGenerationBuilder(store, operation, key, plan, input, request, marker, readPreparedRecord)
+        },
         loadCompletedCandidateReview: (key, plan, input, candidate, builders, current, cache, specWritePaths) => {
           if (signal.aborted) return null
           verifyCandidate(operation.input.source.commonDir, candidate, cache.trees)
@@ -6343,7 +6388,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
               if (prior.inheritedBuilder) {
                 const originalPlan = reviewPlanStage(store, builder.operation, builder.attempt, 'candidate-partition-plan')?.result
                 if (!originalPlan || !source.generation.inheritedBuilders?.some(item => item.partitionId === local.partition.id && item.resultRef.sha256 === builder.resultRef.sha256)
-                  || !await authenticateInheritedGenerationBuilder(store, builder.operation, originalPlan, key, localInput, prior, candidate))
+                  || !await authenticateInheritedGenerationBuilder(store, builder.operation, originalPlan, key, localInput, prior, candidate, options.nativeExecution?.runtime?.readRecord))
                   fail('accepted_builder_binding', '同候选续审缺少跨冻结构建原件或完整输入')
                 continue
               }

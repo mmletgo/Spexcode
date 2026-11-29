@@ -11261,10 +11261,11 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
+for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
   const closedRejection = mode === 'closed-rejection', routeChanged = mode.startsWith('route-'), foreignDraft = mode === 'route-foreign'
   const mismatchedFrozenInput = mode === 'route-frozen-input'
-  const p2AuthorRetry = mode === 'p2-author-formal-retry'
+  const p2AuthorRetry = mode.startsWith('p2-author-formal-retry'), forbiddenRetry = mode === 'p2-author-formal-retry-forbidden'
+  const foreignWriter = mode === 'p2-author-formal-retry-foreign-native'
   const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
     .replace(routeChanged ? `code:\n  - ${importSource}#ExportService\n` : /$^/, '')
@@ -11311,7 +11312,11 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
       const task = nativeTask(request, commonDir)
       if (request.purpose === 'implementation_plan') output = { version: 'sync-implementation-plan-v1', paths: [(task.approvedSpecs as string[]).includes(importPath) ? importSource : 'src/export.js'] }
       else if (request.purpose === 'code_generate') output = { summary: '已从真实工作树提交本区实现' }
-      else assert.fail('越权构建不得到达独审')
+      else {
+        assert.ok(retried && !forbiddenRetry && request.purpose === 'code_review', '越权构建不得到达独审')
+        const binding = JSON.parse(request.prompt.split('\n候选绑定:\n')[1].split('\n')[0]) as { inputId: string; candidateDigest: string; requiredIds: string[] }
+        output = { inputId: binding.inputId, candidateDigest: binding.candidateDigest, verdict: 'accept', checkedIds: binding.requiredIds, findings: [] }
+      }
     } else if (request.purpose.startsWith('code_behavior_')) {
       const { task, pendingAnalysis } = readCodeBehaviorContext(request, commonDir), paths = task.requiredChangedPaths as string[]
       output = pendingAnalysis ? { inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept', checkedPaths: paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id), findings: [] }
@@ -11339,7 +11344,7 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
         generated.applicability = generated.applicability.map(entry => ({ ...entry, affectedIds: [importing && !first ? 'REQ-IMPORT-01' : duplicateId] }))
         if (routeChanged && attempt.number === 2) generated.changes[0].description = '本区旧路由下实际提交的最新草稿'
         output = elaborationDraftFixtureOutput(request, commonDir, generated)
-      } else output = importing && first && !routeChanged ? { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{ kind: 'repair', code: 'implementation-review', affectedIds: ['RULE-IMPORT-05'], message: '保留业务契约，按原授权修复实现', evidence: `${importSource}#ExportService 重复完成必须保留首次结果`, decision: '只修实现并执行原验收' }] }
+      } else output = importing && (first && !routeChanged || p2AuthorRetry) ? { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{ kind: 'repair', code: 'implementation-review', affectedIds: ['RULE-IMPORT-05'], message: '保留业务契约，按原授权修复实现', evidence: `${importSource}#ExportService 重复完成必须保留首次结果`, decision: '只修实现并执行原验收' }] }
         : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
     }
     const workspace = join(f.parent, `seal-deferred-${++nativeSequence}`)
@@ -11348,10 +11353,10 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
       const ownPaths = (nativeTask(request, commonDir).allowedScope as SyncOperation['scope']).paths
       const ownSource = ownPaths.find(path => [importSource, 'src/export.js'].includes(path))!
       assert.ok(ownSource)
-      const path = firstWriterPath ?? ownSource
-      if (firstWriterPath) assert.equal(ownPaths.includes(path), false)
-      firstWriterPath ??= ownSource
-      writeFileSync(join(workspace, path), readFileSync(join(workspace, path), 'utf8') + '\n// actual writer changes\n')
+      const path = retried && !forbiddenRetry ? ownSource : firstWriterPath ?? ownSource
+      if (firstWriterPath && (!retried || forbiddenRetry)) assert.equal(ownPaths.includes(path), false)
+      if (!retried) firstWriterPath ??= ownSource
+      writeFileSync(join(workspace, path), readFileSync(join(workspace, path), 'utf8') + (retried ? '\n// new writer changes\n' : '\n// actual writer changes\n'))
       execFileSync('/usr/bin/git', ['-C', workspace, 'add', '--', path], { stdio: 'pipe' })
       execFileSync('/usr/bin/git', ['-C', workspace, 'commit', '-m', 'controlled writer change'], { stdio: 'pipe' })
     }
@@ -11477,10 +11482,23 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
   assert.notDeepEqual(final.partitionEvidence!.find(item => item.partitionId === affected.partitionId)!.resultRef, affected.resultRef)
   if (p2AuthorRetry) {
     const old = result.operation
+    const finalRepair = load(final.partitionEvidence!.find(item => item.partitionId === affected.partitionId)!.resultRef)
+    assert.equal(finalRepair.readonlySpecRepair?.kind, 'partition_seal')
+    assert.equal(finalRepair.rounds.at(-1)?.review?.verdict, 'repair')
+    assert.equal(hasApprovedElaborationReview(finalRepair), true)
     const keys = (attempt: SyncAttempt) => attempt.checkpointRefs.map(ref => JSON.parse(readEvidence(commonDir, ref).toString()).stage as string)
     assert.equal(f.store.readRetryEligibility(old.id).eligible, true)
     assert.equal(keys(resumed).includes('generation'), false)
-    assert.equal(keys(resumed).filter(key => key.endsWith(':generation')).length, 1)
+    const originalBuilders = keys(resumed).filter(key => key.endsWith(':generation'))
+    assert.equal(originalBuilders.length, 1)
+    const originalBuilder = JSON.parse(readEvidence(commonDir, stageRef(resumed, originalBuilders[0])).toString()) as import('./generation-types.js').GenerationResult
+    assert.equal(originalBuilder.status, 'prepared')
+    assert.equal(originalBuilder.reviewPassed, false)
+    if (foreignWriter) {
+      const sessionId = originalBuilder.traces[0].sessionId
+      const native = records.get(sessionId)!
+      records.set(sessionId, { ...native, harnessSessionId: 'foreign-author-identity' })
+    }
     assert.ok(resumed.dispatchPlans.every(dispatch => f.store.findResource(resumed.id, dispatch.key)?.phase === 'removed'))
     assert.notEqual(old.readSetDigest, JSON.parse(readEvidence(commonDir, stageRef(resumed, 'analysis')).toString()).readSetDigest)
     const oldResources = f.store.listResources(resumed.id)
@@ -11490,7 +11508,15 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     f.store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) }); f.useStore(f.store)
     active = f.store.admitAndEnqueue(await prepareSyncAdmission(f.input, f.plan, { ingressKey: 'retry-after-rejected-writer', rootCauseId: 'retry-after-rejected-writer', retryOf: old.id, model: old.model, origin: old.origin, budget: old.budget, managedRoot: f.managedRoot, baselineSelection: f.store.readBusinessBaselineSelection(old.id), executionScope: old.scope, impactDigest: old.impactDigest }))
     active = f.store.ackDispatch(f.input.source.repositoryId, active.dispatchMessageId); f.useOperation(active)
-    retried = true; firstWriterPath = undefined
+    retried = true
+    if (!forbiddenRetry) {
+      const checkpoint = f.store.checkpoint.bind(f.store)
+      f.store.checkpoint = (fence, ref) => {
+        const saved = checkpoint(fence, ref)
+        if (JSON.parse(readEvidence(commonDir, ref).toString()).stage === 'export-intent') throw new SyncStoreError('SYNC_FENCE_EXPIRED', '夹具在完整V2及原作者冷验后停止')
+        return saved
+      }
+    }
     const resumedResult = await runSyncOperation(f.store, active.id, f.options)
     const retriedCalls = calls.filter(call => call.owner === 'retry').map(call => call.purpose)
     const current = f.store.readAttempt(resumedResult.operation.currentAttemptId!)
@@ -11499,7 +11525,30 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     assert.ok(keys(current).includes('elaboration'), JSON.stringify(resumedResult.failure))
     assert.deepEqual(stageRef(current, 'analysis'), stageRef(resumed, 'analysis'))
     assert.deepEqual(stageRef(current, 'elaboration'), stageRef(resumed, 'elaboration'))
-    assert.equal(resumedResult.failure?.code, 'partition_binding')
+    assert.equal(retriedCalls.filter(purpose => purpose === 'code_generate').length, foreignWriter ? 2 : 1)
+    if (forbiddenRetry) {
+      assert.equal(resumedResult.failure?.code, 'partition_binding')
+      assert.equal(retriedCalls.includes('code_review'), false)
+    } else {
+      assert.equal(resumedResult.status, 'recovery_required')
+      const generation = JSON.parse(readEvidence(commonDir, stageRef(current, 'generation')).toString()) as import('./generation-types.js').GenerationResult
+      assert.ok(generation.candidateValidated && generation.reviewPassed)
+      assert.deepEqual(current.candidate, generation.candidate, '同一候选已通过继承作者冷验并进入验证入口')
+      assert.equal(generation.inheritedBuilders?.length ?? 0, foreignWriter ? 0 : 1)
+      assert.ok(retriedCalls.filter(purpose => purpose === 'code_review').length >= 2)
+      const candidate = readTree(commonDir, generation.candidate!.tree).find(entry => entry.path === firstWriterPath)!
+      assert.match(readObject(commonDir, candidate.oid).toString('utf8'), foreignWriter ? /\/\/ new writer changes/ : /\/\/ actual writer changes/)
+      if (!foreignWriter) {
+        const saved = JSON.parse(readEvidence(commonDir, stageRef(current, originalBuilders[0])).toString()) as import('./generation-types.js').GenerationResult
+        assert.deepEqual(saved.traces, originalBuilder.traces)
+        assert.deepEqual(saved.preparedChanges, originalBuilder.preparedChanges)
+        assert.equal(saved.inheritedBuilder?.version, 'generation-builder-formal-retry-v1')
+        assert.deepEqual(saved.inheritedBuilder.bindingRef, stageRef(resumed, 'elaboration'))
+        assert.deepEqual(saved.inheritedBuilder.resultRef, stageRef(resumed, originalBuilders[0]))
+        assert.ok(generation.partitionEvidence!.every(member => !member.inheritedReview))
+      }
+      assert.equal(f.store.listJournals(active.id).length, 0)
+    }
     assert.deepEqual(f.store.readAttempt(resumed.id), resumed)
     assert.deepEqual(f.store.listResources(resumed.id), oldResources)
   }
