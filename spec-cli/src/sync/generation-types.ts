@@ -83,6 +83,7 @@ export type GenerationOptions = {
   /** 既有最终分区dispatch推导的P2 Spec写范围；只读返P1定位早验不改变冻结输入。 */
   reviewSpecWritePaths?: readonly string[]
   implementationPolicy?: { writePaths: readonly string[]; sourcePaths: readonly string[] }
+  implementationRepair?: { previous: GenerationInput['repairContext']; findings: readonly ContractFinding[] }
   beforePartitionGeneration?: (paths: readonly string[], evidenceRef: BlobRef) => Promise<{ scope: SyncScope; composed?: ComposedInputRef }>
   loadBuilder?: (input: GenerationInput, request: ElaborationSessionRequest) => Promise<GenerationBuilderMaterial | null>
   inheritedBuilders?: GenerationResult['inheritedBuilders']

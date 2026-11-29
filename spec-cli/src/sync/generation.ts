@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { candidateReviewContracts, candidateReviewError, candidateReviewLocationBindingRejection, candidateReviewLocationError, candidateReviewSchema, isEmptyCandidateReviewRejection, contractOmissionBound, CANDIDATE_REVIEW_INSTRUCTIONS } from './candidate-review.js'
 import type { CandidateReviewBinding } from './candidate-review.js'
 export { contractOmissionBound, GENERATION_REVIEW_SCHEMA } from './candidate-review.js'
-import type { Contract } from '@spexcode/spec-core/contracts'
+import type { Contract, ContractFinding } from '@spexcode/spec-core/contracts'
 import { parseContract } from '@spexcode/spec-core/contracts'
 import { relationClaimsPath } from '@spexcode/spec-core'
 import { assertRejectedOutput, StructuredSessionError } from '../session-structured-policy.js'
@@ -136,6 +136,11 @@ export function freezeGenerationInput(input: GenerationInput, inlineContext = tr
 export function restoreGenerationInput(value: ReturnType<typeof freezeGenerationInput>['inputEvidence']): GenerationInput {
   const ordered = Object.fromEntries(value.keyOrder.map(key => [key, value[key as keyof typeof value]])) as Omit<typeof value, 'keyOrder'>
   return { ...ordered, files: new Map(value.files), priorContext: value.priorContext?.map(prior => ({ ...prior, files: new Map(prior.files) })) }
+}
+
+export function implementationRepairContext(previous: GenerationInput['repairContext'], findings: readonly ContractFinding[]): GenerationInput['repairContext'] {
+  return findings.length ? { previousOutput: previous?.previousOutput ?? null,
+    diagnostics: [...previous?.diagnostics ?? [], ...findings.map(item => ({ code: item.code, message: JSON.stringify(item) }))] } : previous
 }
 
 export function generationStageTree(input: GenerationInput): string {
