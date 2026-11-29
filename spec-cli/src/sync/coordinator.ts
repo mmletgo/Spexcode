@@ -1787,7 +1787,7 @@ function behaviorCandidateDigest(analysis: CodeBehaviorAnalysis): string {
 }
 
 /** 批准只来自原局部分析与独审，未生成旧whole也可认证。 */
-function authenticateApprovedBehaviorPartition(store: SyncStore, source: SyncOperation, origin: SyncAttempt, key: string, local: CodeBehaviorAnalysis, changedPaths: readonly string[], selection: FrozenBaselineSelection | undefined, checkpoints: (attempt: SyncAttempt) => SyncCheckpointStageView, analysisSchemaDigest?: string, nativeOnly = false, authorization?: P0ReviewAuthorization, readCompletedRecord?: (id: string) => NativeRunRecord | null): boolean {
+function authenticateApprovedBehaviorPartition(store: SyncStore, source: SyncOperation, origin: SyncAttempt, key: string, local: CodeBehaviorAnalysis, changedPaths: readonly string[], selection: FrozenBaselineSelection | undefined, checkpoints: (attempt: SyncAttempt) => SyncCheckpointStageView, analysisSchemaDigest?: string, nativeOnly = false, authorization?: P0ReviewAuthorization, readCompletedRecord?: (id: string) => NativeRunRecord | null, history?: BehaviorApprovalHistory): boolean {
   const original = checkpoints(origin), commonDir = source.input.source.commonDir
   const { reviewDiagnosticRef } = local
   const analysisDigest = behaviorCandidateDigest(local)
@@ -1795,7 +1795,7 @@ function authenticateApprovedBehaviorPartition(store: SyncStore, source: SyncOpe
   if (local.inheritedReview) {
     const continuation = partitionStage<CodeBehaviorContinuation>(store, source, origin, `${key}:continuation`, selection, original)?.result
     return !reviewDiagnosticRef && !authorization && local.crossFreezeAuthor?.version === 'code-behavior-identical-author-v1'
-      && authenticateCrossFreezeP0Author(store, source, origin, key, local, changedPaths, continuation)
+      && authenticateCrossFreezeP0Author(store, source, origin, key, local, changedPaths, continuation, history)
   }
   const authorizedDiagnostic = authorization?.challenge.version === 'p0-review-challenge-v2'
     ? readP0ReviewDiagnostic(authorization.operationId, commonDir, authorization.challenge) : undefined
@@ -1803,7 +1803,7 @@ function authenticateApprovedBehaviorPartition(store: SyncStore, source: SyncOpe
   let reviewOutput: unknown, requiredCheckedPaths: readonly string[] | undefined
   if (stage<{ version: string }>(store, source, origin, 'behavior-draft-protocol', 'automatic', original)?.version === 'code-behavior-draft-v1') {
     const continuation = partitionStage<CodeBehaviorContinuation>(store, source, origin, `${key}:continuation`, selection, original)?.result
-    if (local.crossFreezeAuthor ? !authenticateCrossFreezeP0Author(store, source, origin, key, local, changedPaths, continuation)
+    if (local.crossFreezeAuthor ? !authenticateCrossFreezeP0Author(store, source, origin, key, local, changedPaths, continuation, history)
       || !behaviorTraceBinding(store, source, origin, key, local.traces[1], selection, checkpoints, true, true, readCompletedRecord ?? readRecord)
       : !local.traces.every(trace => behaviorTraceBinding(store, source, origin, key, trace, selection, checkpoints, true, nativeOnly || !!authorizedDiagnostic, readCompletedRecord))) return false
     const drafts = continuation?.drafts, draft = drafts?.code_behavior_review
@@ -2011,6 +2011,7 @@ type ApprovedBehaviorPartition = NonNullable<CodeBehaviorAnalysis['partitionEvid
 type ApprovalSourceOptions = {
   expectedReadSetDigest: string; expectedComposedDigest: string
   frozenLegacy?: boolean; inline?: boolean; exactRetryFreeze?: true; analysisSchemaDigest?: string; authorization?: P0ReviewAuthorization
+  history?: BehaviorApprovalHistory
 }
 
 function* approvedBehaviorPartitionSource(store: SyncStore, operation: SyncOperation, ownerOperation: SyncOperation, origin: SyncAttempt, planDigest: string, member: ApprovedBehaviorPartition, selection: FrozenBaselineSelection | undefined, checkpoints: (attempt: SyncAttempt) => SyncCheckpointStageView, lineage: ApprovalSourceLineage, options: ApprovalSourceOptions): Generator<void, string | SyncAttempt> {
@@ -2058,14 +2059,23 @@ function* approvedBehaviorPartitionSource(store: SyncStore, operation: SyncOpera
     }
     origin = previous
   }
-  if (!authenticateApprovedBehaviorPartition(store, ownerOperation, origin, key, member.analysis, member.changedPaths, selection, checkpoints, options?.analysisSchemaDigest, false, authorization)) return `原P0 owner分析或独审的Native/Git原件失配: ${member.partitionId}`
+  if (!authenticateApprovedBehaviorPartition(store, ownerOperation, origin, key, member.analysis, member.changedPaths, selection, checkpoints, options.analysisSchemaDigest, false, authorization, undefined, options.history)) return `原P0 owner分析或独审的Native/Git原件失配: ${member.partitionId}`
   return origin
 }
 
 /** 逐分区冷验原审批，历史文件仅作为尚待当前独审的作者材料。 */
-function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, partitionId: string, changedPaths: readonly string[]) {
+type HistoricalBehaviorAuthor = {
+  owner: SyncOperation; origin: SyncAttempt; draft: ElaborationDraft; authorTrace: ElaborationTrace; reviewTrace: ElaborationTrace
+  analysisRef: BlobRef; analysis: CodeBehaviorAnalysis; authorRequestRef: BlobRef; reviewRequestRef?: BlobRef
+}
+type BehaviorApprovalHistory = Map<string, HistoricalBehaviorAuthor>
+
+function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, partitionId: string, changedPaths: readonly string[], history: BehaviorApprovalHistory = new Map()): HistoricalBehaviorAuthor | null {
   const old = source.operation, commonDir = old.input.source.commonDir
   if (readP0ReviewChallenges(store, old).has(partitionId)) return null
+  const historyKey = canonical([old.id, source.attempts.map(attempt => attempt.id), partitionId, changedPaths])
+  const cached = history.get(historyKey)
+  if (cached) return cached
   const indexes = new Map<string, SyncCheckpointStageView>()
   const indexFor = (attempt: SyncAttempt): SyncCheckpointStageView => {
     const existing = indexes.get(attempt.id)
@@ -2097,7 +2107,7 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
     const lineage: ApprovalSourceLineage = { settled: new Set() }
     const origin = finishApprovalProof(approvedBehaviorPartitionSource(store, old, owner, attempt, plan.resultRef.sha256,
       { partitionId, changedPaths: [...changedPaths], analysisRef: local.resultRef, analysis: local.result },
-      selection, indexFor, lineage, { expectedReadSetDigest: wrapper.readSetDigest, expectedComposedDigest: attempt.composedInput.contentDigest, exactRetryFreeze: true }))
+      selection, indexFor, lineage, { expectedReadSetDigest: wrapper.readSetDigest, expectedComposedDigest: attempt.composedInput.contentDigest, exactRetryFreeze: true, history }))
     if (typeof origin === 'string') return null
     const originalOwner = source.attempts.some(item => item.id === origin.id)
       ? old
@@ -2105,12 +2115,23 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
     if (!originalOwner) return null
     const originBasis = withCheckpointStageBasis(originalOwner, wrapper.readSetDigest, selection)
     const continuation = partitionStage<CodeBehaviorContinuation>(store, originBasis, origin, `${key}:continuation`, selection, indexFor(origin))?.result
+    const inherited = local.result.crossFreezeAuthor
+    if (inherited?.version === 'code-behavior-identical-author-v1' && local.result.inheritedReview) {
+      const locked = findLockedCrossFreezeSource(store, originalOwner, inherited.bindingRef)
+      const previous = locked && historicalBehaviorAuthor(store, locked.selected.source, partitionId, changedPaths, history)
+      if (!previous || !previous.reviewRequestRef || canonical(previous.authorTrace) !== canonical(local.result.traces[0]) || canonical(previous.reviewTrace) !== canonical(local.result.traces[1])) return null
+      const found = { ...previous, owner: originalOwner, origin, analysisRef: local.resultRef, analysis: local.result }
+      history.set(historyKey, found)
+      return found
+    }
     const draft = continuation?.drafts.code_behavior_analyze, ready = continuation?.readyAnalysis
     if (!draft || !ready || ready.draftOid !== draft.oid || ready.resultCommit !== draft.resultCommit || ready.trace.purpose !== 'code_behavior_analyze'
         || canonical(ready.trace) !== canonical(local.result.traces[0]) || draft.sourceInputId !== old.input.id
         || !authenticateApprovedBehaviorPartition(store, originBasis, origin, key, local.result, changedPaths, selection, indexFor, draft.schemaDigest, true, undefined, readRecord)) return null
-    return { owner: originalOwner, origin, draft, authorTrace: ready.trace, reviewTrace: local.result.traces[1], analysisRef: local.resultRef, analysis: local.result,
+    const found = { owner: originalOwner, origin, draft, authorTrace: ready.trace, reviewTrace: local.result.traces[1], analysisRef: local.resultRef, analysis: local.result,
       authorRequestRef: ready.requestRef, reviewRequestRef: continuation.reviewResult?.requestRef }
+    history.set(historyKey, found)
+    return found
   }
   return null
 }
@@ -2312,7 +2333,7 @@ function identicalCrossFreezeP0Author(
   partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs,
 ): CodeBehaviorCrossFreezeAuthor | null {
   const commonDir = operation.input.source.commonDir
-  if (!author.reviewRequestRef || author.analysis.reviewDiagnosticRef || author.analysis.crossFreezeAuthor
+  if (!author.reviewRequestRef || author.analysis.reviewDiagnosticRef
     || inputs.sourceTree !== operation.input.immutableTree || inputs.sourceTree !== author.owner.input.immutableTree
     || inputs.composedTree !== attempt.composedInput?.tree || inputs.composedTree !== author.origin.composedInput?.tree
     || inputs.analysisSchemaDigest !== author.draft.schemaDigest) return null
@@ -2321,13 +2342,14 @@ function identicalCrossFreezeP0Author(
   const authorContext = readCodeBehaviorContext(originalAuthor, commonDir), reviewContext = readCodeBehaviorContext(originalReview, commonDir)
   if (behaviorApprovalTaskDigest(authorContext.task) !== inputs.taskDigest || behaviorApprovalTaskDigest(reviewContext.task) !== inputs.taskDigest
     || reviewContext.operatorReviewDiagnostic || !reviewContext.pendingAnalysis) return null
+  const authorRules = behaviorApprovalRulesDigest(originalAuthor.prompt, originalAuthor.inputDigest)
+  const reviewRules = behaviorApprovalRulesDigest(originalReview.prompt, originalReview.inputDigest, reviewContext.pendingAnalysis.analysisDigest)
+  if (!authorRules || !reviewRules) return null
   const proof: CodeBehaviorIdenticalAuthorProof = { version: 'code-behavior-identical-author-v1', oldOperationId: author.owner.id,
-    oldAttemptId: author.origin.id, oldPartitionId: partitionId, oldResultRef: author.analysisRef, oldInputId: author.owner.input.id,
+    oldAttemptId: author.origin.id, oldPartitionId: partitionId, oldResultRef: author.analysisRef, oldInputId: author.draft.sourceInputId,
     oldInputDigest: author.authorTrace.inputDigest, bindingRef, inputs }
   return { draft: author.draft, trace: author.authorTrace, proof, independentOf: [author.reviewTrace], approvalComparison: {
-    candidate: behaviorApprovalCandidateDigest(author.analysis), review: author.reviewTrace,
-    authorRules: behaviorApprovalRulesDigest(originalAuthor.prompt, originalAuthor.inputDigest),
-    reviewRules: behaviorApprovalRulesDigest(originalReview.prompt, originalReview.inputDigest, reviewContext.pendingAnalysis.analysisDigest),
+    candidate: behaviorApprovalCandidateDigest(author.analysis), review: author.reviewTrace, authorRules, reviewRules,
   } }
 }
 
@@ -2359,13 +2381,14 @@ function readCrossFreezeP0Impact(
 function authenticateCrossFreezeP0Author(
   store: SyncStore, operation: SyncOperation, owner: SyncAttempt, key: string, local: CodeBehaviorAnalysis,
   changedPaths: readonly string[], continuation: CodeBehaviorContinuation | undefined,
+  history?: BehaviorApprovalHistory,
 ): boolean {
   const marker = local.crossFreezeAuthor
   if (!marker || canonical(continuation?.crossFreezeAuthor) !== canonical(marker) || continuation?.readyAnalysis
     || local.traces[0]?.inputDigest !== marker.oldInputDigest) return false
   const locked = findLockedCrossFreezeSource(store, operation, marker.bindingRef)
   if (!locked) return false
-  const author = historicalBehaviorAuthor(store, locked.selected.source, marker.oldPartitionId, changedPaths)
+  const author = historicalBehaviorAuthor(store, locked.selected.source, marker.oldPartitionId, changedPaths, history)
   if (!author || canonical(author.authorTrace) !== canonical(local.traces[0])) return false
   if (marker.version === 'code-behavior-identical-author-v1') {
     const accepted = identicalCrossFreezeP0Author(operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs)
@@ -4654,6 +4677,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP0Author(operation, current, author, partition.id, selected.bindingRef, binding.identicalInputs)
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
         }
+        if (author.analysis.inheritedReview) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
           crossFreezeP0ImpactInput(owner, prior.id, selected.source, partition.id, author,
@@ -5097,7 +5121,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         loadElaborationRepairSeed: (key, binding, inputDigest) => loadElaborationRepairSeed(key, inputDigest, binding),
         save: (key, value) => {
           const saved = p0StatusOnly && key === 'partition:analysis-failures' ? { ...(value as PartitionAnalysisFailures), failures: (value as PartitionAnalysisFailures).failures.map(storedPartitionFailure) } : value
-          return saveStage(store, fence!, key, saved, !operation.baselineSelection && (key.startsWith('partition:') || key === 'partition-plan') ? { readSetDigest: operation.readSetDigest } : undefined)
+          return saveStage(store, fence!, key, saved, !operation.baselineSelection && (key.startsWith('partition:') || key === 'partition-plan' || key === 'candidate-partition-plan') ? { readSetDigest: operation.readSetDigest } : undefined)
         },
       }
       let partitions: SyncPartitionPlan | null = null
@@ -5765,7 +5789,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           return findings
         } }; const result = partitions ? await generateSyncPartitions(generationInput, partitions, options.plan.version === 'sync-coordinator-v2' ? options.plan.partitionPolicy.maxParallel : 1, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec', generationOptions, partitionCheckpoints) : await runGeneration(generationInput, generationOptions)
         const { candidateFiles: _files, ...compact } = result
-        generated = { ...compact, ...(partitions ? { p2SpecWritePaths: implementationGenerationDispatch(generationInput, partitions, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec').specWritePaths } : {}) }; saveStage(store, fence, 'generation', generated)
+        generated = { ...compact, ...(partitions ? { p2SpecWritePaths: implementationGenerationDispatch(generationInput, partitions, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec').specWritePaths } : {}) }
+        saveStage(store, fence, 'generation', generated, partitions && !operation.baselineSelection ? { readSetDigest: operation.readSetDigest } : undefined)
       }
       if (generated.status !== 'reviewed' || !generated.candidate || !generated.candidateValidated || !generated.reviewPassed) {
         if (readonlyOwnerRepair && readonlySpecRepairStalled({ ...readonlyOwnerRepair, owners: readonlyActiveOwners, findings: readonlyOwnerRepair.allFindings }, generated.candidate?.digest, readonlyOwnerRepair.kind === 'candidate_review' && generated.status === 'repair' && generated.candidateValidated && !generated.failure ? readonlyReviewFindings(generated, elaboration.changes, generated.p2SpecWritePaths ?? []) : generated.validationFindings, store.readAttempt(attempt.id))) fail('readonly_spec_repair_stalled', '相同只读候选及V1失败没有对应owner的新Agent派发，停止零调用热重试', [readonlyOwnerRepair.generationRef])

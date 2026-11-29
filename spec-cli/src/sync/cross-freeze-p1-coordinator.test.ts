@@ -20,6 +20,7 @@ import { CROSS_FREEZE_IMPACT_PURPOSE, type CrossFreezeImpactEvidence, type Cross
 import { p1ReviewDiagnosticEvidence, p1ReviewDiagnosticMarker } from './elaboration-review-challenge.js'
 import { ELABORATION_BOUNDARIES, type ElaborationResult } from './elaboration-types.js'
 import { outputErrors } from './elaboration-schema.js'
+import type { GenerationResult } from './generation-types.js'
 import type { NativeRunCheckpoint } from './native-run.js'
 import { migrateSyncStore } from './migrations.js'
 import type { BlobRef, P1ReviewChallenge, SyncAttempt } from './operation-types.js'
@@ -31,12 +32,14 @@ const fixture = new URL('../../test/fixtures/spec-sync/export-repo/', import.met
 const targetPath = '.spec/export/export-contract/spec.md'
 const sourcePath = 'src/export.js'
 const stopBeforeGeneration = 'fixture reached P1 whole before generation'
+const stopAfterCandidateReview = 'fixture reached P2 whole after independent review'
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1 复用与冷验 ' + mode, async t => {
+for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-p2', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
-  const parentInterface = mode === 'identical-visible-tree-parent'
+  const candidateReview = mode === 'identical-visible-tree-p2'
+  const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview
   const reviewRules = mode === 'identical-visible-tree-review-rules'
   const missingOldReviewer = mode === 'identical-visible-tree-missing-old-reviewer'
   const oldApproved = mode !== 'old-unapproved', operatorChallenge = mode === 'operator-challenge'
@@ -215,6 +218,13 @@ contract-schema: sync-v1
         } else if (request.purpose === 'elaboration_generate') {
           draft = { version: 'elaboration-target-rows-v3', changes: [],
             applicability: ELABORATION_BOUNDARIES.map(boundary => ({ boundary, applies: false, basis: '现有冻结契约逐值保留', affectedIds: [] })) }
+        } else if (candidateReview && request.purpose === 'code_review') {
+          assert.equal(seed.mode, 'read')
+          const binding = JSON.parse(request.prompt.split('\n候选绑定:\n')[1]) as { inputId: string; candidateDigest: string; requiredIds: string[]; candidateTree: string }
+          assert.equal(binding.candidateTree, seed.tree)
+          const reviewOnly = request.requestKey.split(':generation:final:')[1]
+          owner = reviewOnly.slice(0, -':code_review'.length)
+          output = { inputId: binding.inputId, candidateDigest: binding.candidateDigest, verdict: 'accept', checkedIds: binding.requiredIds, findings: [] }
         } else {
           assert.equal(request.purpose, 'elaboration_review')
           assert.equal(seed.mode, 'read')
@@ -290,18 +300,20 @@ contract-schema: sync-v1
       const saved = checkpoint(fence, ref)
       if (failAfterP0 && stage === 'analysis') throw new StructuredSessionError('unsupported', 'fixture stopped after P0 and before P1 dispatch')
       if (stage && stage === interruptAfter) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture exits after saving ' + stage)
-      if (stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
+      if (candidateReview && stage === 'generation' && active.id === old.id) throw new StructuredSessionError('unsupported', stopAfterCandidateReview)
+      if (!candidateReview && stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
       return saved
     }
     try { return await runSyncOperation(store, active.id, options) }
     finally { store.checkpoint = checkpoint }
   }
   const first = await runUntilP1()
-  assert.equal(first.failure?.message, stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
+  assert.equal(first.failure?.message, candidateReview ? stopAfterCandidateReview : stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
   assert.equal(first.operation.phase, 'failed')
   assert.deepEqual(calls.map(call => call.purpose), [
     ...targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
+    ...candidateReview ? ['code_review', 'code_review'] : [],
   ])
   const [oldAttempt] = store.listAttempts(old.id), oldStages = stages(oldAttempt)
   const oldStage = [...oldStages].find(([key]) => /^partition:[^:]+:elaboration$/.test(key))
@@ -325,6 +337,48 @@ contract-schema: sync-v1
   active = await admit(currentInput, 'p1-current-initial')
   const oldBefore = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }
   assert.equal(oldBefore.operation.phase, 'superseded')
+  if (candidateReview) {
+    const previous = read<GenerationResult>(oldStages.get('generation')!), oldEvidence = previous.partitionEvidence!
+    assert.ok(previous.reviewPassed && previous.candidateValidated)
+    assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, 1, '必须确有依赖边进入独审')
+    interruptAfter = 'generation'
+    const result = await runUntilP1()
+    const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
+    const current = store.listAttempts(active.id)[0], currentStages = stages(current)
+    assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
+    assert.deepEqual(currentCalls(), [], '等价候选的实际局部与依赖边均不重派')
+    assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+    const carried = read<GenerationResult>(currentStages.get('generation')!)
+    assert.ok(carried.reviewPassed && carried.candidateValidated)
+    assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
+    assert.equal(carried.candidate?.tree, previous.candidate?.tree)
+    assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.map(member => member.partitionId))
+    for (const member of carried.partitionEvidence!) {
+      const original = oldEvidence.find(item => item.partitionId === member.partitionId)!
+      const originalReview = oldStages.get(`partition:${member.partitionId}:candidate-review`)
+      assert.deepEqual(member.inheritedReview?.resultRef, originalReview)
+      assert.equal(member.inheritedReview?.fromOperationId, old.id)
+      assert.equal(member.inheritedReview?.fromAttemptId, oldAttempt.id)
+      assert.deepEqual(member.traces, original.traces)
+      assert.deepEqual(member.review, original.review)
+    }
+    const lost = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
+    const path = realpathSync(sessionRecordPath(lost)), backup = join(parent, 'historical-edge-reviewer.runtime.json')
+    assert.ok(path.startsWith(realpathSync(testHome) + sep))
+    renameSync(path, backup)
+    try {
+      interruptAfter = undefined
+      reopen()
+      const rejected = await runUntilP1()
+      assert.equal(rejected.failure?.code, 'accepted_review_binding', JSON.stringify(rejected.failure))
+      assert.deepEqual(currentCalls(), [], '缺失的原边批准不静默补签或重派')
+      assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
+    } finally {
+      renameSync(backup, path)
+    }
+    assert.deepEqual({ operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }, oldBefore)
+    return
+  }
   if (identical) {
     assert.notEqual(currentInput.headCommit, oldInput.headCommit)
     assert.equal(currentInput.immutableTree, oldInput.immutableTree)

@@ -23,8 +23,10 @@ export function behaviorApprovalCandidateDigest(analysis: CodeBehaviorAnalysis):
     nodeChanges, newNodes, resolutions, decisionAuthorities, decision }))
 }
 
-export function behaviorApprovalRulesDigest(prompt: string, inputDigest: string, analysisDigest?: string): string {
-  const rules = prompt.split('\n任务:\n', 1)[0].replaceAll(inputDigest, 'INPUT_DIGEST')
+export function behaviorApprovalRulesDigest(prompt: string, inputDigest: string, analysisDigest?: string): string | undefined {
+  const task = prompt.indexOf('\n任务:\n'), draft = prompt.indexOf('\n草稿文件=', task)
+  if (task < 0 || draft < 0) return undefined
+  const rules = (prompt.slice(0, task) + prompt.slice(draft)).replaceAll(inputDigest, 'INPUT_DIGEST')
   return contentHash(analysisDigest ? rules.replaceAll(analysisDigest, 'ANALYSIS_DIGEST') : rules)
 }
 

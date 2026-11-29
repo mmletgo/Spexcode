@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { candidateReviewApprovalDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalRulesDigest, candidateReviewApprovalDigest } from './cross-freeze-approval.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
 import type { CandidateRef } from './operation-types.js'
 
@@ -32,4 +32,11 @@ test('候选依赖边的批准只移除当前冻结身份，保留实际树、�
   assert.notEqual(candidateReviewApprovalDigest(current.request, current.candidate, ['a/spec.md']), digest)
   const changedRules = { ...current.request, prompt: current.request.prompt.replace('Check the candidate.', 'Reevaluate the candidate test assertions.') }
   assert.notEqual(candidateReviewApprovalDigest(changedRules, current.candidate, []), digest)
+})
+
+test('P0 批准的规则摘要包括 Git 草稿和审查预检指令', () => {
+  const prompt = (input: string, analysis: string, command: string) => `Review ${input} against ${analysis}.\n任务:\n${JSON.stringify({ input })}\n草稿文件=.spex-sync-drafts/owner.json\n${command}`
+  const original = behaviorApprovalRulesDigest(prompt('input-old', 'analysis-old', 'verify every changed path'), 'input-old', 'analysis-old')
+  assert.equal(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify every changed path'), 'input-new', 'analysis-new'), original)
+  assert.notEqual(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify caller and test assertions'), 'input-new', 'analysis-new'), original)
 })

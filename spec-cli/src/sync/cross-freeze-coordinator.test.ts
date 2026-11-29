@@ -539,4 +539,22 @@ for (const scenario of scenarios) test(
   }
   assert.equal(git(root, 'rev-parse', 'HEAD'), currentInput.headCommit)
   assert.equal(git(root, 'status', '--porcelain'), '')
+  if (unchangedTree && !hideCurrentReview) {
+    const previous = active
+    git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical visible Git tree')
+    const finalInput = await captureInputSnapshot(root, { committed: true })
+    reopen()
+    active = await admit(finalInput, 'third-initial')
+    const third = await runUntilP0()
+    assert.equal(third.failure?.message, boundary, JSON.stringify(third.failure))
+    assert.equal(third.operation.callsUsed, 0)
+    assert.deepEqual(calls.filter(call => call.freeze === active.id), [])
+    const analysisKey = 'partition:' + unaffected + ':analysis'
+    const [latest] = store.listAttempts(active.id)
+    const carried = read<CodeBehaviorAnalysis>(stages(latest).get(analysisKey)!.resultRef)
+    assert.equal(carried.inheritedReview, true)
+    assert.deepEqual(carried.traces, original.traces)
+    assert.equal(carried.crossFreezeAuthor?.oldOperationId, previous.id)
+    assert.deepEqual(carried.crossFreezeAuthor?.oldResultRef, currentStages.get(analysisKey)!.resultRef)
+  }
 })
