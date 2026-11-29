@@ -3,8 +3,8 @@ import type { StageDraftMaterialRequest } from './stage-worktree.js'
 import { setImmediate as yieldToControl } from 'node:timers/promises'
 import { readStageDraft, stageWorktree, STAGE_READING_INSTRUCTIONS } from './stage-worktree.js'
 import { posix, sep } from 'node:path'
-import { configPath } from '@spexcode/spec-core'
-import { contractReferences, parseContract, parseParts } from '@spexcode/spec-core/contracts'
+import { configPath, parseCodeEntry } from '@spexcode/spec-core'
+import { contractReferences, parseContract, parseFrontmatter, parseParts } from '@spexcode/spec-core/contracts'
 import { analyzeCodeBehavior, CodeBehaviorCrossFreezeAuthorRejectedError, CodeBehaviorReviewRepairError, CodeBehaviorAuthorEvidenceError, compositionConflictPaths, deriveBehaviorAuthorization, partitionBehaviorChangedPaths, uncoveredCompositionConflicts, verifyBehaviorReadBasis } from './code-behavior.js'
 import type { CodeBehaviorApprovalBinding, CodeBehaviorApprovalInput, CodeBehaviorCheckpoints, CodeBehaviorInput, CodeBehaviorContinuation, CodeBehaviorMaterialRequest, CodeBehaviorReviewReference } from './code-behavior.js'
 import { elaborationSchema, outputErrors } from './elaboration-schema.js'
@@ -18,8 +18,8 @@ import { actualTreeDiff, isHostPrivatePath, verifyCandidate } from './candidate.
 import type { CandidateChanges } from './candidate.js'
 import { freezeGenerationCandidate, freezeGenerationInput, generationBrief, generationStageTree, implementationRepairContext, runGeneration } from './generation.js'
 import type { GenerationReadCache } from './generation.js'
-import type { GenerationInput, GenerationOptions, GenerationResult } from './generation-types.js'
-import type { BlobRef, ComposedInputRef } from './operation-types.js'
+import type { CandidateMappingRepairSource, GenerationInput, GenerationOptions, GenerationResult } from './generation-types.js'
+import type { BlobRef, CandidateRef, ComposedInputRef } from './operation-types.js'
 import { contentHash, readEvidence, readObject, readTree, validateRepositoryPath, verifySnapshot, writeEvidence } from './snapshot.js'
 import { isUtf8Text } from './composition.js'
 import { readFrozenContracts } from './frozen-contracts.js'
@@ -846,6 +846,8 @@ function localGeneration(input: GenerationInput, partition: SyncPartition, commo
 }
 
 type LocalGeneration = { partition: SyncPartition; input: GenerationInput }
+export type CandidateMappingRepairOwner = { partitionId: string; specPaths: string[]; codePaths: string[]; repairContext: NonNullable<GenerationInput['repairContext']> }
+export type CandidateMappingRepair = { source: CandidateMappingRepairSource; candidate: CandidateRef; owners: CandidateMappingRepairOwner[]; traces: ElaborationTrace[]; filePlan: FileWriterPlan }
 export const IMPLEMENTATION_PLAN_SCHEMA: Record<string, unknown> = { type: 'object', additionalProperties: false, required: ['version', 'paths'], properties: { version: { type: 'string', enum: ['sync-implementation-plan-v1'] }, paths: { type: 'array', items: { type: 'string', minLength: 1 } } } }
 export type ImplementationPlanBasis = {
   request: Omit<ElaborationSessionRequest, 'signal'>
@@ -860,6 +862,61 @@ export type FileWriterPlan = {
   writers: { partitionId: string; paths: string[] }[]
   traces: ElaborationTrace[]
   inheritedPlans?: { partitionId: string; resultRef: BlobRef }[]
+}
+
+export function partitionsWithFileWriters(plan: SyncPartitionPlan, filePlan: FileWriterPlan): SyncPartitionPlan {
+  return { ...plan, partitions: plan.partitions.map(partition => {
+    const paths = filePlan.writers.find(writer => writer.partitionId === partition.id)?.paths ?? []
+    return { ...partition, readPaths: unique([...partition.readPaths, ...paths]), writePaths: unique([...partition.writePaths, ...paths]) }
+  }) }
+}
+
+export function mappingRepairOwners(commonDir: string, plan: SyncPartitionPlan, candidate: CandidateRef, findings: readonly ContractFinding[], specs: GenerationInput['elaboratedSpecs'], sourcePaths: readonly string[], oraclePaths: readonly string[]): CandidateMappingRepairOwner[] | null {
+  const entries = new Map(verifyCandidate(commonDir, candidate).map(entry => [entry.path, entry]))
+  const implementedPaths = actualTreeDiff(readTree(commonDir, candidate.baseTree), [...entries.values()]).map(change => change.path)
+  const owners = new Map<string, CandidateMappingRepairOwner>()
+  for (const finding of findings) {
+    const matches = plan.partitions.filter(partition => partition.targets.some(target => target.path === finding.path && target.nodeId === finding.nodeId) && within(finding.path, partition.writePaths))
+    const [local] = matches, entry = entries.get(finding.path)
+    if (finding.code !== 'missing-implementation' || finding.severity !== 'error' || !finding.itemId || !candidate.coveredScope.contractIds.includes(finding.itemId)
+      || !candidate.coveredScope.paths.includes(finding.path) || matches.length !== 1 || !entry || entry.mode === '120000') return null
+    const source = readObject(commonDir, entry.oid).toString('utf8'), contract = parseContract({ nodeId: finding.nodeId, path: finding.path, source }).contract
+    if (!contract || contract.code.length || Object.hasOwn(parseFrontmatter(source).fm, 'code') || !contract.items.some(item => item.id === finding.itemId && ['REQ', 'RULE', 'TR'].includes(item.kind)) || !specs.some(spec => spec.path === finding.path && spec.source === source)) return null
+    const codePaths = implementedPaths.filter(path => !isHostPrivatePath(path) && within(path, sourcePaths) && within(path, local.writePaths) && entries.has(path) && entries.get(path)!.mode !== '120000' && !within(path, oraclePaths))
+    if (!codePaths.length || codePaths.some(path => plan.partitions.some(other => other !== local && within(path, other.writePaths)))) return null
+    const owner = owners.get(local.id) ?? { partitionId: local.id, specPaths: [], codePaths, repairContext: { previousOutput: null, diagnostics: [] } }
+    owner.specPaths = unique([...owner.specPaths, finding.path])
+    const diagnostic = { ...finding, codePaths }
+    owner.repairContext = implementationRepairContext(owner.repairContext, [diagnostic])!
+    owners.set(owner.partitionId, owner)
+  }
+  if (!owners.size || plan.dependencies.some(edge => owners.has(edge.from) && owners.has(edge.to))) return null
+  return plan.partitions.flatMap(partition => owners.get(partition.id) ?? [])
+}
+
+function candidateFileChanges(commonDir: string, candidate: CandidateRef): CandidateChanges['changes'] {
+  const entries = new Map(verifyCandidate(commonDir, candidate).map(entry => [entry.path, entry]))
+  return actualTreeDiff(readTree(commonDir, candidate.baseTree), [...entries.values()]).map(change => ({ path: change.path, beforeDigest: change.preDigest, beforeMode: change.preMode as CandidateChanges['changes'][number]['beforeMode'], content: entries.has(change.path) ? readObject(commonDir, entries.get(change.path)!.oid).toString('utf8') : null, mode: change.postMode as CandidateChanges['changes'][number]['mode'] }))
+}
+
+export function mappingRepairMatches(commonDir: string, repair: Pick<CandidateMappingRepair, 'candidate' | 'owners'>, candidate: CandidateRef): boolean {
+  const before = new Map(verifyCandidate(commonDir, repair.candidate).map(entry => [entry.path, entry]))
+  const after = new Map(verifyCandidate(commonDir, candidate).map(entry => [entry.path, entry]))
+  const changed = actualTreeDiff([...before.values()], [...after.values()])
+  const paths = repair.owners.flatMap(owner => owner.specPaths)
+  return candidate.baseTree === repair.candidate.baseTree && candidate.sourceInputId === repair.candidate.sourceInputId
+    && JSON.stringify(candidate.coveredScope) === JSON.stringify(repair.candidate.coveredScope) && changed.length === paths.length
+    && changed.every(change => {
+      const owner = repair.owners.find(owner => owner.specPaths.includes(change.path))
+      const previous = before.get(change.path), written = after.get(change.path)
+      if (!owner || !previous || !written || previous.mode !== written.mode || written.mode === '120000') return false
+      const original = readObject(commonDir, previous.oid).toString('utf8'), repaired = readObject(commonDir, written.oid).toString('utf8')
+      const header = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(repaired)?.[0]
+      if (!header || header.replace(/^code:[^\r\n]*(?:\r?\n[ \t]+-[ \t]+[^\r\n]*)*\r?\n/m, '') + repaired.slice(header.length) !== original) return false
+      const { code } = parseFrontmatter(repaired).fm
+      const anchors = Array.isArray(code) ? code : typeof code === 'string' ? [code] : []
+      return anchors.length > 0 && anchors.every(value => { const anchor = parseCodeEntry(value); return Boolean(anchor.anchor) && owner.codePaths.includes(anchor.path) })
+    })
 }
 
 export function implementationPlanningPartitions(partitions: readonly SyncPartition[], contracts: readonly Contract[], nodeChanges: GenerationInput['nodeChanges'] = []): string[] {
@@ -965,24 +1022,35 @@ async function implementationFileWriters(input: GenerationInput, locals: readonl
 }
 
 /** 各区只构建结构化补丁，唯一写者/CAS核验后一次冻结，再按区及跨区边独审同一树。 */
-export async function generateSyncPartitions(input: GenerationInput, plan: SyncPartitionPlan, maxParallel: number, specOnly: boolean, options: GenerationOptions, checkpoints: PartitionCheckpoints): Promise<GenerationResult> {
+export async function generateSyncPartitions(input: GenerationInput, plan: SyncPartitionPlan, maxParallel: number, specOnly: boolean, options: GenerationOptions, checkpoints: PartitionCheckpoints, mappingRepair?: CandidateMappingRepair): Promise<GenerationResult> {
   const { signal, ...data } = input
   input = { ...structuredClone(data), signal }; plan = structuredClone(plan)
+  if (mappingRepair) {
+    input = { ...input, repairContext: undefined }
+    options = { ...options, implementationRepair: undefined }
+  }
   const commonDir = input.snapshot.source.commonDir
-  let generationPartitions = [...plan.partitions]
+  let generationPartitions = plan.partitions
   let dispatch = implementationGenerationDispatch(input, plan, specOnly, options)
   const interfaceParents = dispatch.interfaceParents
   let locals = dispatch.locals
   let planned: FileWriterPlan = { version: 'sync-file-writers-v1', writers: [], traces: [] }
   try {
-    if (options.reviewCandidate) {
+    if (mappingRepair) {
+      verifyCandidate(commonDir, mappingRepair.candidate)
+      if (mappingRepair.candidate.sourceInputId !== input.snapshot.id || !mappingRepair.owners.length) reject('候选映射返修缺少同一冻结输入和真实写者')
+      planned = mappingRepair.filePlan
+      const saved = checkpoints.load<FileWriterPlan>('file-writer-plan')
+      if (saved && JSON.stringify(saved) !== JSON.stringify(planned)) reject('候选映射返修的原文件写者计划改变')
+      if (!saved) checkpoints.save('file-writer-plan', planned)
+    } else if (options.reviewCandidate) {
       const saved = checkpoints.load<FileWriterPlan>('file-writer-plan')
       planned = saved ?? reject('原候选续审缺少原file-writer-plan')
     } else if (!specOnly) planned = await implementationFileWriters(input, locals, dispatch.planningIds, maxParallel, options, checkpoints)
     const plannedPaths = unique(planned.writers.flatMap(writer => writer.paths))
     const authorization = await options.beforePartitionGeneration?.(plannedPaths, writeEvidence(commonDir, planned))
     if (authorization) { input = { ...input, allowedScope: authorization.scope, composed: authorization.composed ?? input.composed } }
-    generationPartitions = generationPartitions.map(partition => { const paths = planned.writers.find(writer => writer.partitionId === partition.id)?.paths ?? []; return { ...partition, readPaths: unique([...partition.readPaths, ...paths]), writePaths: unique([...partition.writePaths, ...paths]) } })
+    generationPartitions = partitionsWithFileWriters(plan, planned).partitions
     if (input.nativeWorktree) input = { ...input, stageTree: generationStageTree(input) }
     dispatch = implementationGenerationDispatch(input, { ...plan, partitions: generationPartitions }, specOnly, options)
     locals = dispatch.locals
@@ -990,12 +1058,19 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     const cause = error as { code?: string; message?: string; sessionId?: string; threadId?: string; turnId?: string; requestKey?: string; inputDigest?: string }
     return { status: input.signal?.aborted ? 'cancelled' : cause.code === 'unsupported' ? 'unsupported' : 'repair', inputId: input.snapshot.id, inputDigest: '', candidate: null, candidateFiles: null, output: planned, reviewOutput: null, review: null, validationFindings: [], traces: planned.traces, candidateValidated: false, reviewPassed: false, runtimeVerification: 'not_run', delivery: 'not_applied', failure: { code: cause.code ?? 'implementation_plan_invalid', message: cause.message ?? String(error), ...(cause.sessionId ? { sessionId: cause.sessionId, ...(cause.threadId ? { threadId: cause.threadId } : {}), ...(cause.turnId ? { turnId: cause.turnId } : {}), ...(cause.requestKey ? { requestKey: cause.requestKey, inputDigest: cause.inputDigest } : {}) } : {}) } }
   }
+  if (mappingRepair) locals = locals.flatMap(local => {
+    const owner = mappingRepair.owners.find(owner => owner.partitionId === local.partition.id)
+    return !owner ? [] : [{ ...local, input: { ...local.input,
+      specOnlyAuthorGuidance: 'spec-only-v1', mappingRepairCandidate: mappingRepair.candidate.digest, stageTree: mappingRepair.candidate.tree,
+      allowedScope: { ...local.input.allowedScope, paths: owner.specPaths }, repairContext: owner.repairContext,
+    } }]
+  })
   const prepared = specOnly || options.reviewCandidate ? [] : await mapSyncPartitions(locals, maxParallel, input.signal, async local => {
     const key = `partition:${local.partition.id}:generation`, saved = checkpoints.load<Omit<GenerationResult, 'candidateFiles'>>(key)
     if (saved && !saved.inheritedBuilder) return saved
     const result = await runGeneration(local.input, { ...options, beforeFreezeCandidate: undefined, prepareOnly: true,
       ...(saved ? { runner: async () => { throw Object.assign(new Error('已记录的跨冻结构建缺少原 Git、Native 或等价任务证明'), { code: 'accepted_builder_binding' }) } } : {}),
-      loadBuilder: (frozen, request) => checkpoints.loadCrossFreezeBuilder?.(key, plan, frozen, request, saved?.inheritedBuilder) ?? Promise.resolve(null),
+      loadBuilder: mappingRepair ? undefined : (frozen, request) => checkpoints.loadCrossFreezeBuilder?.(key, plan, frozen, request, saved?.inheritedBuilder) ?? Promise.resolve(null),
     })
     if (result.status === 'prepared') for (const change of result.preparedChanges!.changes) {
       if (!within(change.path, local.input.allowedScope.paths) || !input.nativeWorktree && change.beforeDigest !== null && !local.input.files.has(change.path)) reject(`分区补丁越过读取/写入范围: ${change.path}`)
@@ -1007,7 +1082,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
         throw Object.assign(new Error('跨冻结构建检查点缺少原 Git、Native 或同一程序导入差量'), { code: 'accepted_builder_binding' })
       return saved
     }
-    if (compact.inheritedBuilder) checkpoints.save(`${key}:input`, freezeGenerationInput(local.input, false).inputEvidence)
+    if (compact.inheritedBuilder || mappingRepair) checkpoints.save(`${key}:input`, freezeGenerationInput(local.input, false).inputEvidence)
     checkpoints.save(key, compact)
     return compact
   })
@@ -1017,9 +1092,10 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     const before = input.manifest.entries.find(entry => entry.path === spec.path)
     return { path: spec.path, beforeDigest: before?.digest ?? null, beforeMode: before?.mode ?? null, content: spec.source, mode: null }
   })
-  const reviewEntries = options.reviewCandidate ? new Map(verifyCandidate(commonDir, options.reviewCandidate).map(entry => [entry.path, entry])) : null
   const changes: CandidateChanges['changes'] = options.reviewCandidate
-    ? actualTreeDiff(readTree(commonDir, options.reviewCandidate.baseTree), [...reviewEntries!.values()]).map(change => ({ path: change.path, beforeDigest: change.preDigest, beforeMode: change.preMode as CandidateChanges['changes'][number]['beforeMode'], content: reviewEntries!.has(change.path) ? readObject(commonDir, reviewEntries!.get(change.path)!.oid).toString('utf8') : null, mode: change.postMode as CandidateChanges['changes'][number]['mode'] }))
+    ? candidateFileChanges(commonDir, options.reviewCandidate)
+    : mappingRepair
+    ? [...new Map([...candidateFileChanges(commonDir, mappingRepair.candidate), ...prepared.flatMap(result => result.preparedChanges!.changes)].map(change => [change.path, change])).values()]
     : specOnly
     ? input.elaboratedSpecs.filter(spec => input.files.get(spec.path) !== spec.source).map(spec => { const before = input.manifest.entries.find(entry => entry.path === spec.path); return { path: spec.path, beforeDigest: before?.digest ?? null, beforeMode: before?.mode ?? null, content: spec.source, mode: null } })
     : [...prepared.flatMap(result => result.preparedChanges!.changes), ...interfaceSpecChanges]
@@ -1031,18 +1107,20 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     if (input.mandatoryTests.some(test => test.testPath === change.path)) reject(`禁止改写独立oracle: ${change.path}`)
   }
   let candidate = options.reviewCandidate ?? checkpoints.load<NonNullable<GenerationResult['candidate']>>('partition:candidate')
-  if (!candidate) { candidate = await freezeGenerationCandidate(input, { version: 'sync-files-v1', changes: changes.sort((a, b) => a.path.localeCompare(b.path)) }, options); checkpoints.save('partition:candidate', candidate) }
+  if (!candidate) { candidate = await freezeGenerationCandidate(input, { version: 'sync-files-v1', changes: changes.sort((a, b) => a.path.localeCompare(b.path)) }, options); if (!mappingRepair) checkpoints.save('partition:candidate', candidate) }
   if (options.reviewCandidate) {
     const publication = await options.beforeFreezeCandidate?.()
     if (publication && publication.tree !== candidate.baseTree) reject('原候选发布基树已改变，不能借续审覆盖新发布')
     checkpoints.save('partition:candidate', candidate)
   }
+  if (mappingRepair && (!mappingRepairMatches(commonDir, mappingRepair, candidate) || !options.reviewCandidate && prepared.length !== mappingRepair.owners.length)) reject('候选映射返修必须只补命中 Spec 的真实 code 治理映射，并保持其它原 Git 对象')
+  if (mappingRepair) checkpoints.save('partition:candidate', candidate)
   if (specOnly && actualTreeDiff(verifySnapshot(input.snapshot), verifyCandidate(commonDir, candidate)).some(change => !input.elaboratedSpecs.some(spec => spec.path === change.path))) reject('代码提交方向只能替换本次已审Spec；组合基树改变其它真实source/tests或配置时先结算冲突，禁止反向写代码或测试')
   const validationFindings = [...await options.validateCandidate(candidate)]
-  const builders = options.builderTraces ? [...options.builderTraces] : [...planned.traces, ...prepared.flatMap(result => result.traces)]
+  const builders = options.builderTraces ? [...options.builderTraces] : [...(mappingRepair?.traces ?? planned.traces), ...prepared.flatMap(result => result.traces)]
   const inheritedBuilders = options.inheritedBuilders ?? prepared.flatMap((result, index) => result.inheritedBuilder
     ? [{ partitionId: locals[index].partition.id, resultRef: writeEvidence(commonDir, result) }] : [])
-  const base: GenerationResult = { ...(inheritedBuilders.length ? { inheritedBuilders } : {}),
+  const base: GenerationResult = { ...(inheritedBuilders.length ? { inheritedBuilders } : {}), ...(mappingRepair ? { mappingRepair: mappingRepair.source } : {}),
     fileWriterPlanRef: writeEvidence(commonDir, planned), status: 'repair', inputId: input.snapshot.id, inputDigest: contentHash(JSON.stringify({ partitionPlanDigest: plan.digest, candidateDigest: candidate.digest })), candidate, candidateFiles: null, output: { version: 'sync-files-v1', changes }, reviewOutput: null, review: null, validationFindings, traces: builders, candidateValidated: false, reviewPassed: false, runtimeVerification: 'not_run', delivery: 'not_applied', failure: null }
   if (validationFindings.some(finding => finding.severity === 'error')) return base
   base.candidateValidated = true

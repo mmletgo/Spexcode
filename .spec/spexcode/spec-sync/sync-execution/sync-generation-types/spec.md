@@ -32,6 +32,8 @@ GenerationOptions 的 `implementationRepair` 将普通失败上下文和 P1 已�
 
 `specOnlyAuthorGuidance` 由协调器提供冻结版本，由分区只投影给实际仅有 Spec 写路径的 Native 作者。版本随该作者完整输入摘要冻结，同一候选的独审和有源码或测试写权的作者输入保持原格式。
 
+只有映射续修作者输入包含已认证的原候选摘要 `mappingRepairCandidate`。该摘要和真实 seed、写范围及 typed 诊断随作者原请求冻结。整轮结果的 `mappingRepair` 只引用原正式失败的 attempt 与 generation CAS，冷验沿真实新旧作者及候选差量重建。
+
 生成可携 [[sync-writeback-types]] 的独审行为证据、节点迁移及明确direction。合法外部行为必须保留，纯重构保持业务正文；保持需求的裁决才授权纠正外部行为。分析结果属于绑定执行上下文，不能追加到冻结计划改变policyDigest。
 
 retiredIds可由已接受细化携入生成；已明确退役的验收身份保留为负向验证义务，独审必须核对应实际代码移除及真实反例测试。没有active AC不能靠空集合自动通过，退役仍须执行固定登记命令及旧验收绑定的测试标识。

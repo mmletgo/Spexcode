@@ -18,8 +18,8 @@ import { withoutVerificationTables } from './elaboration-markdown.js'
 import type { GeneratedTables, GeneratedTargetElaboration } from './elaboration-markdown.js'
 import type { GenerationInput, GenerationOptions, GenerationResult } from './generation-types.js'
 import { freezeGenerationInput, generationReviewRequest, restoreGenerationInput } from './generation.js'
-import { analysisOnlyPartitionEvidence, analyzeSyncPartitions, completeSyncPartitionPlan, elaborateSyncPartitions, generateSyncPartitions, implementationGenerationDispatch, implementationPartitionSelection, inspectPartitionedElaborationGaps, mapSyncPartitions, partitionSealRepairOwners, projectPartitionVerificationOwnership } from './partition-execution.js'
-import type { PartitionCheckpoints } from './partition-execution.js'
+import { analysisOnlyPartitionEvidence, analyzeSyncPartitions, completeSyncPartitionPlan, elaborateSyncPartitions, generateSyncPartitions, implementationGenerationDispatch, implementationPartitionSelection, inspectPartitionedElaborationGaps, mappingRepairOwners, mapSyncPartitions, partitionSealRepairOwners, partitionsWithFileWriters, projectPartitionVerificationOwnership } from './partition-execution.js'
+import type { FileWriterPlan, PartitionCheckpoints } from './partition-execution.js'
 import { planSyncPartitions } from './partitioning.js'
 import type { SyncPartitionPlan } from './partitioning.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
@@ -34,6 +34,7 @@ import { nativeWorktreePrompt, nativeWorktreeResult } from '../native-worktree-r
 import { StructuredSessionError } from '../session-structured-policy.js'
 import { readFrozenBehaviorContext } from '../../test/frozen-behavior-context.js'
 import { stageWorktree } from './stage-worktree.js'
+import { readFrozenContracts } from './frozen-contracts.js'
 
 async function fixture(t: test.TestContext): Promise<{ input: GenerationInput; plan: SyncPartitionPlan; checkpoints: PartitionCheckpoints; root: string }> {
   const root = mkdtempSync(join(tmpdir(), 'spex-partition-execution-'))
@@ -2398,6 +2399,77 @@ test('P2 仅将已审实现诊断送给对应 writer、文件规划和双端独�
   for (const [key, request] of guided.calls) if (key !== rootKey) assert.equal(JSON.stringify(request), JSON.stringify(projected.calls.get(key)), `${key} 按原冻结请求逐字恢复`)
   assert.equal(guided.result.candidate!.digest, projected.result.candidate!.digest)
   await assert.rejects(run(guidance, true), { code: 'partition_binding', message: /越过读取\/写入范围: src\/import\.js/ })
+})
+
+test('P2 只在真实 V1 拒绝候选上续修命中叶的治理映射并完整独审', async t => {
+  const { input, plan, root, checkpoints } = await fixture(t), commonDir = input.snapshot.source.commonDir
+  const [rootSpec, leafSpec] = input.elaboratedSpecs
+  const approved = leafSpec.source.replace('code:\n  - src/import.js#ExportService\n', '')
+  const repaired = approved.replace('contract-schema: sync-v1\n', 'contract-schema: sync-v1\ncode:\n  - src/import.js#ExportService\n')
+  assert.notEqual(approved, leafSpec.source)
+  plan.partitions = plan.partitions.slice(0, 2)
+  plan.partitions[0].writePaths = [rootSpec.path]
+  input.nativeWorktree = true
+  input.elaboratedSpecs = [rootSpec, { ...leafSpec, source: approved }]
+  input.contracts = [input.contracts[0], parseContract({ nodeId: 'import-contract', path: leafSpec.path, source: approved }).contract!]
+  input.readyIds = input.readyIds.filter(id => !id.includes('ARCHIVE'))
+  input.allowedScope = { paths: plan.partitions.flatMap(partition => partition.writePaths), contractIds: input.contracts.flatMap(contract => contract.items.filter(item => item.kind !== 'FLOW' && item.kind !== 'VERIFY').map(item => item.id)), flowIds: [] }
+  input.mandatoryTests = [{ testPath: 'tests/import.test.mjs', testId: 'AC-IMPORT-03', verificationId: 'VERIFY-IMPORT-01' }]
+  const verify: GenerationOptions['validateCandidate'] = async candidate => {
+    const entries = verifyCandidate(commonDir, candidate), files = new Map(entries.map(entry => [entry.path, readObject(commonDir, entry.oid).toString('utf8')]))
+    return (await readFrozenContracts(root, files, new Set(files.keys()))).findings
+  }
+  let sequence = 0
+  const calls: ElaborationSessionRequest[] = []
+  const runner = (changePath = leafSpec.path, content = repaired): ElaborationRunner => async request => {
+    calls.push(request)
+    const id = `mapping-repair-${++sequence}`, seed = request.worktree!, worktreePath = mkdtempSync(join(tmpdir(), 'spex-mapping-repair-'))
+    t.after(() => rmSync(worktreePath, { recursive: true, force: true }))
+    execFileSync('git', ['-C', root, 'worktree', 'add', '--detach', worktreePath, seed.baseCommit], { stdio: 'pipe' })
+    let output: unknown
+    if (request.purpose === 'implementation_plan') output = { version: 'sync-implementation-plan-v1', paths: ['src/import.js'] }
+    else if (request.purpose === 'code_generate') {
+      if (request.requestKey.includes(':part-import:')) {
+        const repair = request.requestKey.startsWith('mapping:'), path = repair ? changePath : 'src/import.js'
+        writeFileSync(join(worktreePath, path), repair ? content : input.files.get(path)! + '\n// initial implementation maintained by its original author\n')
+        execFileSync('git', ['-C', worktreePath, 'add', path], { stdio: 'pipe' })
+        execFileSync('git', ['-C', worktreePath, 'commit', '-m', repair ? 'bind existing code' : 'prepare implementation'], { stdio: 'pipe' })
+      }
+      output = { summary: '已提交本区真实 Git 差量' }
+    } else {
+      const { inputId, candidateDigest, requiredIds } = JSON.parse(request.prompt.split('候选绑定:\n')[1])
+      output = { inputId, candidateDigest, verdict: 'accept', checkedIds: requiredIds, findings: [] }
+    }
+    return { sessionId: id, threadId: `thread-${id}`, turnId: 'turn', output, resultDigest: contentHash(JSON.stringify(output)), worktree: nativeWorktreeResult(worktreePath, seed) }
+  }
+  const initial = await generateSyncPartitions(input, plan, 1, false, { runner: runner(), validateCandidate: verify, implementationPolicy: { writePaths: ['src'], sourcePaths: ['src'] } }, checkpoints)
+  assert.equal(initial.status, 'repair', JSON.stringify(initial.failure)); assert.equal(initial.candidateValidated, false)
+  const errors = initial.validationFindings.filter(finding => finding.severity === 'error'), candidate = initial.candidate!
+  assert.ok(errors.length > 0 && errors.every(finding => finding.code === 'missing-implementation' && finding.path === leafSpec.path), JSON.stringify(errors))
+  const filePlan = JSON.parse(readEvidence(commonDir, initial.fileWriterPlanRef!).toString()) as FileWriterPlan
+  const owners = mappingRepairOwners(commonDir, partitionsWithFileWriters(plan, filePlan), candidate, errors, input.elaboratedSpecs, ['src'], ['tests/import.test.mjs'])
+  assert.ok(owners)
+  assert.deepEqual(owners.map(owner => [owner.partitionId, owner.specPaths, owner.codePaths]), [['part-import', [leafSpec.path], ['src/import.js']]])
+  assert.equal(mappingRepairOwners(commonDir, plan, candidate, [{ ...errors[0], itemId: 'REQ-EXPORT-01' }], input.elaboratedSpecs, ['src'], []), null)
+  const source = { version: 'candidate-mapping-repair-v1', fromAttemptId: 'initial', generationRef: writeEvidence(commonDir, initial) } as const
+  const run = (path?: string, contents?: string, seedCandidate = candidate) => {
+    const values = new Map<string, unknown>()
+    const next: PartitionCheckpoints = { load: <T>(key: string) => values.get(key) as T ?? null, save: (key, value) => { values.set(key, value); return writeEvidence(commonDir, value) } }
+    return generateSyncPartitions({ ...input, requestKey: 'mapping:attempt:generation' }, plan, 1, false, { runner: runner(path, contents), validateCandidate: verify }, next, { source, candidate: seedCandidate, owners, traces: initial.traces, filePlan })
+  }
+  calls.length = 0
+  const result = await run()
+  assert.equal(result.status, 'reviewed', JSON.stringify(result.validationFindings)); assert.deepEqual(result.mappingRepair, source)
+  assert.deepEqual(calls.map(call => call.requestKey.split(':').slice(3).join(':')), ['partition:part-import:code_generate', 'final:part-export:code_review', 'final:part-import:code_review', 'final:edge:part-export:part-import:code_review'])
+  assert.equal(calls[0].worktree?.tree, candidate.tree)
+  assert.deepEqual(result.traces.slice(0, initial.traces.length), initial.traces)
+  assert.deepEqual(verifyCandidate(commonDir, result.candidate!).filter(entry => entry.path !== leafSpec.path), verifyCandidate(commonDir, candidate).filter(entry => entry.path !== leafSpec.path))
+  await assert.rejects(run(rootSpec.path, rootSpec.source + '\n越权'), /越过读取\/写入范围/)
+  await assert.rejects(run(leafSpec.path, repaired.replace('用户可以', '管理员可以')), /只补命中 Spec/)
+  assert.match((await run('tests/import.test.mjs', 'forbidden oracle change')).failure!.message, /代理修改了禁止路径/)
+  const afterCalls = calls.length
+  assert.match((await run(undefined, undefined, { ...candidate, digest: 'forged' })).failure!.message, /候选摘要\/manifest 不匹配/)
+  assert.equal(calls.length, afterCalls, '未认证候选不派发 Native')
 })
 
 test('局部只借读依赖Spec接口，checkedIds不冒充其实现；最终跨边仍完整重读双端源码', async t => {

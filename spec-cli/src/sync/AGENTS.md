@@ -1,5 +1,6 @@
 # 持续同步编排
 
+- 已结算 P2 纯治理映射失败沿 [[sync-partition-execution]] 从冻结真实候选定向续修，writer89 升降级沿 [[sync-migrations]]。
 - P2 按 [[sync-partition-execution]] 投影 P1 待实现诊断与仅 Spec 写者指导。新尝试在预算检查点分别冻结版本，writer88 升降级沿 [[sync-migrations]]。
 - 已提交的初始及普通同步按 [[cross-freeze-approval]] 逐区核验可见 Git、验收绑定、候选和依赖。等价时沿用真实批准，仅审查变化时保同一 Git 稿；局部恢复不能授予全树批准。writer86 升降级沿 [[sync-migrations]]。
 - 同冻结正式重试从已结算祖先读取原跨冻结来源绑定。仍未完成的合格分区可首次派影响复核，已审检查点和当前原稿优先。writer85 升降级沿 [[sync-migrations]]。
