@@ -320,7 +320,10 @@ export async function runGeneration(supplied: GenerationInput, options: Generati
       ? '本区仅可按真实实现维护 allowedScope 内必要的 Spec 映射。源码和测试由各自分区负责，它们的结果在最终候选合并并独审。本区可读取以核对映射。已审 Spec 已在固定 Git seed，保留现有实现归属、raw、REQ/AC/VERIFY、验证命令和测试绑定。无需实际修改时，保持 seed HEAD、index 和工作树不变，直接返回 summary。通用 Git 提交说明仅适用于实际获授权的改动，正常提交后保持工作树清洁。仅返回 schema 中的简短 summary。程序依据实际 Git 差量装配候选，验证和交付由后续阶段确认。'
       : '依据已审Spec实现本区readyIds，并维护获授权的真实测试与必要映射。只修改allowedScope；不可改readonlyTests，不弱化raw、既有REQ/AC/VERIFY、验证命令或未受影响断言。已审规格已在工作树；保留合法外部行为及明确裁决，失败诊断不是新需求。完成后正常git add和commit，保持工作树clean。仅返回schema中的简短summary；程序将从真实提交diff导入候选，summary不能声明验证或交付通过。'
     const mappingInstructions = input.mappingRepairCandidate ? ` 当前 seed 是结构检查拒绝的实际候选 ${input.mappingRepairCandidate}，其中已有本区的冻结实现。本轮只为每份命中的 Spec 补 frontmatter 的 code 治理映射，以 path#symbol 绑定下面诊断允许的真实声明，原其它 frontmatter 和完整正文保持。源码、测试和其它 Spec 保持原 Git 对象。` : ''
-    const nativeRequest = !options.reviewCandidate && input.nativeWorktree ? generationRequest(input, result.inputDigest, 'code_generate', `${STAGE_READING_INSTRUCTIONS} ${authorInstructions}${mappingInstructions}\n任务:\n${JSON.stringify(generationBrief(input))}`, WORKTREE_GENERATION_SCHEMA) : undefined
+    const instructions = input.semanticRepairCandidate
+      ? `当前 seed 是实际候选 ${input.semanticRepairCandidate}，其中已装配本区的已审规格、治理映射和真实实现。本次仅修复任务内独立审查已确认的源码错误，写范围以 allowedScope 的精确文件为准。逐条核对审查发现与固定源码，保留当前其它行为、所有 Spec、测试与独立验收的 Git 对象。用正常 git add 和 commit 提交实际修正并保持工作树清洁。仅返回 schema 中的简短 summary。`
+      : `${authorInstructions}${mappingInstructions}`
+    const nativeRequest = !options.reviewCandidate && input.nativeWorktree ? generationRequest(input, result.inputDigest, 'code_generate', `${STAGE_READING_INSTRUCTIONS} ${instructions}\n任务:\n${JSON.stringify(generationBrief(input))}`, WORKTREE_GENERATION_SCHEMA) : undefined
     const material = nativeRequest && options.loadBuilder && await options.loadBuilder(input, nativeRequest)
     if (material) {
       cancelled()
@@ -337,7 +340,7 @@ export async function runGeneration(supplied: GenerationInput, options: Generati
     if (!validateResponse(imported)) throw new Error(`生成响应 schema 不合法: ${JSON.stringify(validateResponse.errors)}`)
     const response = imported as CandidateChanges
     const suppliedPaths = new Set(response.changes.map(change => change.path))
-    const approvedSpecs = (input.mappingRepairCandidate ? [] : input.elaboratedSpecs).filter(spec => !suppliedPaths.has(spec.path) && input.files.get(spec.path) !== spec.source).map(spec => {
+    const approvedSpecs = (input.mappingRepairCandidate || input.semanticRepairCandidate ? [] : input.elaboratedSpecs).filter(spec => !suppliedPaths.has(spec.path) && input.files.get(spec.path) !== spec.source).map(spec => {
       const before = input.manifest.entries.find(entry => entry.path === spec.path)
       return { path: spec.path, beforeDigest: before?.digest ?? null, beforeMode: before?.mode ?? null, content: spec.source, mode: null }
     })
