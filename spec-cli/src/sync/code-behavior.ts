@@ -1,5 +1,5 @@
 import { authorEvidenceInstructions, checkAuthorEvidence } from './code-behavior-author-evidence.js'
-import { invalidFrozenFactAnchors } from './frozen-anchors.js'
+import { diagnoseFrozenFactAnchors } from './frozen-anchors.js'
 import { requiredBehaviorReviewPaths, type P0ReviewDiagnostic } from './behavior-review-challenge.js'
 import { captureStageDraft, DRAFT_RECEIPT_INSTRUCTIONS, DRAFT_RECEIPT_SCHEMA, overlayStageTree, readStageDraft, StageDraftCommitMissingError, stageWorktree, STAGE_READING_INSTRUCTIONS, type StageDraftBinding } from './stage-worktree.js'
 import { posix } from 'node:path'
@@ -726,8 +726,8 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
         const body = bytes.get(entry.oid)!
         return isUtf8Text(body) ? [[entry.path, body.toString('utf8')] as const] : []
       }))
-      const invalid = await invalidFrozenFactAnchors([...new Set(facts.map(fact => fact.source))], files)
-      for (const ref of invalid) issues.push({ message: `冻结源码没有唯一可用的事实符号：${ref}`, locations: proposal.facts.flatMap((fact, index) => fact.source === ref ? [`/facts/${index}/source`] : []) })
+      const anchorIssues = await diagnoseFrozenFactAnchors([...new Set(facts.map(fact => fact.source))], files)
+      for (const { source, message } of anchorIssues) issues.push({ message, locations: proposal.facts.flatMap((fact, index) => fact.source === source ? [`/facts/${index}/source`] : []) })
     }
     return issues
   }
