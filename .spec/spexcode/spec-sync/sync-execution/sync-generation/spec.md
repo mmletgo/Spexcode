@@ -74,6 +74,8 @@ P2 接收操作固定 model 并传给生成与独立评审，effort 仍为 high�
 
 分区 P1 的待实现诊断由 [[sync-partition-execution]] 在局部输入冻结前按原认证 owner 投影，送入原 `repairContext`。正常失败上下文和关联发现的序列化保留原格式，临时归属参数不写入生成或独审输入原件。
 
+Native 构建收到仅 Spec 作者指导时，明确本区只可维护必要且获授权的 Spec 映射，源码和测试由各自分区负责。固定 seed 的已审正文与真实实现已满足本区写义务时，保留 seed HEAD、index 及清洁工作树，提交原 summary 回执。通用 Git 提交说明适用于确有获授权改动的情况；候选装配仍验证实际 Git 对象、写范围及只读路径。
+
 冻结正文按唯一 Git blob OID 批读并核验，再依原 manifest 顺序恢复各路径的完整 UTF-8 文本；二进制、链接及私有路径边界不变。Native 请求直接构造实际发送的工作树任务，不先生成随后丢弃的旧内联正文或中间 seed；最终 prompt、schema、完整输入摘要及冷重建请求保持逐字相同，非 Native 仍收到原完整投影。
 
 P2最终独审可在一次候选阶段或冷态认证批次中复用snapshot、composed、历史快照和candidate的已验证树条目，以及按仓库和Git OID索引的已验证正文。每次仍重建当前路径和文件模式投影，逐次核完整manifest、CAS、输入身份、实际差量/范围、提供正文的逐字一致性及各组Native原件。共享字节不重复解码，新OID首次使用仍批读并验证。缓存不进入GenerationInput、请求摘要、检查点或Native资格；新阶段和冷恢复从空缓存开始。

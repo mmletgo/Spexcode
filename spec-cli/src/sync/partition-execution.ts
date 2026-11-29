@@ -872,8 +872,9 @@ export function implementationPlanningPartitions(partitions: readonly SyncPartit
 }
 
 /** 从真实局部/跨边输入投影尚需派发的阶段，预算和最终独审共用同一业务集合。 */
-export function implementationGenerationDispatch(input: GenerationInput, plan: SyncPartitionPlan, specOnly: boolean, repair?: GenerationOptions['implementationRepair']): { interfaceParents: Set<string>; locals: LocalGeneration[]; reviews: { id: string; input: GenerationInput }[]; planningIds: string[]; requiredKeys: string[]; specWritePaths: string[] } {
+export function implementationGenerationDispatch(input: GenerationInput, plan: SyncPartitionPlan, specOnly: boolean, options?: Pick<GenerationOptions, 'implementationRepair' | 'specOnlyAuthorGuidance'>): { interfaceParents: Set<string>; locals: LocalGeneration[]; reviews: { id: string; input: GenerationInput }[]; planningIds: string[]; requiredKeys: string[]; specWritePaths: string[] } {
   const commonDir = input.snapshot.source.commonDir
+  const repair = options?.implementationRepair
   const selection = implementationPartitionSelection(plan, input.contracts)
   const locals = selection.partitions.map(partition => ({ partition, input: localGeneration(input, partition, commonDir, repair) })).filter(local => local.input.readyIds.length)
   const reviews = [...locals.map(local => ({ id: local.partition.id, input: local.input })), ...selection.dependencies.map((edge, index) => {
@@ -891,7 +892,13 @@ export function implementationGenerationDispatch(input: GenerationInput, plan: S
     ...reviews.map(local => `${input.requestKey}:final:${local.id}:code_review`),
   ]
   const specWritePaths = specOnly ? [] : input.elaboratedSpecs.filter(spec => locals.some(local => within(spec.path, local.input.allowedScope.paths) && !local.input.readonlyContractPaths?.includes(spec.path))).map(spec => spec.path)
-  return { interfaceParents: selection.interfaceParents, locals, reviews, planningIds, requiredKeys, specWritePaths: unique(specWritePaths) }
+  const authorGuidance = options?.specOnlyAuthorGuidance
+  const authors = !specOnly && input.nativeWorktree && authorGuidance ? locals.map(local => {
+    const paths = local.input.allowedScope.paths
+    return paths.length && paths.every(path => path.startsWith('.spec/') && path.endsWith('/spec.md'))
+      ? { ...local, input: { ...local.input, specOnlyAuthorGuidance: authorGuidance } } : local
+  }) : locals
+  return { interfaceParents: selection.interfaceParents, locals: authors, reviews, planningIds, requiredKeys, specWritePaths: unique(specWritePaths) }
 }
 
 async function implementationFileWriters(input: GenerationInput, locals: readonly LocalGeneration[], planningIds: readonly string[], maxParallel: number, options: GenerationOptions, checkpoints: PartitionCheckpoints): Promise<FileWriterPlan> {
@@ -963,7 +970,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   input = { ...structuredClone(data), signal }; plan = structuredClone(plan)
   const commonDir = input.snapshot.source.commonDir
   let generationPartitions = [...plan.partitions]
-  let dispatch = implementationGenerationDispatch(input, plan, specOnly, options.implementationRepair)
+  let dispatch = implementationGenerationDispatch(input, plan, specOnly, options)
   const interfaceParents = dispatch.interfaceParents
   let locals = dispatch.locals
   let planned: FileWriterPlan = { version: 'sync-file-writers-v1', writers: [], traces: [] }
@@ -977,7 +984,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     if (authorization) { input = { ...input, allowedScope: authorization.scope, composed: authorization.composed ?? input.composed } }
     generationPartitions = generationPartitions.map(partition => { const paths = planned.writers.find(writer => writer.partitionId === partition.id)?.paths ?? []; return { ...partition, readPaths: unique([...partition.readPaths, ...paths]), writePaths: unique([...partition.writePaths, ...paths]) } })
     if (input.nativeWorktree) input = { ...input, stageTree: generationStageTree(input) }
-    dispatch = implementationGenerationDispatch(input, { ...plan, partitions: generationPartitions }, specOnly, options.implementationRepair)
+    dispatch = implementationGenerationDispatch(input, { ...plan, partitions: generationPartitions }, specOnly, options)
     locals = dispatch.locals
   } catch (error) {
     const cause = error as { code?: string; message?: string; sessionId?: string; threadId?: string; turnId?: string; requestKey?: string; inputDigest?: string }

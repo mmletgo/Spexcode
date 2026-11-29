@@ -1,6 +1,6 @@
 # 持续同步编排
 
-- P2 的 P1 待实现诊断按 [[sync-partition-execution]] 的真实 owner 投影，新尝试在预算检查点冻结版本；writer88 升降级沿 [[sync-migrations]]。
+- P2 按 [[sync-partition-execution]] 投影 P1 待实现诊断与仅 Spec 写者指导。新尝试在预算检查点分别冻结版本，writer88 升降级沿 [[sync-migrations]]。
 - 已提交的初始及普通同步按 [[cross-freeze-approval]] 逐区核验可见 Git、验收绑定、候选和依赖。等价时沿用真实批准，仅审查变化时保同一 Git 稿；局部恢复不能授予全树批准。writer86 升降级沿 [[sync-migrations]]。
 - 同冻结正式重试从已结算祖先读取原跨冻结来源绑定。仍未完成的合格分区可首次派影响复核，已审检查点和当前原稿优先。writer85 升降级沿 [[sync-migrations]]。
 - 跨冻结 P0 沿原批准的正式重试链核取真实作者。只接受同一冻结输入和计划的已结算祖先，根来源 binding 保持。writer84 升降级沿 [[sync-migrations]]。

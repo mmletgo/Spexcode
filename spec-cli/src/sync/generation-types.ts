@@ -10,6 +10,7 @@ import type { SyncCoordinatorPlan } from './coordinator-types.js'
 export type GenerationInput = {
   root: string
   nativeWorktree?: boolean
+  specOnlyAuthorGuidance?: 'spec-only-v1'
   /** 分区继承同一个已审全局Spec overlay，不把局部投影当整棵输入。 */
   stageTree?: string
   requestKey: string
@@ -84,6 +85,7 @@ export type GenerationOptions = {
   reviewSpecWritePaths?: readonly string[]
   implementationPolicy?: { writePaths: readonly string[]; sourcePaths: readonly string[] }
   implementationRepair?: { previous: GenerationInput['repairContext']; findings: readonly ContractFinding[] }
+  specOnlyAuthorGuidance?: GenerationInput['specOnlyAuthorGuidance']
   beforePartitionGeneration?: (paths: readonly string[], evidenceRef: BlobRef) => Promise<{ scope: SyncScope; composed?: ComposedInputRef }>
   loadBuilder?: (input: GenerationInput, request: ElaborationSessionRequest) => Promise<GenerationBuilderMaterial | null>
   inheritedBuilders?: GenerationResult['inheritedBuilders']

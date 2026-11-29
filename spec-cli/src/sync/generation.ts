@@ -316,7 +316,10 @@ export async function runGeneration(supplied: GenerationInput, options: Generati
     const { inputDigest, context, partitionReading, priorRole } = freezeGenerationInput(input, !input.nativeWorktree)
     result.inputDigest = inputDigest
     stage = 'generation_failed'
-    const nativeRequest = !options.reviewCandidate && input.nativeWorktree ? generationRequest(input, result.inputDigest, 'code_generate', `${STAGE_READING_INSTRUCTIONS} 依据已审Spec实现本区readyIds，并维护获授权的真实测试与必要映射。只修改allowedScope；不可改readonlyTests，不弱化raw、既有REQ/AC/VERIFY、验证命令或未受影响断言。已审规格已在工作树；保留合法外部行为及明确裁决，失败诊断不是新需求。完成后正常git add和commit，保持工作树clean。仅返回schema中的简短summary；程序将从真实提交diff导入候选，summary不能声明验证或交付通过。\n任务:\n${JSON.stringify(generationBrief(input))}`, WORKTREE_GENERATION_SCHEMA) : undefined
+    const authorInstructions = input.specOnlyAuthorGuidance === 'spec-only-v1'
+      ? '本区仅可按真实实现维护 allowedScope 内必要的 Spec 映射。源码和测试由各自分区负责，它们的结果在最终候选合并并独审。本区可读取以核对映射。已审 Spec 已在固定 Git seed，保留现有实现归属、raw、REQ/AC/VERIFY、验证命令和测试绑定。无需实际修改时，保持 seed HEAD、index 和工作树不变，直接返回 summary。通用 Git 提交说明仅适用于实际获授权的改动，正常提交后保持工作树清洁。仅返回 schema 中的简短 summary。程序依据实际 Git 差量装配候选，验证和交付由后续阶段确认。'
+      : '依据已审Spec实现本区readyIds，并维护获授权的真实测试与必要映射。只修改allowedScope；不可改readonlyTests，不弱化raw、既有REQ/AC/VERIFY、验证命令或未受影响断言。已审规格已在工作树；保留合法外部行为及明确裁决，失败诊断不是新需求。完成后正常git add和commit，保持工作树clean。仅返回schema中的简短summary；程序将从真实提交diff导入候选，summary不能声明验证或交付通过。'
+    const nativeRequest = !options.reviewCandidate && input.nativeWorktree ? generationRequest(input, result.inputDigest, 'code_generate', `${STAGE_READING_INSTRUCTIONS} ${authorInstructions}\n任务:\n${JSON.stringify(generationBrief(input))}`, WORKTREE_GENERATION_SCHEMA) : undefined
     const material = nativeRequest && options.loadBuilder && await options.loadBuilder(input, nativeRequest)
     if (material) {
       cancelled()

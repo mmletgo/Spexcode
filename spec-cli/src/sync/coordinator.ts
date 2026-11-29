@@ -247,7 +247,7 @@ function behaviorGuidanceMatches(operation: SyncOperation, saved: Pick<Stage, 'g
 }
 type SavedElaboration = Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>
 type SavedGeneration = Omit<GenerationResult, 'candidateFiles'>
-type PartitionGenerationBudget = { minimumCalls: number; remainingCalls: number | null; implementationPlanningPartitions: string[]; requiredKeys: string[]; implementationRepairScope?: 'owner-v1' }
+type PartitionGenerationBudget = { minimumCalls: number; remainingCalls: number | null; implementationPlanningPartitions: string[]; requiredKeys: string[]; implementationRepairScope?: 'owner-v1'; specOnlyAuthorGuidance?: GenerationOptions['specOnlyAuthorGuidance'] }
 function stageSelectionMatches(store: SyncStore, operation: SyncOperation, saved: Stage, businessSelection?: FrozenBaselineSelection): boolean {
   if (!operation.baselineSelection) return true
   if (!saved.baselineSelectionRef || !saved.readSetDigest) return false
@@ -6372,24 +6372,26 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           }
         }
         const generationInput: GenerationInput = { ...(options.plan.agentWorkflow ? { nativeWorktree: true } : {}), ...(operation.recordUnverifiedCoverage ? { recordUnverifiedCoverage: true } : {}), root: operation.input.source.canonicalRoot, requestKey: `sync:${attempt.id}:generation`, snapshot: operation.input, composed: view.composed, manifest: view.manifest, files: view.files, contracts: accepted.contracts, elaboratedSpecs: elaboration.changes.map(change => ({ path: change.path, source: change.source })), readyIds: [...ready.contractIds, ...ready.flowIds].filter(id => !restoredResourceIds.includes(id)), blockedIds: [...blocked.contractIds, ...blocked.flowIds], retiredIds, ...(partitions ? { priorContext, retiredOwners: retiredIds.flatMap(id => { const item = retirementBefore.graph.items.get(id); return item ? [{ id, path: item.path }] : [] }) } : {}), intent: { nodeId: options.plan.intentNodeId, rawSource: (accepted.nodes.find(node => node.id === options.plan.intentNodeId) ?? retirementBefore.nodes.find(node => node.id === options.plan.intentNodeId))!.rawSource! }, facts: behaviorFacts, analysis, nodeChanges: elaboration.nodeChanges ?? nodeChanges, direction: decision && decision.decision.choice !== 'adopt_behavior' ? 'repair_to_intent' : preserveBusiness ? 'preserve_business' : analysis?.analysis.authorChanges?.length && !decision ? 'repair_to_intent' : analysis ? 'preserve_observed_behavior' : undefined, existingAcceptance: retirementBefore.contracts.flatMap(contract => contract.items.filter(item => item.kind === 'AC')), mandatoryTests: options.plan.mandatoryTests, verifications: options.plan.verifications.map(item => item.definition), repairContext: generationRepair, allowedScope: ready, policy: { version: options.plan.version, digest: operation.policyDigest }, timeoutMs: callTimeoutMs, signal, model, effort: 'high' as const }
-        let implementationRepair: GenerationOptions['implementationRepair']
+        const generationProjection: Pick<GenerationOptions, 'implementationRepair' | 'specOnlyAuthorGuidance'> = {}
         if (partitions && options.plan.version === 'sync-coordinator-v2') {
           const { requiredKeys, planningIds } = implementationGenerationDispatch(generationInput, partitions, options.plan.direction === 'code_to_spec')
           const dispatched = new Set(store.readAttempt(attempt.id).dispatchPlans.map(dispatch => dispatch.key))
           const frozenBudget = partitionCheckpoints.load<PartitionGenerationBudget>('partition-generation-budget')
           const sourceBudget = !frozenBudget && reviewContinuation
             ? stage<PartitionGenerationBudget>(store, reviewContinuation.operation, reviewContinuation.attempt, 'partition-generation-budget') : null
-          const projectImplementationRepair = frozenBudget || reviewContinuation
-            ? (frozenBudget ?? sourceBudget)?.implementationRepairScope === 'owner-v1'
-            : !requiredKeys.some(key => dispatched.has(key))
-          if (projectImplementationRepair && implementationDiagnostics.findings.length) implementationRepair = implementationDiagnostics
+          const originalBudget = frozenBudget ?? sourceBudget
+          const freshGeneration = !frozenBudget && !reviewContinuation && !requiredKeys.some(key => dispatched.has(key))
+          if ((freshGeneration || originalBudget?.implementationRepairScope === 'owner-v1') && implementationDiagnostics.findings.length) generationProjection.implementationRepair = implementationDiagnostics
+          if (freshGeneration && generationInput.nativeWorktree && options.plan.direction !== 'code_to_spec') generationProjection.specOnlyAuthorGuidance = 'spec-only-v1'
+          else if (originalBudget?.specOnlyAuthorGuidance) generationProjection.specOnlyAuthorGuidance = originalBudget.specOnlyAuthorGuidance
           const mustRetry = new Set(reviewContinuation?.failedReviewKeys.map(key => `${generationInput.requestKey}:final:${key.slice('partition:'.length, -':candidate-review'.length)}:code_review`))
           const minimumCalls = requiredKeys.filter(key => (!reviewContinuation || mustRetry.has(key)) && !dispatched.has(key)).length, remainingCalls = budget ? budget.maxCalls - store.readBudgetUsage(operation.id).callsUsed : null
           partitionCheckpoints.save('partition-generation-budget', { minimumCalls, remainingCalls, implementationPlanningPartitions: planningIds, requiredKeys,
-            ...(implementationRepair ? { implementationRepairScope: 'owner-v1' } : {}) } satisfies PartitionGenerationBudget)
+            ...(generationProjection.implementationRepair ? { implementationRepairScope: 'owner-v1' } : {}),
+            ...(generationProjection.specOnlyAuthorGuidance ? { specOnlyAuthorGuidance: generationProjection.specOnlyAuthorGuidance } : {}) } satisfies PartitionGenerationBudget)
           if (remainingCalls !== null && minimumCalls > remainingCalls && !findLockedCrossFreezeSource(store, operation, undefined, 'approved-expansion')) fail('partition_budget_insufficient', `最终分区及精确文件规划至少还需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原共享预算`, [writeEvidence(operation.input.source.commonDir, { minimumCalls, remainingCalls, requiredKeys })])
         }
-        const generationOptions: GenerationOptions = { runner, implementationRepair, protectedReadPaths: view.readPaths, ...(reviewContinuation ? { reviewCandidate: reviewContinuation.generation.candidate!, builderTraces: reviewContinuation.generation.traces.filter(trace => trace.purpose !== 'code_review'), inheritedBuilders: reviewContinuation.generation.inheritedBuilders } : {}), ...(partitions ? { implementationPolicy: { writePaths: options.plan.writePaths, sourcePaths: options.plan.sourcePaths ?? [] }, beforePartitionGeneration: async (paths: readonly string[], evidenceRef: BlobRef) => {
+        const generationOptions: GenerationOptions = { runner, ...generationProjection, protectedReadPaths: view.readPaths, ...(reviewContinuation ? { reviewCandidate: reviewContinuation.generation.candidate!, builderTraces: reviewContinuation.generation.traces.filter(trace => trace.purpose !== 'code_review'), inheritedBuilders: reviewContinuation.generation.inheritedBuilders } : {}), ...(partitions ? { implementationPolicy: { writePaths: options.plan.writePaths, sourcePaths: options.plan.sourcePaths ?? [] }, beforePartitionGeneration: async (paths: readonly string[], evidenceRef: BlobRef) => {
           if (paths.some(path => !within(path, options.plan.writePaths) || options.plan.mandatoryTests.some(test => overlap(path, test.testPath)))) fail('implementation_plan_scope', '明确实现文件计划越过冻结授权或独立oracle')
           const additions = paths.filter(path => !within(path, operation.scope.paths))
           if (additions.length) {
@@ -6431,7 +6433,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const source = reviewContinuation, writers = JSON.parse(readEvidence(operation.input.source.commonDir, source.generation.fileWriterPlanRef!).toString()) as FileWriterPlan
             const sourcePlan = { ...partitions, partitions: partitions.partitions.map(partition => { const paths = writers.writers.find(writer => writer.partitionId === partition.id)?.paths ?? []; return { ...partition, readPaths: unique([...partition.readPaths, ...paths]), writePaths: unique([...partition.writePaths, ...paths]) } }) }
             const currentInput = generationInput.nativeWorktree ? { ...generationInput, stageTree: generationStageTree(generationInput) } : generationInput
-            for (const local of implementationGenerationDispatch(currentInput, sourcePlan, false, implementationRepair).locals) {
+            for (const local of implementationGenerationDispatch(currentInput, sourcePlan, false, generationProjection).locals) {
               store.renewLease(fence!, leaseMs); await yieldToControl(); store.renewLease(fence!, leaseMs)
               const key = `partition:${local.partition.id}:generation`
               const builder = generationBuilderSource(store, source.operation, source.attempt, key, candidate, source.plan), prior = builder.result

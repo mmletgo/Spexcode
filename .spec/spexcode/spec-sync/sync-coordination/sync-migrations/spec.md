@@ -20,7 +20,7 @@ writer86 追加无 DDL 标记，保护按 [[cross-freeze-approval]] 的 Git 输�
 
 writer87 追加无 DDL 标记，保护 [[sync-coordinator]] 中整体候选形成前的正式重试来源。升级停稳并结算旧写入及原生资源，保存一致 writer86 SQLite online backup 和配套 enabled、Git、CAS。回滚结算新写入后恢复整套一致备份。
 
-writer88 追加无 DDL 标记，保护 [[sync-partition-execution]] 的 P2 待实现诊断 owner 投影。升级停稳并结算旧写入和资源，保存一致 writer87 SQLite online backup 和配套 enabled、Git、CAS。旧冻结 P2 预算与派发按原字节恢复。回滚先结算新写入，再恢复一致备份和原检查点。
+writer88 追加无 DDL 标记，保护 [[sync-partition-execution]] 的 P2 待实现诊断 owner 投影和仅有 Spec 写权的作者指导。两项指导在既有预算检查点独立冻结，其中一项缺席时沿该项旧协议恢复。升级停稳并结算旧写入和资源，保存一致 writer87 SQLite online backup 和配套 enabled、Git、CAS。旧冻结 P2 预算与派发按原字节恢复。回滚先结算新写入，再恢复一致备份和原检查点。
 
 writer84 追加无 DDL 标记，保护 [[sync-coordinator]] 从已结算正式重试祖先认证的跨冻结 P0 原作者证据。升级先停写并结算旧会话，保存一致 writer83 SQLite online backup 及配套 enabled 和 Git/CAS，沿原冻结检查点恢复。回滚先结算新版，再恢复升级前整套备份和原检查点。
 
