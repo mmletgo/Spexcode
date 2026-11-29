@@ -45,7 +45,7 @@ import type { CandidateReviewInheritance, GenerationFinding, GenerationInput, Ge
 import { captureStageDraft, overlayStageTree, readStageDraft, readStoppedPhysicalDraft, StageDraftCommitMissingError, stageWorktree, StoppedPhysicalDraftSidecarsError, StoppedPhysicalDraftStatusError, verifyStageResult, type StageDraftMaterialRequest, type StageWorktree } from './stage-worktree.js'
 import { createAttemptRunner, hasSettledGrokP0ExitFailure, hasSettledManagerReservationRejection, hasSettledNativeRpcFailure, hasSettledNativeTurnTransportFailure, matchesNativeDispatchModel, pinSyncNativeRequest } from './native-run.js'
 import type { NativeRunCheckpoint, NativeRunPlan, NativeRunRecord } from './native-run.js'
-import type { AdmitSyncInput, ApplyReceipt, BlobRef, CandidateRef, ComposedInputRef, FrozenBaselineSelection, InputSnapshot, P0ReviewChallenge, P1ReviewChallenge, SyncAttempt, SyncFailure, SyncOperation, SyncScope, SyncResourceRecord, VerificationResultBlob, WriteFence } from './operation-types.js'
+import type { AdmitSyncInput, ApplyReceipt, BlobRef, CandidateRef, ComposedInputRef, FrozenBaselineSelection, InputSnapshot, NativeSessionRef, P0ReviewChallenge, P1ReviewChallenge, SyncAttempt, SyncFailure, SyncOperation, SyncScope, SyncResourceRecord, VerificationResultBlob, WriteFence } from './operation-types.js'
 import { deliverVerifiedAttempt, planPrivateDelivery } from './private-delivery.js'
 import { assemblePublicationBase, verifyPublicationBase } from './publication-base.js'
 import { obligationPaths, ownedObligationPaths } from './prior-context.js'
@@ -1157,9 +1157,10 @@ function completedCandidateReviewSource(store: SyncStore, operation: SyncOperati
     const oldKey = `sync:${origin.id}:generation:final:${key.slice('partition:'.length, -':candidate-review'.length)}:code_review`
     const sourceInput = { ...input, requestKey: oldKey.slice(0, -':code_review'.length) }
     if (result.inheritedReview) {
-      if (!accepted || !aggregate?.p2SpecWritePaths || canonical(reviewPlanStage(store, operation, origin, 'candidate-partition-plan', undefined, readIndex)?.result) !== canonical(plan)) return null
-      const inherited = inheritedCandidateReview(store, operation, key, sourceInput, candidate, aggregate.p2SpecWritePaths,
-        aggregate.traces.filter(witness => witness.purpose !== 'code_review'), cache, result.inheritedReview)
+      const writePaths = aggregate?.p2SpecWritePaths ?? result.p2SpecWritePaths
+      if (!accepted || !writePaths || canonical(reviewPlanStage(store, operation, origin, 'candidate-partition-plan', undefined, readIndex)?.result) !== canonical(plan)) return null
+      const builders = origin.dispatchPlans.flatMap(dispatch => dispatch.purpose !== 'code_review' && dispatch.session ? [dispatch.session] : [])
+      const inherited = inheritedCandidateReview(store, operation, key, sourceInput, candidate, writePaths, builders, cache, result.inheritedReview)
       return inherited && canonical(inherited.result) === canonical(result) ? { ...source, attempt: origin, operation, request: inherited.request } : null
     }
     if (result.review.inputId !== operation.input.id || result.review.candidateDigest !== candidate.digest || trace.inputDigest !== result.inputDigest) return null
@@ -1206,7 +1207,7 @@ function completedCandidateReviewSource(store: SyncStore, operation: SyncOperati
 
 function inheritedCandidateReview(
   store: SyncStore, operation: SyncOperation, key: string, input: GenerationInput, candidate: CandidateRef,
-  specWritePaths: readonly string[], builders: readonly ElaborationTrace[], cache?: GenerationReadCache,
+  specWritePaths: readonly string[], builders: readonly NativeSessionRef[], cache?: GenerationReadCache,
   marker?: CandidateReviewInheritance,
 ): { result: SavedGeneration; request: ElaborationSessionRequest } | null {
   if (!input.nativeWorktree || input.priorContext?.length || input.reviewRepair || input.repairContext) return null
@@ -4843,6 +4844,14 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           if (signal.aborted) return null
           verifyCandidate(operation.input.source.commonDir, candidate, cache.trees)
           const currentAttempt = store.readAttempt(attempt!.id)
+          const carry = (marker?: CandidateReviewInheritance) => {
+            const inherited = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache, marker)
+            if (!inherited && marker) fail('accepted_review_binding', '跨冻结候选独审缺少等价任务或原候选、Git及Native批准原件')
+            if (!inherited) return null
+            partitionCheckpoints.save(`${key}:input`, freezeGenerationInput(input).inputEvidence)
+            partitionCheckpoints.save(key, inherited.result)
+            return inherited.result
+          }
           if (current?.inheritedReview) {
             const source = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache, current.inheritedReview)
             if (!source || canonical(source.result) !== canonical(current)) fail('accepted_review_binding', '跨冻结候选独审缺少等价任务或原候选、Git及Native批准原件')
@@ -4878,16 +4887,12 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const source = completedCandidateReviewSource(store, operation, prior, key, candidate, plan, expected, candidateHistoryCheckpoints, !!reviewContinuation, cache)
             if (reviewContinuation?.attempt.id === prior.id && saved.result.review && !source) fail('accepted_review_binding', '同候选续审的合法verdict原件不能按当前完整输入及Native身份认证')
             if (!source || source.result.traces.some(trace => builders.some(builder => builder.sessionId === trace.sessionId || builder.threadId === trace.threadId))) continue
+            if (source.result.inheritedReview) return carry(source.result.inheritedReview)
             saveStage(store, fence!, `${key}:provenance`, { fromOperationId: source.operation.id, fromAttemptId: source.attempt.id, resultRef: source.resultRef, inputRef: writeEvidence(operation.input.source.commonDir, freezeGenerationInput(expected).inputEvidence) })
             partitionCheckpoints.save(key, source.result)
             return source.result
           }
-          const inherited = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache)
-          if (inherited) {
-            partitionCheckpoints.save(`${key}:input`, freezeGenerationInput(input).inputEvidence)
-            partitionCheckpoints.save(key, inherited.result)
-          }
-          return inherited?.result ?? null
+          return carry()
         },
         loadCandidateReviewRepair: async (key, plan, input, candidate, cache) => {
           if (!reviewContinuation) return null

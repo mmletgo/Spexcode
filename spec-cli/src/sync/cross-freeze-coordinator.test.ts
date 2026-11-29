@@ -116,11 +116,11 @@ for (const scenario of scenarios) test(
     protocol = openProtocol(join(parent, 'sync.sqlite'))
     store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
   }
-  let plan: SyncCoordinatorPlan = {
+  let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
     version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths: ['src'], readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
     targets: [{ nodeId: 'export-contract', path: exportSpec }, { nodeId: 'import-contract', path: importSpec }],
-    facts: [], verifications: scopedOracle ? [{ definition: { id: 'VERIFY-IMPORT-ORACLE', command: `node --test ${importTest}`, cwd: '.', timeoutMs: 10_000 },
+    facts: [], verifications: scopedOracle ? [{ definition: { id: 'VERIFY-IMPORT-ORACLE', command: ['node', '--test', importTest], cwd: '.', timeoutMs: 10_000 },
       environment: { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64', memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } }] : [], mandatoryTests: [],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
   }
@@ -280,7 +280,7 @@ for (const scenario of scenarios) test(
   }
   if (sameCommitPolicy) {
     plan = scopedOracle ? { ...plan, mandatoryTests: [{ verificationId: 'VERIFY-IMPORT-ORACLE', testPath: importTest, testId: 'import-oracle' }] }
-      : { ...plan, partitionPolicy: { ...plan.partitionPolicy!, maxParallel: 2 } }
+      : { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
     options.plan = plan
   } else if (unchangedTree) {
     git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
