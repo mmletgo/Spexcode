@@ -1240,7 +1240,8 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   const reviewCache: GenerationReadCache = { trees: new Map(), textByRepository: new Map() }
   const preparedReviews = await mapSyncPartitions(reviews, 1, input.signal, async local => {
     const key = `partition:${local.id}:candidate-review`, saved = checkpoints.load<GenerationResult>(key)
-    const baseInput = { ...local.input, requestKey: `${input.requestKey}:final:${local.id}` }
+    const baseInput: GenerationInput = { ...local.input, requestKey: `${input.requestKey}:final:${local.id}`,
+      ...(retainedRepair?.source.version === 'candidate-semantic-repair-v2' ? { boundaryReviewGuidance: 'rejected-input-effects-v1' } : {}) }
     const repair = await checkpoints.loadCandidateReviewRepair?.(key, plan, baseInput, candidate, reviewCache)
     const reviewInput = repair ? { ...baseInput, reviewRepair: repair } : baseInput
     if (saved) {

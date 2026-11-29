@@ -2610,6 +2610,10 @@ for (const mode of ['叶独审拒绝', '根独审发现叶缺陷', '跨边独审
   assert.deepEqual(task.repairContext, { diagnostics: owners[0].repairContext.diagnostics })
   assert.doesNotMatch(calls[0].prompt, /旧独审要求保持原实现/)
   assert.deepEqual(calls.map(call => call.requestKey.split(':').slice(3).join(':')), ['partition:part-import:code_generate', 'final:part-export:code_review', 'final:part-import:code_review', `final:edge:${plan.dependencies[0].from}:${plan.dependencies[0].to}:code_review`])
+  assert.doesNotMatch(calls[0].prompt, /执行调用方定义的代码/)
+  for (const review of calls.slice(1)) {
+    assert.equal(/执行调用方定义的代码/.test(review.prompt), source.version === 'candidate-semantic-repair-v2')
+  }
   assert.notEqual(fixed.candidate!.digest, candidate.digest)
   assert.ok(fixed.partitionEvidence!.every(member => member.review.candidateDigest === fixed.candidate!.digest))
   const after = await runtimeSource(fixed.candidate!)
