@@ -46,6 +46,7 @@ import { captureStageDraft, overlayStageTree, readStageDraft, readStoppedPhysica
 import { createAttemptRunner, hasSettledGrokP0ExitFailure, hasSettledManagerReservationRejection, hasSettledNativeRpcFailure, hasSettledNativeTurnTransportFailure, matchesNativeDispatchModel, pinSyncNativeRequest } from './native-run.js'
 import type { NativeRunCheckpoint, NativeRunPlan, NativeRunRecord } from './native-run.js'
 import type { AdmitSyncInput, ApplyReceipt, BlobRef, CandidateRef, ComposedInputRef, FrozenBaselineSelection, InputSnapshot, NativeSessionRef, P0ReviewChallenge, P1ReviewChallenge, SyncAttempt, SyncFailure, SyncOperation, SyncScope, SyncResourceRecord, VerificationResultBlob, WriteFence } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import { deliverVerifiedAttempt, planPrivateDelivery } from './private-delivery.js'
 import { assemblePublicationBase, verifyPublicationBase } from './publication-base.js'
 import { obligationPaths, ownedObligationPaths } from './prior-context.js'
@@ -2413,7 +2414,7 @@ function authenticateCrossFreezeP0Author(
   return false
 }
 
-type HistoricalP1Comparison = { p0: CodeBehaviorEvidence; authorDigest: string; reviewDigest: string }
+type HistoricalP1Comparison = { p0?: CodeBehaviorEvidence; authorDigest: string; reviewDigest: string }
 type HistoricalElaborationAuthor = {
   old: SyncOperation; bound: SyncOperation; attempt: SyncAttempt; plan: SyncPartitionPlan
   result: SavedElaboration; resultRef: BlobRef; draft: ElaborationDraft; trace: ElaborationTrace; receipt: unknown
@@ -2424,7 +2425,7 @@ type HistoricalElaborationAuthor = {
 type IdenticalP1Author = ElaborationCrossFreezeAuthor & {
   proof: Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>
   approval: NonNullable<ElaborationCrossFreezeAuthor['approval']>
-  p0: CodeBehaviorEvidence
+  p0?: CodeBehaviorEvidence
   authorDigest: string
 }
 
@@ -2493,12 +2494,12 @@ function elaborationApprovalP0(store: SyncStore, operation: SyncOperation, attem
 
 function historicalP1ReviewDigest(
   store: SyncStore, owner: SyncOperation, attempt: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
-  reviewer: ElaborationTrace, p0: CodeBehaviorEvidence, draft: ElaborationDraft,
+  reviewer: ElaborationTrace, p0: CodeBehaviorEvidence | undefined, draft: ElaborationDraft,
 ): string | null {
   if (round.review?.verdict !== 'accept' || !result.candidateDigest
     || canonical(round.review) !== canonical({ ...(round.reviewOutput as object), inputDigest: result.inputDigest, candidateDigest: result.candidateDigest })
     || ELABORATION_BOUNDARIES.some(boundary => !round.review!.checkedBoundaries.includes(boundary))
-    || [...round.traces.slice(0, 1), ...p0.analysis.traces].some(trace => trace.sessionId === reviewer.sessionId || trace.threadId === reviewer.threadId)) return null
+    || [...round.traces.slice(0, 1), ...p0?.analysis.traces ?? []].some(trace => trace.sessionId === reviewer.sessionId || trace.threadId === reviewer.threadId)) return null
   const reviewed = store.listAttempts(owner.id).find(item => item.number <= attempt.number && item.dispatchPlans.some(dispatch =>
     dispatch.purpose === reviewer.purpose && canonical(dispatch.session) === canonical({ sessionId: reviewer.sessionId, threadId: reviewer.threadId, turnId: reviewer.turnId })))
   const reviewDispatch = reviewed?.dispatchPlans.find(dispatch => dispatch.session?.sessionId === reviewer.sessionId)
@@ -2536,11 +2537,13 @@ function identicalCrossFreezeP1Author(
   const { generation } = author
   const commonDir = operation.input.source.commonDir
   readStageDraft(commonDir, author.draft, author.draft)
-  const currentP0 = elaborationApprovalP0(store, operation, attempt, plan, binding)
-  const oldP0 = author.comparison?.p0 ?? elaborationApprovalP0(store, author.bound, author.attempt, author.plan, oldBinding)
-  if (!currentP0 || !oldP0 || behaviorApprovalCandidateDigest(currentP0.analysis) !== behaviorApprovalCandidateDigest(oldP0.analysis)
-    || currentP0.analysis.crossFreezeAuthor?.version !== 'code-behavior-identical-author-v1'
-    || currentP0.analysis.crossFreezeAuthor.oldOperationId !== author.old.id) return null
+  const currentP0 = binding.analysisRef ? elaborationApprovalP0(store, operation, attempt, plan, binding) ?? undefined : undefined
+  const oldP0 = oldBinding.analysisRef ? author.comparison?.p0 ?? elaborationApprovalP0(store, author.bound, author.attempt, author.plan, oldBinding) ?? undefined : undefined
+  if (binding.analysisRef || oldBinding.analysisRef) {
+    if (!currentP0 || !oldP0 || behaviorApprovalCandidateDigest(currentP0.analysis) !== behaviorApprovalCandidateDigest(oldP0.analysis)
+      || currentP0.analysis.crossFreezeAuthor?.version !== 'code-behavior-identical-author-v1'
+      || currentP0.analysis.crossFreezeAuthor.oldOperationId !== author.old.id) return null
+  }
   const authorDigest = elaborationApprovalRequestDigest(commonDir, authorRequest, result.inputDigest, operation.input, binding, currentP0, author.draft)
   const oldAuthorDigest = author.comparison?.authorDigest ?? elaborationApprovalRequestDigest(commonDir, generation.request!, old.inputDigest, author.old.input, oldBinding, oldP0, author.draft)
   const reviewDigest = author.comparison?.reviewDigest ?? historicalP1ReviewDigest(store, author.bound, author.attempt, old, round, reviewer, oldP0, author.draft)
@@ -3289,6 +3292,13 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
     if (inherited.length) {
       const source = reviewSource ?? { operation, attempt }, cache: GenerationReadCache = { textByRepository: new Map() }
       const checkpoints = readSyncCheckpointStageIndex(store, source.operation, source.attempt)
+      const budget = stage<{ requiredKeys: string[] }>(store, source.operation, source.attempt, 'partition-generation-budget', 'automatic', checkpoints)
+      const prefix = `sync:${source.attempt.id}:generation:final:`
+      const required = budget?.requiredKeys.filter(key => key.startsWith(prefix) && key.endsWith(':code_review'))
+        .map(key => key.slice(prefix.length, -':code_review'.length)) ?? []
+      const members = generated.partitionEvidence!
+      if (!required.length || new Set(required).size !== members.length || canonical([...required].sort()) !== canonical(members.map(member => member.partitionId).sort())
+        || canonical(members.flatMap(member => member.traces)) !== canonical(generated.traces.filter(trace => trace.purpose === 'code_review'))) fail('accepted_review_binding', 'V2 缺少当前已冻结的完整分区及依赖边独审清单')
       const builders = generated.traces.filter(trace => trace.purpose !== 'code_review')
       for (const member of inherited) {
         const key = `partition:${member.partitionId}:candidate-review`
@@ -3655,7 +3665,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (handoffParent && !reviewContinuation && !store.listAttempts(operation.id).some(prior => stage<SavedGeneration>(store, operation, prior, 'generation')?.candidate)) fail('review_handoff_binding', '显式交接未认证原候选的可续审分区，不能重做P0/P1')
       const runner = options.runner ? injectedRunner(store, fence, options.runner) : createAttemptRunner(store, fence, { retireSettledWorktrees: true, ...options.nativeExecution })
       if (options.plan.version === 'sync-coordinator-v2' && options.plan.agentWorkflow === 'native-worktree-v1'
-          && operation.origin === 'initial' && !operation.retryOf && !operation.requestBlob && operation.input.captureKind === 'commit'
+          && isCommittedApprovalOrigin(operation.origin) && !operation.retryOf && !operation.requestBlob && operation.input.captureKind === 'commit'
           && attempt.number === 1 && !attempt.dispatchPlans.length && !operation.crossFreezeBinding && !options.runner
           && operation.input.source.branch === frozenSyncCanonicalBranch(operation.input)) {
         const binding = lockCrossFreezeSource(store, operation, {

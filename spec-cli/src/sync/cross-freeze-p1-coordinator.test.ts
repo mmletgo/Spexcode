@@ -36,10 +36,12 @@ const stopAfterCandidateReview = 'fixture reached P2 whole after independent rev
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes', 'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-p2', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
+for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes', 'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
-  const candidateReview = mode === 'identical-visible-tree-p2'
+  const candidateReview = mode.startsWith('identical-visible-tree-p2')
+  const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
+  const specToCode = mode === 'identical-visible-tree-spec-to-code'
   const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview
   const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
   const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
@@ -129,7 +131,7 @@ contract-schema: sync-v1
     .filter(item => item.kind === 'VERIFY').map(({ id, command, cwd, timeoutMs }) => ({ definition: { id, command, cwd, timeoutMs }, environment })))
   const sourcePaths = retryImpactFormat ? [sourcePath, siblingSource] : [sourcePath]
   let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
-    version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
+    version: 'sync-coordinator-v2', direction: specToCode ? 'spec_to_code' : 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
     targets: targets.map(({ nodeId, path }) => ({ nodeId, path })),
     facts: targets.map(({ path, decision }) => ({ source: 'decision:' + decision, text: targetSources.get(path)! })), verifications, mandatoryTests: [],
@@ -299,6 +301,14 @@ contract-schema: sync-v1
         omittedBudgetHint = read(resultRef)
         return store.readAttempt(fence.attemptId)
       }
+      if (omitV2Edge && active.id !== old.id && stage === 'generation' && interruptAfter === stage) {
+        const original = read<GenerationResult>(resultRef), edge = original.partitionEvidence?.find(item => item.partitionId.startsWith('edge:'))
+        assert.ok(edge?.inheritedReview)
+        const filtered = { ...original, partitionEvidence: original.partitionEvidence!.filter(item => item !== edge), traces: original.traces.filter(trace => trace.sessionId !== edge.traces[0].sessionId) }
+        const replacement = writeEvidence(commonDir, filtered)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(filtered, replacement) })
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture resumes with a missing independently required edge')
+      }
       const saved = checkpoint(fence, ref)
       if (failAfterP0 && stage === 'analysis') throw new StructuredSessionError('unsupported', 'fixture stopped after P0 and before P1 dispatch')
       if (stage && stage === interruptAfter) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture exits after saving ' + stage)
@@ -313,7 +323,7 @@ contract-schema: sync-v1
   assert.equal(first.failure?.message, candidateReview ? stopAfterCandidateReview : stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
   assert.equal(first.operation.phase, 'failed')
   assert.deepEqual(calls.map(call => call.purpose), [
-    ...targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
+    ...specToCode ? [] : targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
     ...candidateReview ? ['code_review', 'code_review'] : [],
   ])
@@ -353,11 +363,23 @@ contract-schema: sync-v1
     assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
     assert.deepEqual(currentCalls(), [], '等价候选的实际局部与依赖边均不重派')
     assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+    assert.ok(!('mode' in active.budget))
     assert.ok(read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!).minimumCalls > active.budget.maxCalls)
     const carried = read<GenerationResult>(currentStages.get('generation')!)
     assert.ok(carried.reviewPassed && carried.candidateValidated)
     assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
     assert.equal(carried.candidate?.tree, previous.candidate?.tree)
+    if (omitV2Edge) {
+      assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.filter(member => !member.partitionId.startsWith('edge:')).map(member => member.partitionId))
+      interruptAfter = undefined
+      reopen()
+      const rejected = await runUntilP1()
+      assert.equal(rejected.failure?.code, 'accepted_review_binding')
+      assert.match(rejected.failure?.message ?? '', /完整分区及依赖边/)
+      assert.deepEqual(currentCalls(), [])
+      assert.equal(stages(store.listAttempts(active.id)[0]).has('export'), false)
+      return
+    }
     assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.map(member => member.partitionId))
     for (const member of carried.partitionEvidence!) {
       const original = oldEvidence.find(item => item.partitionId === member.partitionId)!

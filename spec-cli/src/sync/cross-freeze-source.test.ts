@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test'
 import { openProtocol } from '@spexcode/session-protocol'
 import { freezeCandidate } from './candidate.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
+import { lockCrossFreezeSource } from './cross-freeze-binding.js'
 import { selectCrossFreezeSource } from './cross-freeze-source.js'
 import { migrateSyncStore } from './migrations.js'
 import type { AdmitSyncInput, ClaimedAttempt, InputSnapshot, SyncOperation, SyncScope, VerificationResultBlob } from './operation-types.js'
@@ -142,6 +143,24 @@ test('discovers historical evidence when the global plan or entry raw changed, p
     assert.deepEqual(selected.provenance.changes.map(change => change.path), expectedPaths)
     assert.equal(selectCrossFreezeSource(f.store, operation, explicit), null)
   }
+})
+
+for (const origin of ['code', 'spec', 'combined'] as const) test(`admits formally observed ${origin} commits for stage equivalence`, async t => {
+  const f = await fixture(t), first = await f.snapshot()
+  const original = f.admit(first, `older-${origin}`, { origin })
+  const previous = f.start(original)
+  f.fail(previous)
+  const next = await f.next('Changed source content in a new canonical commit.\n')
+  const current = f.admit(next, `current-${origin}`, { origin }), { fence } = f.start(current)
+  const persistence = { load: () => f.store.readOperation(current.id).crossFreezeBinding?.ref ?? null, save: (ref: { sha256: string }) => f.store.lockCrossFreezeBinding(fence, ref) }
+  assert.equal(selectCrossFreezeSource(f.store, current), null)
+  const locked = lockCrossFreezeSource(f.store, current, persistence, { allowEquivalenceOnly: true })
+  assert.equal(locked.source?.operation.id, original.id)
+  assert.equal(locked.source?.attempts[0].id, previous.attempt.id)
+  assert.equal(locked.source?.legacyImpactEligible, false)
+  assert.deepEqual(locked.source?.provenance.changes.map(change => change.path), ['shared.txt'])
+  assert.equal(locked.binding?.kind === 'selected' && locked.binding.equivalenceOnly, true)
+  assert.deepEqual(lockCrossFreezeSource(f.store, current, persistence, { allowEquivalenceOnly: true }), locked)
 })
 
 test('rejects a different frozen policy, changed raw request, dirty old freeze and non-initial current request', async t => {

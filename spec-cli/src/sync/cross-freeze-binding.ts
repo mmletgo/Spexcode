@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { selectCrossFreezeSource, type CrossFreezeSource } from './cross-freeze-source.js'
 import type { BlobRef, SyncOperation } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import { identifyWorktree, readEvidence, sourceGit, writeEvidence } from './snapshot.js'
 import { frozenSyncCanonicalBranch } from './settings.js'
 import type { SyncStore } from './store.js'
@@ -125,7 +126,8 @@ export function lockCrossFreezeSource(store: SyncStore, operation: SyncOperation
   try { current = store.readOperation(operation.id) }
   catch (cause) { return invalid('binding_current_mismatch', saved, cause) }
   const canonicalBranch = frozenSyncCanonicalBranch(current.input)
-  if (options.canonicalBranch !== undefined && options.canonicalBranch !== canonicalBranch || current.origin !== 'initial' || current.retryOf || current.requestBlob || current.input.captureKind !== 'commit'
+  if (options.canonicalBranch !== undefined && options.canonicalBranch !== canonicalBranch
+    || !(options.allowEquivalenceOnly ? isCommittedApprovalOrigin(current.origin) : current.origin === 'initial') || current.retryOf || current.requestBlob || current.input.captureKind !== 'commit'
     || current.input.source.branch !== canonicalBranch || current.policyDigest !== operation.policyDigest
     || !isDeepStrictEqual(current.input, operation.input) || options.oldOperationId === '')
     return invalid('binding_current_mismatch', saved)

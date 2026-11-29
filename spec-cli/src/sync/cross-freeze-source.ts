@@ -5,6 +5,7 @@ import type { SyncCoordinatorPlan } from './coordinator-types.js'
 import { deriveCrossFreezeProvenance, type CrossFreezeProvenance } from './cross-freeze-provenance.js'
 import { isSyncSpecPath } from './frozen-contracts.js'
 import type { SyncAttempt, SyncOperation } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import { readEvidence, readObject, verifySnapshot, withReadonlySnapshotQuery } from './snapshot.js'
 import { SyncStoreError, type SyncStore } from './store.js'
 import { frozenSyncCanonicalBranch } from './settings.js'
@@ -30,7 +31,7 @@ const DELIVERED_PHASES = ['workspace_synced', 'awaiting_landing', 'canonical_syn
 function originalsMatch(store: SyncStore, operation: SyncOperation): boolean {
   const receipt = store.findIngressReceipt(operation.ingressKey)
   return !!receipt && receipt.operationId === operation.id && receipt.payloadDigest === operation.payloadDigest
-    && receipt.origin === 'initial' && !receipt.requestBlob && isDeepStrictEqual(receipt.input, operation.input)
+    && receipt.origin === operation.origin && !receipt.requestBlob && isDeepStrictEqual(receipt.input, operation.input)
     && receipt.recordUnverifiedCoverage === operation.recordUnverifiedCoverage
 }
 
@@ -94,16 +95,16 @@ export function selectCrossFreezeSource(store: SyncStore, operation: SyncOperati
     const current = store.readOperation(operation.id), { oldOperationId, expectedAttemptIds, expectedProvenanceDigest, allowEquivalenceOnly } = options
     const canonicalBranch = frozenSyncCanonicalBranch(current.input)
     if (options.canonicalBranch !== undefined && options.canonicalBranch !== canonicalBranch || !isDeepStrictEqual(current.input, operation.input) || current.policyDigest !== operation.policyDigest
-      || current.origin !== 'initial' || current.retryOf || current.requestBlob || current.input.captureKind !== 'commit'
+      || !(allowEquivalenceOnly ? isCommittedApprovalOrigin(current.origin) : current.origin === 'initial') || current.retryOf || current.requestBlob || current.input.captureKind !== 'commit'
       || current.input.source.branch !== canonicalBranch
       || !current.planBlob || current.planBlob.sha256 !== current.policyDigest || !originalsMatch(store, current)
       || !oldOperationId && (expectedAttemptIds || expectedProvenanceDigest)) return null
     const plan = JSON.parse(readEvidence(current.input.source.commonDir, current.planBlob).toString('utf8')) as SyncCoordinatorPlan
     for (const old of earlierOperations(store, current, oldOperationId)) {
-      if (old.origin !== 'initial' || old.requestBlob || !old.planBlob || old.planBlob.sha256 !== old.policyDigest
+      if (old.origin !== current.origin || old.origin !== 'initial' && old.input.captureKind !== 'commit' || old.requestBlob || !old.planBlob || old.planBlob.sha256 !== old.policyDigest
         || !isDeepStrictEqual(old.input.source, current.input.source)
         || !originalsMatch(store, old) || frozenSyncCanonicalBranch(old.input) !== canonicalBranch) continue
-      const impactBasisMatches = old.input.headCommit !== current.input.headCommit && old.policyDigest === current.policyDigest
+      const impactBasisMatches = current.origin === 'initial' && old.input.headCommit !== current.input.headCommit && old.policyDigest === current.policyDigest
         && old.recordUnverifiedCoverage === current.recordUnverifiedCoverage
       if (!allowEquivalenceOnly && !impactBasisMatches) continue
       const attempts = settledAttempts(store, old)

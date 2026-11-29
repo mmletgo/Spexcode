@@ -43,10 +43,11 @@ export function elaborationApprovalCandidateDigest({ inputDigest: _inputDigest, 
 
 export function elaborationApprovalRequestDigest(
   commonDir: string, request: ElaborationApprovalRequest, inputDigest: string, history: NonNullable<ElaborationInput['historyInput']>,
-  partitionBinding: ElaborationPartitionBinding, analysis: CodeBehaviorEvidence, draft: Pick<StageDraftBinding, 'path' | 'ownerDigest' | 'schemaDigest'>,
+  partitionBinding: ElaborationPartitionBinding, analysis: CodeBehaviorEvidence | undefined, draft: Pick<StageDraftBinding, 'path' | 'ownerDigest' | 'schemaDigest'>,
 ): string | null {
   const { worktree } = request
-  if (!worktree || !partitionBinding.analysisRef || analysis.ref.sha256 !== digest(analysis.analysis) || !analysis.analysis.reviewPassed
+  if (!worktree || Boolean(partitionBinding.analysisRef) !== Boolean(analysis)
+    || analysis && (analysis.ref.sha256 !== digest(analysis.analysis) || !analysis.analysis.reviewPassed)
     || request.inputDigest !== digest({ inputDigest, purpose: request.purpose, prompt: request.prompt, schema: request.schema, worktree })) return null
   const commit = objectGit(commonDir, ['rev-list', '--parents', '-n', '1', worktree.baseCommit]).toString().trim()
   if (commit !== `${worktree.baseCommit} ${history.headCommit}`
@@ -57,16 +58,20 @@ export function elaborationApprovalRequestDigest(
   const [taskText, ...instructions] = taskAndInstructions.split('\n')
   type Task = { analysis?: { ref: CodeBehaviorEvidence['ref']; path: string; sha256: string }; partitionBinding?: ElaborationPartitionBinding; authorizedChanges?: AuthorizedContractChange[] }
   const task = JSON.parse(taskText) as Task
-  const analysisBytes = JSON.stringify(analysis.analysis, null, 2)
-  const sha256 = contentHash(analysisBytes), analysisPath = analysisAttachmentPath(sha256)
-  if (!task.partitionBinding || !task.analysis || digest(task.partitionBinding) !== digest(partitionBinding)
-    || digest(task.analysis) !== digest({ ref: analysis.ref, path: analysisPath, sha256 })) return null
+  const analysisBytes = analysis ? JSON.stringify(analysis.analysis, null, 2) : undefined
+  const sha256 = analysisBytes === undefined ? undefined : contentHash(analysisBytes)
+  const analysisPath = sha256 && analysisAttachmentPath(sha256)
+  const attachment = analysis && { ref: analysis.ref, path: analysisPath, sha256 }
+  if (!task.partitionBinding || digest(task.partitionBinding) !== digest(partitionBinding)
+    || JSON.stringify(task.analysis) !== JSON.stringify(attachment)) return null
   const normalizeAuthorization = (changes?: readonly AuthorizedContractChange[]) => changes?.map(change =>
-    'analysisRef' in change && change.analysisRef?.sha256 === analysis.ref.sha256 ? { ...change, analysisRef: 'local-analysis' } : change)
+    analysis && 'analysisRef' in change && change.analysisRef?.sha256 === analysis.ref.sha256 ? { ...change, analysisRef: 'local-analysis' } : change)
   const { analysisRef: _wholeRef, planDigest: _wholePlan, ...partition } = partitionBinding
   const entries = readTree(commonDir, worktree.tree)
-  const analysisEntry = entries.find(entry => entry.path === analysisPath)
-  if (analysisEntry?.mode !== '100644' || !readObject(commonDir, analysisEntry.oid).equals(Buffer.from(analysisBytes))) return null
+  if (analysisBytes !== undefined) {
+    const analysisEntry = entries.find(entry => entry.path === analysisPath)
+    if (analysisEntry?.mode !== '100644' || !readObject(commonDir, analysisEntry.oid).equals(Buffer.from(analysisBytes))) return null
+  }
   const editorPath = stageDraftEditorPath(draft)
   const editorEntry = worktree.mode === 'edit' ? entries.find(entry => entry.path === editorPath) : undefined
   let editor: unknown
@@ -79,7 +84,7 @@ export function elaborationApprovalRequestDigest(
       parentInterfaceReview: _parentInterfaceReview, ...values } = saved.input
     if (saved.version !== 'incremental-elaboration-draft-v1' || saved.inputDigest !== inputDigest
       || digest(saved.binding) !== digest({ ownerDigest: draft.ownerDigest, sourceInputId: history.id, schemaDigest: draft.schemaDigest, path: draft.path })
-      || digest(inputPartition) !== digest(partitionBinding) || digest(inputAnalysis) !== digest(analysis) || base !== history.headCommit
+      || digest(inputPartition) !== digest(partitionBinding) || JSON.stringify(inputAnalysis) !== JSON.stringify(analysis) || base !== history.headCommit
       || !historyInput || digest(historyInput) !== digest(history) || !execution
       || digest(execution) !== digest({ root: saved.input.root, base, worktree: inputTree }) || request.requestKey !== `${requestKey}:0:elaboration_generate` || !inputTree
       || objectGit(commonDir, ['rev-parse', `${inputTree.baseCommit}^{tree}`]).toString().trim() !== inputTree.tree) return null
@@ -93,7 +98,7 @@ export function elaborationApprovalRequestDigest(
       inheritedAuthoredParentScope: inheritedAuthoredParentScope?.map(normalizeParent) }
     prefix = prefix.replace(/(草稿由程序写入。运行 [^\n]+) inspect /, (_, command: string) => `${command.replace(`'${worktree.baseCommit}'`, "'SEED_COMMIT'")} inspect `)
   }
-  taskAndInstructions = [JSON.stringify({ ...task, partitionBinding: partition, analysis: behaviorApprovalCandidateDigest(analysis.analysis),
+  taskAndInstructions = [JSON.stringify({ ...task, partitionBinding: partition, analysis: analysis && behaviorApprovalCandidateDigest(analysis.analysis),
     authorizedChanges: normalizeAuthorization(task.authorizedChanges) }), ...instructions].join('\n')
   const objects = entries.filter(entry => entry.path !== analysisPath && entry.path !== editorEntry?.path).map(({ path, oid, mode }) => ({ path, oid, mode }))
   return digest({ purpose: request.purpose, mode: worktree.mode, schema: request.schema, prompt: [prefix, taskAndInstructions], editor, objects })
@@ -1400,12 +1405,12 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
             && settledReview.prompt.includes(p1ReviewDiagnosticMarker(operatorDiagnostic.ref)) ? settledReview.prompt : undefined
           const prompt = originalOperatorPrompt ?? `${reviewRepairInstructions}\n${reviewPrompt}`
           const originalApproval = index === 0 && round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' && crossFreezeAuthor?.approval
-          const reviewRequest = originalApproval && !settledReview && input.analysis && input.partitionBinding && input.historyInput
+          const reviewRequest = originalApproval && !settledReview && input.partitionBinding && input.historyInput
             ? prepareRequest('elaboration_review', prompt, ELABORATION_REVIEW_SCHEMA, index, round.candidate) : undefined
           const inherited = reviewRequest && originalApproval
             && originalApproval.candidate === elaborationApprovalCandidateDigest(round.candidate)
             && originalApproval.reviewDigest === elaborationApprovalRequestDigest(input.historyInput!.source.commonDir, reviewRequest,
-              inputDigest, input.historyInput!, input.partitionBinding!, input.analysis!, draftBinding)
+              inputDigest, input.historyInput!, input.partitionBinding!, input.analysis, draftBinding)
             && originalApproval.trace.sessionId !== round.traces[0].sessionId && originalApproval.trace.threadId !== round.traces[0].threadId
             && !input.analysis?.analysis.traces.some(trace => trace.sessionId === originalApproval.trace.sessionId || trace.threadId === originalApproval.trace.threadId)
             ? originalApproval : undefined

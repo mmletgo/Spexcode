@@ -18,6 +18,7 @@ import { controlledDecisionIdentity, readControlledChanges, readControlledDecisi
 import { isSyncSpecPath, readFrozenContracts } from './frozen-contracts.js'
 import { ownerNodesForPath } from './governance-owners.js'
 import type { BlobRef, BaselinePair, ComposedInputRef, FrozenBaselineSelection, InputSnapshot } from './operation-types.js'
+import { isCommittedApprovalOrigin } from './operation-types.js'
 import { canonicalSnapshotSource, contentHash, objectGit, readEvidence, readObject, readObjectBatch, readTree, validateRepositoryPath, verifySnapshot, writeEvidence, writeTree } from './snapshot.js'
 import type { TreeEntry, TreeReadCache } from './snapshot.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
@@ -703,7 +704,7 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
     if (continuation.version !== input.draftProtocol || continuation.inputDigest !== inputDigest) throw new Error('P0草稿续修完整输入绑定不匹配')
   }
   const savedCrossFreezeAuthor = continuation?.crossFreezeAuthor
-  const canLoadCrossFreezeAuthor = input.origin === 'initial' && input.contextTransport === 'git-json-v6' && input.partition
+  const canLoadCrossFreezeAuthor = isCommittedApprovalOrigin(input.origin) && input.contextTransport === 'git-json-v6' && input.partition
     && (savedCrossFreezeAuthor || !input.operatorReviewDiagnostic) && !input.postGateReview?.length && !input.decision
     && !continuation?.readyAnalysis && !continuation?.drafts.code_behavior_analyze && !continuation?.errors?.code_behavior_analyze
     && (savedCrossFreezeAuthor || !continuation?.drafts.code_behavior_review && !continuation?.reviewResult && !continuation?.errors?.code_behavior_review)
