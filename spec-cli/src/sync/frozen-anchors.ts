@@ -47,16 +47,25 @@ export async function findWholeFileSourcePaths(files: ReadonlyMap<string, string
 }
 
 /** P0 作者事实必须绑定冻结文件中的唯一非类型声明。 */
-export async function invalidFrozenFactAnchors(sources: readonly string[], files: ReadonlyMap<string, string>): Promise<string[]> {
+export async function diagnoseFrozenFactAnchors(sources: readonly string[], files: ReadonlyMap<string, string>): Promise<{ source: string; message: string }[]> {
   const entries = sources.map(source => ({ source, ...parseCodeEntry(source.slice('code:'.length)) }))
   const extract = frozenFileExtraction(files, entries.map(entry => entry.path), extractors(''))
-  const invalid: string[] = []
+  const issues: { source: string; message: string }[] = []
   for (const { source, path, anchor } of entries) {
     const parsed = await extract(path)
-    const match = 'units' in parsed && anchor !== null ? resolveSelectors(parsed.units, [anchor])[0] : null
-    if (!match || !('ok' in match) || match.ok.typeOnly) invalid.push(source)
+    if ('code' in parsed) {
+      const message = parsed.code === 'anchor-language-unsupported'
+        ? `冻结事实 ${source} 的文件语言没有可信锚点解析器。不要更换符号重试；有能证明同一事实的受支持代码符号时引用它，否则仅在变更证据中引用该文件并交独审核实。`
+        : `冻结事实 ${source}：${parsed.message}`
+      issues.push({ source, message })
+      continue
+    }
+    const match = anchor === null ? null : resolveSelectors(parsed.units, [anchor])[0]
+    if (!match || !('ok' in match) || match.ok.typeOnly) {
+      issues.push({ source, message: `冻结源码没有唯一可用的事实符号：${source}` })
+    }
   }
-  return invalid
+  return issues
 }
 
 /** 只解析冻结文本；使用工具自身的语言注册表，不加载候选工作区的可执行依赖。 */
