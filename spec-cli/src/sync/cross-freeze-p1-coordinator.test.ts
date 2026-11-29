@@ -535,6 +535,17 @@ contract-schema: sync-v1
       assert.deepEqual(proposal.inheritedPlan?.bindingRef, binding)
       assert.deepEqual(read<GenerationResult>(carried.inheritedBuilders![0].resultRef).inheritedBuilder?.bindingRef, binding)
       assert.deepEqual(carried.partitionEvidence!.map(member => member.inheritedReview?.bindingRef), [binding])
+      if (formalP2RetryCalls === 1) {
+        protocol.withTransaction(tx => tx.exec("UPDATE sync_operations SET record_json=json_remove(record_json,'$.contractScopeExpansions') WHERE id=?", active.id))
+        interruptAfter = undefined
+        reopen()
+        const rejected = await runUntilP1()
+        assert.equal(rejected.failure?.code, 'cross_freeze_p1_approval_binding', JSON.stringify(rejected.failure))
+        assert.deepEqual(currentCalls(), [])
+        assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
+        assert.deepEqual({ operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }, oldBefore)
+        return
+      }
     }
     const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === (plannedBuilder ? 'implementation_plan' : 'code_generate'))!.sessionId
       : oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
