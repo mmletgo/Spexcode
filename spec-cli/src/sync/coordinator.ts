@@ -299,6 +299,7 @@ function reuseBehaviorDependentStages(store: SyncStore, operation: SyncOperation
     && stage<CodeBehaviorAnalysis>(store, operation, attempt, 'analysis', 'automatic', checkpoints) !== null
 }
 type ReadonlyRepairProvenance = {
+  fromOperationId?: string
   fromAttemptId: string
   resultRef: BlobRef
   generationRef: BlobRef
@@ -4193,13 +4194,18 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           return { source: text, ...(owner.id !== operation.id && !rejectedGeneration ? { sourceKind: 'native_output' as const } : {}), errors: [...round.findings, ...(rejectedReview ? [{ code: 'elaboration_review_rejected_output', message: JSON.stringify({ ...rejectedReview, role: 'review_format_diagnostic' }) }] : []), ...round.review?.findings.map(({ code, message, evidence, decision }) => ({ code, message: `${message}; ${evidence}; ${decision}` })) ?? [], ...source.result.failure ? [{ code: source.result.failure.code, message: source.result.failure.message }] : []] }
         }
         if (binding && request && !existingDraft && sealRepairSource) {
-          const source = await sealRepairSource, local = source?.locals.get(binding.partitionId), round = local?.result.rounds.at(-1)
+          const source = await sealRepairSource, local = source?.locals.get(binding.partitionId), round = local?.result.rounds.at(-1), draft = round?.draft
           const current = store.readAttempt(attempt!.id)
-          const provenance = stage<{ fromAttemptId: string; resultRef: BlobRef; generationRef: BlobRef }>(store, operation, current, `${key}:readonly-repair-provenance`)
-          if (source && local && source.owners.has(binding.partitionId) && round?.review?.verdict === 'repair' && round.draft
-            && provenance?.fromAttemptId === source.attempt.id && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
+          const provenance = stage<ReadonlyRepairProvenance>(store, operation, current, `${key}:readonly-repair-provenance`)
+          if (source && local && round && draft && source.owners.has(binding.partitionId)
+            && draft.schemaDigest === request.binding.schemaDigest && draft.ownerDigest === request.binding.ownerDigest && draft.path === request.binding.path
+            && provenance?.fromAttemptId === source.attempt.id && (provenance.fromOperationId ?? operation.id) === source.attempt.operationId
+            && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
+            const owner = source.attempt.operationId === operation.id ? operation : store.readOperation(source.attempt.operationId)
+            if (!elaborationDraftGenerationSource(store, owner, source.attempt, key, local, round, sources, historyCheckpoints))
+              fail('partition_final_seal_binding', '全局seal返修缺少该局部Git草稿的实际生成来源')
             assertMaterialFence()
-            return { source: readStageDraft(commonDir, round.draft, request.binding), errors: round.draft.errors, sourceKind: 'git_draft' }
+            return { source: readStageDraft(commonDir, draft, request.binding), errors: draft.errors, sourceKind: 'git_draft' }
           }
         }
         return null
