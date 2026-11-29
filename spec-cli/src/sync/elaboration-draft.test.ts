@@ -1600,7 +1600,7 @@ test('Native P1无analysis时不宣称已有受审分类', async t => {
   }
 })
 
-async function sealFixture(t: test.TestContext, sharedVerification = false, redundantGeneratedAcceptance = false) {
+async function sealFixture(t: test.TestContext, sharedVerification = false, generatedAcceptance?: 'redundant' | 'assertion') {
   const f = await fixture(t), peerPath = '.spec/export/peer-contract/spec.md'
   const original = f.input.targets[0].source!, peer = original.replaceAll('export-job', 'peer-job').replaceAll('export-contract', 'peer-contract').replaceAll('EXPORT', 'PEER').replaceAll('tests/export.test.mjs', 'tests/peer.test.mjs')
   const sources = new Map([[path, original], [peerPath, sharedVerification ? peer.replaceAll('VERIFY-PEER-01', 'VERIFY-EXPORT-01').replace('["node","--test","tests/peer.test.mjs"]', '["node","--test","tests/export.test.mjs"]') : peer]])
@@ -1620,7 +1620,12 @@ async function sealFixture(t: test.TestContext, sharedVerification = false, redu
   const save: PartitionCheckpoints['save'] = (key, value) => { const ref = writeEvidence(f.commonDir, value); saved.set(key, structuredClone(value) as ElaborationResult); refs.set(key, ref); return ref }
   const candidateSource = (specPath: string) => {
     const source = sources.get(specPath)!.replaceAll(specPath === path ? 'FLOW-EXPORT-01' : 'FLOW-PEER-01', 'FLOW-SHARED-01')
-    return redundantGeneratedAcceptance && specPath === peerPath ? source.replace('\n\n### VERIFY', `\n${[1, 2].map(index => `| AC-PEER-NEW-0${index} | REQ-PEER-01,FLOW-SHARED-01 | 当前合法请求 | 完成原流程 | 原义务全部完成 | tests/peer.test.mjs#AC-PEER-01 | VERIFY-PEER-01 | derived:REQ-PEER-01 | REQ-PEER-01,FLOW-SHARED-01 |`).join('\n')}\n\n### VERIFY`) : source
+    if (generatedAcceptance === 'assertion') {
+      const owner = specPath === path ? 'EXPORT' : 'PEER'
+      const test = owner.toLowerCase()
+      return source.replace('\n\n### VERIFY', `\n| AC-SHARED-NEW-01 | REQ-${owner}-01,FLOW-SHARED-01 | 当前合法请求 | 完成原流程 | 必须符合「FLOW-SHARED-01」，保留外部键 key_FLOW-SHARED-01_suffix | tests/${test}.test.mjs#AC-${owner}-01 | VERIFY-${owner}-01 | derived:REQ-${owner}-01 | REQ-${owner}-01,FLOW-SHARED-01 |\n\n### VERIFY`)
+    }
+    return generatedAcceptance === 'redundant' && specPath === peerPath ? source.replace('\n\n### VERIFY', `\n${[1, 2].map(index => `| AC-PEER-NEW-0${index} | REQ-PEER-01,FLOW-SHARED-01 | 当前合法请求 | 完成原流程 | 原义务全部完成 | tests/peer.test.mjs#AC-PEER-01 | VERIFY-PEER-01 | derived:REQ-PEER-01 | REQ-PEER-01,FLOW-SHARED-01 |`).join('\n')}\n\n### VERIFY`) : source
   }
   const initial = await elaborateSyncPartitions(input, plan, 1, { load: () => null, save }, f.run(request => JSON.stringify(draftRows(candidateSource(request.prompt.includes('"nodeId":"peer-contract"') ? peerPath : path)))))
   assert.equal(initial.failure?.code, 'partition_final_seal_failed', JSON.stringify({ failure: initial.failure, locals: [...saved].map(([key, value]) => ({ key, failure: value.failure, findings: value.rounds?.flatMap(round => round.findings) })) }))
@@ -1632,6 +1637,7 @@ async function sealFixture(t: test.TestContext, sharedVerification = false, redu
     loadPartitionSealRepair: async name => name === key ? { prior, repair } : null,
   }
   const repaired = candidateSource(peerPath).replaceAll('FLOW-SHARED-01', 'FLOW-PEER-REPAIRED-01')
+    .replace('key_FLOW-PEER-REPAIRED-01_suffix', 'key_FLOW-SHARED-01_suffix').replace('AC-SHARED-NEW-01', 'AC-PEER-REPAIRED-01')
   return { ...f, input, plan, initial, prior, repair, checkpoints, saved, peerPath, sources, repaired, key }
 }
 
@@ -1751,7 +1757,7 @@ test('全局返修保留已证明的共享VERIFY归属投影，正常新FLOW更�
 
 
 test('临时ID更名须保留每一本区typed引用，不能借新生成冗余AC覆盖删除其中引用', async t => {
-  const f = await sealFixture(t, false, true), output = draftRows(f.repaired), originalSaved = structuredClone([...f.saved])
+  const f = await sealFixture(t, false, 'redundant'), output = draftRows(f.repaired), originalSaved = structuredClone([...f.saved])
   const accepted = await elaborateSyncPartitions({ ...f.input, requestKey: 'preserve-generated-acceptance-reference' }, f.plan, 1, f.checkpoints, f.run(() => JSON.stringify(output)))
   assert.equal(accepted.status, 'complete')
   f.saved.clear(); for (const [key, value] of originalSaved) f.saved.set(key, structuredClone(value))
@@ -1762,6 +1768,37 @@ test('临时ID更名须保留每一本区typed引用，不能借新生成冗余A
   assert.equal(rejected.reviewPassed, false, '另一AC仍覆盖FLOW不能替代原本区引用边的保留')
   assert.ok(rejected.rounds.some(round => round.findings.some(issue => issue.code === 'readonly_repair_id_removed' && issue.itemId === 'AC-PEER-NEW-01')))
   assert.deepEqual(f.requests.slice(calls).map(request => request.purpose), ['elaboration_generate'])
+})
+
+test('新提议重复AC更名时，断言可同步替换同owner已更名的完整covers ID', async t => {
+  const f = await sealFixture(t, false, 'assertion'), originalSaved = structuredClone([...f.saved])
+  const calls = f.requests.length
+  const output = draftRows(f.repaired)
+  const native = f.run(() => JSON.stringify(output))
+  const result = await elaborateSyncPartitions(f.input, f.plan, 1, f.checkpoints, async request => {
+    if (request.purpose === 'elaboration_review') {
+      const projected = readTree(f.commonDir, request.worktree!.tree).find(entry => entry.path.startsWith('.spex-sync-diagnostics/') && entry.path.endsWith(f.peerPath))!
+      const source = readObject(f.commonDir, projected.oid).toString('utf8')
+      assert.match(source, /必须符合「FLOW-PEER-REPAIRED-01」，保留外部键 key_FLOW-SHARED-01_suffix/)
+    }
+    return native(request)
+  })
+  assert.equal(result.status, 'complete', JSON.stringify(result.rounds.flatMap(round => round.findings)))
+  assert.deepEqual(f.requests.slice(calls).map(request => request.purpose), ['elaboration_generate', 'elaboration_review'])
+  assert.equal(result.partitionSeal?.passed, true)
+  for (const mutation of ['更改文字', '更改嵌入的ID', '保留过时引用', '更改测试绑定']) await t.test(mutation, async () => {
+    f.saved.clear(); for (const [key, value] of originalSaved) f.saved.set(key, structuredClone(value))
+    const candidate = structuredClone(output), row = candidate.changes[0].tables.AC.find(row => row.id === 'AC-PEER-REPAIRED-01')!
+    if (mutation === '更改文字') row.assertion = String(row.assertion).replace('必须符合', '可以不符合')
+    if (mutation === '更改嵌入的ID') row.assertion = String(row.assertion).replace('key_FLOW-SHARED-01_suffix', 'key_FLOW-PEER-REPAIRED-01_suffix')
+    if (mutation === '保留过时引用') row.assertion = String(row.assertion).replace('「FLOW-PEER-REPAIRED-01」', '「FLOW-SHARED-01」')
+    if (mutation === '更改测试绑定') row.test = 'tests/peer.test.mjs#AC-PEER-02'
+    const callsBefore = f.requests.length
+    const rejected = await elaborateSyncPartitions({ ...f.input, requestKey: mutation }, f.plan, 1, f.checkpoints, f.run(() => JSON.stringify(candidate)))
+    assert.equal(rejected.reviewPassed, false)
+    assert.ok(rejected.rounds.some(round => round.findings.some(issue => issue.code === 'readonly_repair_id_removed' && issue.itemId === 'AC-SHARED-NEW-01')))
+    assert.deepEqual(f.requests.slice(callsBefore).map(request => request.purpose), ['elaboration_generate'])
+  })
 })
 
 

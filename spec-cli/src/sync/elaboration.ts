@@ -384,7 +384,7 @@ export function elaborationGapRepairContext(input: ElaborationInput) {
 }
 
 /** 使用唯一列定义和typed引用比较临时项；测试/代码来源亦保留，不能借更名删义务。 */
-function repairItemColumns(item: ContractItem, renames: ReadonlyMap<string, string>, omitReferences = false): unknown {
+function repairItemColumns(item: ContractItem, renames: ReadonlyMap<string, string>, omitReferences = false, assertionRenames?: ReadonlyMap<string, string>): unknown {
   const references = new Set(contractReferences(item).map(reference => reference.field))
   return Object.fromEntries(CONTRACT_COLUMNS[item.kind].map(column => {
     const key = column === 'depends-on' ? 'dependsOn' : column === 'timeout-ms' ? 'timeoutMs' : column === 'kind' ? 'gapKind' : column
@@ -394,6 +394,8 @@ function repairItemColumns(item: ContractItem, renames: ReadonlyMap<string, stri
       if (omitReferences) value = column === 'source' && item.kind !== 'VERIFY' ? item.source.kind : null
       else if (column === 'source' && item.kind !== 'VERIFY') value = `${item.source.kind}:${renames.get(item.source.ref) ?? item.source.ref}`
       else value = Array.isArray(value) ? value.map(id => renames.get(id) ?? id) : renames.get(String(value)) ?? value
+    } else if (column === 'assertion' && item.kind === 'AC' && assertionRenames) {
+      value = item.assertion.replace(/[A-Za-z0-9_-]+/g, token => item.covers.includes(token) ? assertionRenames.get(token) ?? token : token)
     }
     return [column, value]
   }))
@@ -701,16 +703,22 @@ function checkCandidate(input: ElaborationInput, candidate: ElaborationCandidate
     const current = candidate.changes.flatMap(change => parseContract(change).contract?.items ?? [])
     const occupied = new Set([...before.contracts, ...sealRepair?.aggregate.partitionSeal!.changes.flatMap(change => parseContract(change).contract ?? []) ?? []].flatMap(contract => contract.items.map(item => item.id)))
     const renames = new Map<string, string>()
-    for (const item of sealRepair?.renameable ?? []) {
+    const assertionRenames = new Map<string, Map<string, string>>()
+    const renameable = sealRepair?.renameable ?? []
+    for (const item of [...renameable.filter(item => item.kind !== 'AC'), ...renameable.filter(item => item.kind === 'AC')]) {
       if (current.some(next => next.nodeId === item.nodeId && next.path === item.path && next.id === item.id)) continue
+      const localRenames = assertionRenames.get(item.path)
+      const shape = digest(repairItemColumns(item, new Map(), true, localRenames))
       const matches = current.filter(next => next.nodeId === item.nodeId && next.path === item.path && next.kind === item.kind && !occupied.has(next.id)
-        && digest(repairItemColumns(item, new Map(), true)) === digest(repairItemColumns(next, new Map(), true)))
-      if (matches.length === 1) renames.set(item.id, matches[0].id)
+        && shape === digest(repairItemColumns(next, new Map(), true)))
+      if (matches.length !== 1) continue
+      renames.set(item.id, matches[0].id)
+      if (item.kind !== 'AC') assertionRenames.set(item.path, (localRenames ?? new Map()).set(item.id, matches[0].id))
     }
     for (const item of previous) {
       const next = current.find(next => next.nodeId === item.nodeId && next.path === item.path && next.id === (renames.get(item.id) ?? item.id) && next.kind === item.kind)
       const renamed = renames.has(item.id) && new Set(renames.values()).size === renames.size
-        && next && digest(repairItemColumns(item, renames)) === digest(repairItemColumns(next, new Map()))
+        && next && digest(repairItemColumns(item, renames, false, assertionRenames.get(item.path))) === digest(repairItemColumns(next, new Map()))
         && !current.some(next => next.path === item.path && contractReferences(next).some(reference => reference.id === item.id))
       const nextReferences = next ? contractReferences(next) : []
       const missingRenamedReference = contractReferences(item).some(reference => renames.has(reference.id) && !nextReferences.some(current => current.field === reference.field && current.id === renames.get(reference.id)))
