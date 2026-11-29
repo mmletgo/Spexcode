@@ -44,6 +44,7 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true, formalImpactRetry: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryBeforeImpact: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', pauseAfterLocalApproval: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', challengeApproval: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, hideCurrentReview: true },
@@ -56,6 +57,7 @@ for (const scenario of scenarios) test(
   '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
     : 'hideCurrentReview' in scenario ? ('unchangedTree' in scenario ? 'whole 冷恢复缺少承接的原独审' : 'whole 冷恢复缺少当前独审原件')
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
+    : 'pauseAfterLocalApproval' in scenario ? '局部已批准后暂停恢复沿用原作者和当前独审'
     : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
     : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
     : 'newReviewRule' in scenario ? '三次冻结沿用原作者与中间更新规则后完成的独审'
@@ -227,6 +229,7 @@ for (const scenario of scenarios) test(
   let interruptAfterImpact: string | undefined
   let interruptAfterWhole = false
   let pauseAfterWhole = false
+  let pauseAfterLocalApproval: string | undefined
   let failBeforeImpact = false
   const impactWrites: string[] = []
   const runUntilP0 = async () => {
@@ -244,6 +247,10 @@ for (const scenario of scenarios) test(
       }
       const saved = checkpoint(fence, ref)
       const stage = wrapper.stage
+      if (stage && stage === pauseAfterLocalApproval) {
+        store.requestControl(fence.operationId, 'pause')
+        throw new StructuredSessionError('cancelled', '测试在 P0 局部批准持久化后正式暂停')
+      }
       if (failBeforeImpact && stage === 'behavior-draft-protocol') {
         throw new StructuredSessionError('unsupported', 'fixture stopped after the source was locked and before first dispatch')
       }
@@ -331,8 +338,40 @@ for (const scenario of scenarios) test(
   interruptAfterWhole = hideCurrentReview
   pauseAfterWhole = challengeApproval
   failBeforeImpact = retryBeforeImpact
+  const carriedKey = 'partition:' + unaffected + ':analysis'
+  if ('pauseAfterLocalApproval' in scenario) pauseAfterLocalApproval = carriedKey
   let second = await runUntilP0()
   const originalCurrent = active
+  if ('pauseAfterLocalApproval' in scenario) {
+    assert.equal(second.operation.phase, 'paused', JSON.stringify(second.failure))
+    const [pausedAttempt] = store.listAttempts(active.id)
+    const pausedStages = stages(pausedAttempt)
+    const local = pausedStages.get(carriedKey)
+    assert.ok(local)
+    assert.equal(pausedStages.has('analysis'), false)
+    const approved = read<CodeBehaviorAnalysis>(local.resultRef)
+    assert.equal(approved.crossFreezeAuthor?.version, 'code-behavior-cross-freeze-author-v1')
+    assert.equal(approved.reviewPassed, true)
+    const callCount = calls.length
+    reopen()
+    assert.equal(store.requestControl(active.id, 'run').phase, 'queued')
+    pauseAfterLocalApproval = undefined
+    const resumed = await runUntilP0()
+    assert.equal(resumed.failure?.message, boundary, JSON.stringify(resumed.failure))
+    assert.deepEqual(resumed.operation.input, second.operation.input)
+    const [, resumedAttempt] = store.listAttempts(active.id)
+    assert.ok(resumedAttempt)
+    assert.deepEqual(calls.slice(callCount).filter(call => call.owner === unaffected), [])
+    assert.deepEqual(resumedAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)), [])
+    const resumedStages = stages(resumedAttempt)
+    const whole = read<CodeBehaviorAnalysis>(resumedStages.get('analysis')!.resultRef)
+    assert.deepEqual(whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysisRef, local.resultRef)
+    assert.deepEqual(whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysis, approved)
+    assert.deepEqual(stages(store.readAttempt(pausedAttempt.id)).get(carriedKey), local)
+    assert.deepEqual(store.listRecoverableResources(), [])
+    assert.equal(git(root, 'status', '--porcelain'), '')
+    return
+  }
   if (formalImpactRetry || retryBeforeImpact) {
     assert.equal(second.operation.phase, formalImpactRetry ? 'budget_exhausted' : 'failed', JSON.stringify(second.failure))
     assert.equal(store.readRetryEligibility(active.id).eligible, true)
