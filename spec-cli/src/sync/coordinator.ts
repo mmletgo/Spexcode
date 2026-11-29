@@ -27,7 +27,7 @@ import { elaborationApprovalCandidateDigest, elaborationApprovalRequestDigest, e
 import { outputErrors } from './elaboration-schema.js'
 import type { ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, ReadonlySpecRepair } from './elaboration-types.js'
 import { claimFileMutex } from './file-mutex.js'
-import { authenticateNativeFailure, authenticateNativeRejectedFinal, authenticateUnstartedElaborationReview, checkpointStageSelection, composedBeforeNullExpansionMatches, findReviewHandoffParent, managedQuotaDispatch, managedQuotaFailureRef, readSyncCheckpoints, readSyncCheckpointStageIndex, retryOperationLineage, settledApprovalSource, syncCheckpointArtifacts, withCheckpointStageBasis } from './checkpoint-evidence.js'
+import { authenticateNativeFailure, authenticateNativeRejectedFinal, authenticateUnstartedElaborationReview, checkpointStageSelection, composedBeforeNullExpansionMatches, findReviewHandoffParent, managedQuotaDispatch, managedQuotaFailureRef, readSyncCheckpoints, readSyncCheckpointStageIndex, retryOperationLineage, settledApprovalSource, settledPartitionWriterFailure, syncCheckpointArtifacts, withCheckpointStageBasis } from './checkpoint-evidence.js'
 import type { SyncCheckpointStageView } from './checkpoint-evidence.js'
 import type { FileMutex } from './file-mutex.js'
 import { checkGenerationContractIntent, isSyncSpecPath, readFrozenContracts } from './frozen-contracts.js'
@@ -2750,11 +2750,10 @@ function crossFreezeApprovedScopeExpansion(store: SyncStore, operation: SyncOper
 }
 
 function sealedWriterRetrySource(store: SyncStore, operation: SyncOperation, origin: SyncAttempt, composed: ComposedInputRef, checkpoints: SyncCheckpointStageView = readStageCheckpoints(store, store.readOperation(origin.operationId), origin, true)) {
-  if (operation.retryOf !== origin.operationId || origin.failure?.code !== 'partition_binding' || origin.status !== 'failed'
-    || origin.candidate || !origin.dispatchPlans.some(dispatch => dispatch.purpose === 'code_generate') || canonical(origin.composedInput) !== canonical(composed)) return null
+  if (operation.retryOf !== origin.operationId || canonical(origin.composedInput) !== canonical(composed)) return null
   const parent = store.readOperation(origin.operationId)
   const selection = store.readBusinessBaselineSelection(operation.id), previous = store.readBusinessBaselineSelection(parent.id)
-  if (!settledApprovalSource(store, parent) || parent.readSetDigest !== operation.readSetDigest || canonical(parent.scope) !== canonical(operation.scope)
+  if (!settledPartitionWriterFailure(store, parent, origin) || parent.readSetDigest !== operation.readSetDigest || canonical(parent.scope) !== canonical(operation.scope)
     || canonical(parent.input) !== canonical(operation.input) || parent.policyDigest !== operation.policyDigest || parent.planBlob?.sha256 !== operation.planBlob?.sha256
     || !parent.planBlob || parent.planBlob.sha256 !== parent.policyDigest || parent.origin !== operation.origin || parent.impactDigest !== operation.impactDigest
     || syncModel(parent) !== syncModel(operation) || parent.requestBlob?.sha256 !== operation.requestBlob?.sha256
@@ -2783,11 +2782,11 @@ function sealedWriterRetrySource(store: SyncStore, operation: SyncOperation, ori
 }
 
 /** 同操作续试可经已登记的P1副本回到真正生成和独审的正式父操作。 */
-function sealedWriterRetryBase(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, base: ApprovedElaborationSource, composed: ComposedInputRef, checkpointsFor: (owner: SyncOperation, attempt: SyncAttempt) => SyncCheckpointStageView): ReturnType<typeof sealedWriterRetrySource> {
+function sealedWriterRetryBase(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, base: ApprovedElaborationSource, composed: ComposedInputRef, checkpointsFor: (owner: SyncOperation, attempt: SyncAttempt) => SyncCheckpointStageView, verifiedDelivery = false): ReturnType<typeof sealedWriterRetrySource> {
   if (!operation.retryOf || base.operationId !== operation.id && base.operationId !== operation.retryOf) return null
   const prior = store.readAttempt(base.attemptId)
   if (base.operationId === operation.retryOf) return sealedWriterRetrySource(store, operation, prior, composed, checkpointsFor(store.readOperation(base.operationId), prior))
-  if (prior.candidate) return null
+  if (prior.candidate && !(verifiedDelivery && prior.id === attempt.id && prior.verification?.passed)) return null
   const checkpoints = checkpointsFor(operation, prior)
   type ParentRef = { fromOperationId: string; fromAttemptId: string }
   type WholeProof = ParentRef & { operationId: string; inputId: string; policyDigest: string; evidenceRef: BlobRef; candidateDigest: string }
@@ -3661,12 +3660,16 @@ function candidateVerificationBindings(operation: SyncOperation, attempt: SyncAt
   }
 }
 
+function hasPrivateDeliveryGitState(operation: SyncOperation): boolean {
+  return existsSync(operation.deliveryPlan.canonicalRoot)
+    || objectGit(operation.input.source.commonDir, ['for-each-ref', '--format=%(refname)', operation.deliveryPlan.branch]).toString().trim().split('\n').includes(operation.deliveryPlan.branch)
+}
+
 function privateDeliveryPreflightFailed(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt): boolean {
   const issue = attempt.failure, commonDir = operation.input.source.commonDir
   if (issue?.code !== 'SYNC_DELIVERY_UNSUPPORTED' || issue.kind !== 'unsupported' || !attempt.verification?.passed
-    || operation.delivery || store.listJournals(operation.id).length || existsSync(operation.deliveryPlan.canonicalRoot)
-    || store.listAttempts(operation.id).some(item => store.listResources(item.id).some(resource => resource.phase !== 'removed'))
-    || objectGit(commonDir, ['for-each-ref', '--format=%(refname)', operation.deliveryPlan.branch]).toString().trim().split('\n').includes(operation.deliveryPlan.branch)) return false
+    || operation.delivery || store.listJournals(operation.id).length || hasPrivateDeliveryGitState(operation)
+    || store.listAttempts(operation.id).some(item => store.listResources(item.id).some(resource => resource.phase !== 'removed'))) return false
   const originalRefs = new Set(attempt.checkpointRefs.map(ref => ref.sha256))
   const records = readSyncCheckpoints(store, operation, attempt).json.filter(row => originalRefs.has(row.ref.sha256))
     .map(row => row.value as { kind?: string })
@@ -3710,7 +3713,8 @@ function verifiedDeliveryReport(operation: SyncOperation, attempt: SyncAttempt, 
 }
 
 /** 正式重试只沿原失败链冷验已冻结候选；缺证据必须报错，不能退回模型重做。 */
-async function verificationRetrySource(store: SyncStore, operation: SyncOperation, view: InputView, codeToSpec: boolean, renew: () => Promise<void>): Promise<VerificationRetrySource | null> {
+async function verificationRetrySource(store: SyncStore, operation: SyncOperation, view: InputView, codeToSpec: boolean, renew: () => Promise<void>,
+  readPreparedRecord?: (id: string) => NativeRunRecord | null): Promise<VerificationRetrySource | null> {
   if (!operation.retryOf) return null
   let owner = store.readOperation(operation.retryOf)
   if (syncModel(owner) !== syncModel(operation) || owner.recordUnverifiedCoverage !== operation.recordUnverifiedCoverage) return null
@@ -3743,11 +3747,14 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     if (!superseded && (owner.phase !== 'failed' || prior?.status !== 'failed') || !prior || prior.operationId !== owner.id || !prior.failure
       || !retryDelivery && prior.verification || owner.delivery || store.listJournals(owner.id).length || prior.candidate && canonical(prior.candidate) !== canonical(candidate))
       reject('原验证失败、执行写权、资源或journal尚未完整结算')
-    if (canonical(owner.input) !== canonical(operation.input) || syncModel(owner) !== syncModel(operation) || owner.origin !== operation.origin || (owner.requestBlob?.sha256 ?? null) !== (operation.requestBlob?.sha256 ?? null) || owner.policyDigest !== operation.policyDigest || owner.planBlob?.sha256 !== operation.planBlob?.sha256 || owner.impactDigest !== operation.impactDigest || owner.readSetDigest !== operation.readSetDigest || canonical(owner.scope) !== canonical(operation.scope) || canonical(store.readBusinessBaselineSelection(owner.id)) !== canonical(store.readBusinessBaselineSelection(operation.id)) || (owner.previousBaselinePair?.id ?? null) !== (operation.previousBaselinePair?.id ?? null) || owner.deliveryPlan.baseCommit !== operation.deliveryPlan.baseCommit || canonical(prior.composedInput) !== canonical(view.composed)) reject('续验的来源、输入、原意、模型、政策、读集、scope或组合树已变化')
+    const beforeComposedBinding = retryDelivery && !prior.candidate && !prior.composedInput && prior.failure.code === 'checkpoint_artifact_binding'
+    if (canonical(owner.input) !== canonical(operation.input) || syncModel(owner) !== syncModel(operation) || owner.origin !== operation.origin || (owner.requestBlob?.sha256 ?? null) !== (operation.requestBlob?.sha256 ?? null) || owner.policyDigest !== operation.policyDigest || owner.planBlob?.sha256 !== operation.planBlob?.sha256 || owner.impactDigest !== operation.impactDigest || owner.readSetDigest !== operation.readSetDigest || canonical(owner.scope) !== canonical(operation.scope) || canonical(store.readBusinessBaselineSelection(owner.id)) !== canonical(store.readBusinessBaselineSelection(operation.id)) || (owner.previousBaselinePair?.id ?? null) !== (operation.previousBaselinePair?.id ?? null) || owner.deliveryPlan.baseCommit !== operation.deliveryPlan.baseCommit || !beforeComposedBinding && canonical(prior.composedInput) !== canonical(view.composed)) reject('续验的来源、输入、原意、模型、政策、读集、scope或组合树已变化')
     if (canonical(owner.readyScope) !== canonical(candidate!.coveredScope) || owner.blockedScope.paths.length || owner.blockedScope.contractIds.length || owner.blockedScope.flowIds.length || owner.blockedReason || canonical(owner.readyScope) !== canonical(owner.scope)) reject('部分就绪或受阻候选不能取得完整续验资格')
     if (!prior.candidate) {
       const history = store.listAttempts(owner.id)
       if (!owner.retryOf || owner.callsUsed !== 0 || owner.delivery !== null || history.some(item => store.listResources(item.id).length) || !history.some(item => item.id === prior.id) || history.some(item => !['failed', 'superseded'].includes(item.status) || item.dispatchPlans.length || item.currentSession !== null || item.candidate !== null || item.verification !== null || item.publicationBase)) reject('候选认证失败后继已有调用、派发或副作用，不能跳过它复用祖先候选')
+      if (beforeComposedBinding && (history.some(item => item.checkpointRefs.length || item.composedInput) || hasPrivateDeliveryGitState(owner)))
+        reject('未绑定组合的续交付后继必须没有阶段证据和真实交付 Git 状态')
       owner = store.readOperation(owner.retryOf); continue
     }
     const generation = stage<SavedGeneration>(store, owner, prior, 'generation')
@@ -3796,30 +3803,46 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     const p1 = elaboration!, p2 = generation, plan = partitions!
     const policy = JSON.parse(readEvidence(owner.input.source.commonDir, owner.planBlob!).toString()) as SyncCoordinatorPlan
     const specOnly = policy.version === 'sync-coordinator-v2' && policy.direction === 'code_to_spec'
-    const carriedBuilders = await authenticateGenerationBuilderSet(store, owner, prior, p2, candidate!, renew)
+    const carriedBuilders = await authenticateGenerationBuilderSet(store, owner, prior, p2, candidate!, renew, readPreparedRecord)
     const writerPlan = p2.fileWriterPlanRef && JSON.parse(readEvidence(owner.input.source.commonDir, p2.fileWriterPlanRef).toString()) as FileWriterPlan | undefined
     const carriedPlanning = writerPlan && authenticatedImplementationPlanSet(store, owner, prior, writerPlan)
     if (writerPlan && !carriedPlanning) reject('原文件规划缺少实际 Native 或等价输入原件')
     const carriedReviewSessions = new Set(p2.partitionEvidence!.filter(item => item.inheritedReview).flatMap(item => item.traces.map(trace => trace.sessionId)))
-    const p1Traces = p1.rounds.flatMap(round => round.traces.filter(trace => !round.crossFreezeAuthor || trace.purpose !== 'elaboration_generate' && !round.inheritedReview))
-    for (const trace of [...p1Traces, ...p2.traces]) {
+    const dispatchFor = (producer: SyncOperation, cutoff: SyncAttempt, trace: ElaborationTrace) => {
+      for (const actual of store.listAttempts(producer.id)) {
+        if (actual.number > cutoff.number) continue
+        const dispatch = actual.dispatchPlans.find(dispatch => dispatch.purpose === trace.purpose
+          && canonical(dispatch.session) === canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId }))
+        if (!dispatch) continue
+        const resource = store.findResource(actual.id, dispatch.key)
+        if (resource && !matchesNativeDispatchModel(producer, dispatch, (JSON.parse(readEvidence(producer.input.source.commonDir, resource.plan.planBlob).toString()) as NativeRunPlan).request))
+          return reject('原Native模型与正式派发所登记的路线不同')
+        return { actual, dispatch }
+      }
+      return reject('候选阶段缺少原实际Native派发身份')
+    }
+    for (const trace of p2.traces) {
       if (trace.purpose === 'code_review' && carriedReviewSessions.has(trace.sessionId) || carriedBuilders.has(canonical(trace)) || carriedPlanning?.has(canonical(trace))) continue
-      const actual = store.listAttempts(owner.id).filter(attempt => attempt.number <= prior.number).find(attempt => attempt.dispatchPlans.some(dispatch => dispatch.purpose === trace.purpose && canonical(dispatch.session) === canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId })))
-      const dispatch = actual?.dispatchPlans.find(dispatch => dispatch.purpose === trace.purpose && dispatch.session?.sessionId === trace.sessionId)
-      if (!actual || !dispatch) reject('候选阶段缺少原实际Native派发身份')
-      const resource = store.findResource(actual.id, dispatch.key)
-      if (resource && !matchesNativeDispatchModel(owner, dispatch, (JSON.parse(readEvidence(owner.input.source.commonDir, resource.plan.planBlob).toString()) as NativeRunPlan).request)) reject('原Native模型与正式派发所登记的路线不同')
+      dispatchFor(owner, prior, trace)
     }
     if (!partitionedElaborationCoverageMatches(originalPlan!.partitions.map(item => item.id), p1.partitionEvidence!.map(item => item.partitionId), p1.analysisOnlyPartitions?.map(item => item.partitionId) ?? []) || p1.analysisOnlyPartitions?.length && !authenticatedMixedElaborationCoverage(store, owner, prior, originalPlan!, p1)) reject('原P1分区批准未完整覆盖同一冻结计划')
+    const approvedRef = writeEvidence(owner.input.source.commonDir, p1)
+    const sealed = retryDelivery && sealedWriterRetryBase(store, owner, prior, { result: p1, attemptId: prior.id, operationId: owner.id, resultRef: approvedRef },
+      view.composed, (source, attempt) => readStageCheckpoints(store, source, attempt, true), true)
+    const approvalOwner = sealed ? sealed.parent : owner, approvalSource = sealed ? sealed.origin : prior
+    const history = readonlyElaborationHistory(store, approvalOwner)
     for (const member of p1.partitionEvidence!) {
       await renew()
       const key = `partition:${member.partitionId}:elaboration`
-      const local = reviewedReadonlyLocal(store, owner, prior, key, member.resultRef, writeEvidence(owner.input.source.commonDir, p1)), round = local.rounds.at(-1)!
+      const { result: local, owner: producer, approvalAttempt } = reviewedReadonlyLocalSource(store, approvalOwner, approvalSource, key, member.resultRef, approvedRef, 0, history)
+      const round = local.rounds.at(-1)!
+      for (const previous of local.rounds) for (const trace of previous.traces) {
+        if (!previous.crossFreezeAuthor || trace.purpose !== 'elaboration_generate' && !previous.inheritedReview) dispatchFor(producer, approvalAttempt, trace)
+      }
       if (round.inheritedReview) continue
       const trace = round.traces.find(trace => trace.purpose === 'elaboration_review')!
-      const source = store.listAttempts(owner.id).find(attempt => attempt.number <= prior.number && attempt.dispatchPlans.some(dispatch => dispatch.purpose === trace.purpose && canonical(dispatch.session) === canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId })))
-      const dispatch = source?.dispatchPlans.find(dispatch => dispatch.purpose === trace.purpose && dispatch.session?.sessionId === trace.sessionId)
-      const result = source && dispatch ? authenticatedDraftResult(store, owner, source, dispatch.key, trace.purpose) : null
+      const { actual, dispatch } = dispatchFor(producer, approvalAttempt, trace)
+      const result = authenticatedDraftResult(store, producer, actual, dispatch.key, trace.purpose)
       if (!round.draft || !round.candidate || round.candidateDigest !== contentHash(JSON.stringify(round.candidate)) || round.candidate.inputDigest !== local.inputDigest || local.candidateDigest !== round.candidateDigest || canonical(local.changes) !== canonical(round.candidate.changes.map(change => ({ ...change, contentDigest: contentHash(change.source) }))) || !result?.result || result.result.resultDigest !== trace.resultDigest || canonical(result.result.output) !== canonical(round.reviewOutput) || canonical(round.review) !== canonical({ ...(round.reviewOutput as object), inputDigest: local.inputDigest, candidateDigest: local.candidateDigest }) || !hasApprovedElaborationReview(local) || ELABORATION_BOUNDARIES.some(boundary => !round.review!.checkedBoundaries.includes(boundary))) reject('原P1候选、草稿渲染或完整独立审查绑定失配')
       readStageDraft(owner.input.source.commonDir, round.draft!, round.draft!)
     }
@@ -4127,7 +4150,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const pinned = attempt.status === 'verified' && stage<VerifiedDeliveryProvenance>(store, operation, attempt, 'verified-delivery-retry')
         if (pinned) {
           const view = await readInput(operation.input, options.plan, operation.previousBaselinePair, operation.requestBlob, store.readBusinessBaselineSelection(operation.id), operation.scope.paths)
-          const source = await verificationRetrySource(store, operation, view, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec', async () => { store.renewLease(fence!, leaseMs); await yieldToControl() })
+          const source = await verificationRetrySource(store, operation, view, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec',
+            async () => { store.renewLease(fence!, leaseMs); await yieldToControl() }, options.nativeExecution?.runtime?.readRecord)
           const report = JSON.parse(readEvidence(operation.input.source.commonDir, attempt.verification!.resultBlob).toString()) as VerificationResultBlob
           if (!source?.delivery || canonical(source.delivery.provenance) !== canonical(pinned) || canonical(attempt.candidate) !== canonical(source.generation.candidate)
             || canonical(report.layers.slice(0, 3)) !== canonical(source.delivery.report.layers.slice(0, 3))) fail('candidate_retry_binding', '已续验的交付后继缺少相同原候选或原验证层')
@@ -4290,7 +4314,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (signal.aborted) fail('cancelled', '协调执行已停止')
       store.renewLease(fence, leaseMs); await yieldToControl(); store.renewLease(fence, leaseMs)
       store.bindComposedInput(fence, view.composed)
-      const retrySource = await verificationRetrySource(store, operation, view, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec', async () => { store.renewLease(fence!, leaseMs); await yieldToControl(); store.renewLease(fence!, leaseMs) })
+      const retrySource = await verificationRetrySource(store, operation, view, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec',
+        async () => { store.renewLease(fence!, leaseMs); await yieldToControl(); store.renewLease(fence!, leaseMs) }, options.nativeExecution?.runtime?.readRecord)
       if (retrySource) {
         if (attempt.dispatchPlans.length) fail('candidate_retry_binding', '本次重试已有模型派发，不能把原候选当作其新生成或独审结果')
         const { elaboration, analysis, generation, partitions } = retrySource, source = retrySource.operation

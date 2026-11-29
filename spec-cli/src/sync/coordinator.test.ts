@@ -10235,6 +10235,25 @@ test('Coordinator Native Spec→Code scratch构建后6→1→1沿原builder来�
   assert.equal(f.store.listJournals(f.operation.id).length, 0); assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index)
 })
 
+function controlledRetryVerification(current: () => { store: SyncStore; operation: SyncOperation; preflightFails?: boolean; testFails?: boolean; logsOnlyFailure?: boolean },
+  versionCalls: string[]): NonNullable<SyncCoordinatorOptions['verificationDriver']> {
+  let containerExists = false, containerState = 'created'
+  const ok = (stdout = ''): VerificationCommandResult => ({ exitCode: 0, stdout, stderr: '', truncated: false })
+  return async argv => {
+    const { store, operation, preflightFails, testFails, logsOnlyFailure } = current()
+    if (argv[0] === 'version') { versionCalls.push(operation.id); return preflightFails ? { ...ok(), exitCode: 1, stderr: 'controlled transport preflight unavailable' } : ok(JSON.stringify({ Os: 'linux', Arch: 'arm64', Version: '29.4.3' })) }
+    if (argv[0] === 'image') return ok(JSON.stringify([{ Id: 'sha256:image', Os: 'linux', Architecture: 'arm64', Config: { Env: ['PATH=/usr/local/bin'], Volumes: null } }]))
+    const resource = store.listRecoverableResources().find(item => item.operation.id === operation.id && item.resource.plan.kind === 'verification')!.resource
+    const checkpoint = JSON.parse(readEvidence(operation.input.source.commonDir, resource.checkpointRef).toString()) as VerificationCheckpoint, config = checkpoint.config
+    if (argv[1] === 'inspect') return containerExists ? ok(JSON.stringify([{ Id: 'a'.repeat(64), Name: `/${checkpoint.uniqueContainerName}`, Image: config.imageId, Platform: 'linux', Config: { Image: config.image, User: '1000:1000', WorkingDir: config.policy.cwd === '.' ? '/candidate' : `/candidate/${config.policy.cwd}`, Entrypoint: [config.argv[0]], Cmd: config.argv.slice(1), Labels: checkpoint.labels, Env: config.environment, Healthcheck: { Test: ['NONE'] } }, HostConfig: { ReadonlyRootfs: true, NetworkMode: 'none', Privileged: false, CapDrop: ['ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'], Init: true, AutoRemove: false, CgroupnsMode: 'private', RestartPolicy: { Name: 'no' }, Memory: config.policy.memoryBytes, MemorySwap: config.policy.memoryBytes, NanoCpus: config.policy.cpus * 1e9, PidsLimit: config.policy.pidsLimit, Tmpfs: { '/tmp': `rw,noexec,nosuid,nodev,size=${config.policy.scratchBytes},mode=1777` }, LogConfig: { Type: 'local', Config: { 'max-size': String(config.policy.logBytes), 'max-file': '1', compress: 'false' } }, Binds: null, Devices: [], PidMode: '', IpcMode: 'private' }, Mounts: [{ Type: 'bind', Source: config.candidatePath, Destination: '/candidate', RW: false }, { Type: 'bind', Source: config.runnerPath, Destination: '/runner', RW: false }], State: { Status: containerState, Running: false, ExitCode: containerState === 'exited' && testFails ? 1 : 0, OOMKilled: false, Error: '' } }])) : { ...ok(), exitCode: 1, stderr: 'Error: No such container' }
+    if (argv[1] === 'create') { containerExists = true; containerState = 'created'; return ok('a'.repeat(64)) }
+    if (argv[1] === 'start') { containerState = 'exited'; return ok('a'.repeat(64)) }
+    if (argv[1] === 'logs') return ok([...config.policy.expectedTestIds.map(id => JSON.stringify({ type: testFails || logsOnlyFailure ? 'test:fail' : 'test:pass', data: { name: `${id} controlled`, nesting: 0 } })), JSON.stringify({ type: 'test:summary', data: { counts: { tests: config.policy.expectedTestIds.length }, success: !testFails && !logsOnlyFailure } })].join('\n'))
+    if (argv[1] === 'rm') { containerExists = false; return ok('a'.repeat(64)) }
+    assert.fail(`unexpected controlled verification command ${argv}`)
+  }
+}
+
 for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'delivery-hooks', 'delivery-hooks-chain', 'delivery-hooks-missing-v3',
   'delivery-hooks-proof', 'delivery-hooks-ref', 'delivery-hooks-oracle', 'delivery-hooks-source', 'delivery-hooks-policy', 'stale-v8', 'stale-v8-carrier',
   'recording-continuation', 'recording-continuation-failed', 'recording-continuation-resource', 'failed-continuation', 'failed-continuation-drift',
@@ -10265,21 +10284,10 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'deliv
   const hookPath = join(f.root, '.git/hooks/pre-commit')
   if (deliveryRetry) rmSync(hookPath)
   let currentStore = f.store
-  let active = f.operation, preflightFails = !executedV3 && !deliveryRetry, testFails = executedV3, containerExists = false, containerState = 'created'
+  let active = f.operation, preflightFails = !executedV3 && !deliveryRetry, testFails = executedV3
   const calls: string[] = [], versionCalls: string[] = []
-  const ok = (stdout = ''): VerificationCommandResult => ({ exitCode: 0, stdout, stderr: '', truncated: false })
-  f.options.verificationDriver = async argv => {
-    if (argv[0] === 'version') { versionCalls.push(active.id); return preflightFails ? { ...ok(), exitCode: 1, stderr: 'controlled transport preflight unavailable' } : ok(JSON.stringify({ Os: 'linux', Arch: 'arm64', Version: '29.4.3' })) }
-    if (argv[0] === 'image') return ok(JSON.stringify([{ Id: 'sha256:image', Os: 'linux', Architecture: 'arm64', Config: { Env: ['PATH=/usr/local/bin'], Volumes: null } }]))
-    const resource = currentStore.listRecoverableResources().find(item => item.operation.id === active.id && item.resource.plan.kind === 'verification')!.resource
-    const checkpoint = JSON.parse(readEvidence(f.input.source.commonDir, resource.checkpointRef).toString()) as VerificationCheckpoint, config = checkpoint.config
-    if (argv[1] === 'inspect') return containerExists ? ok(JSON.stringify([{ Id: 'a'.repeat(64), Name: `/${checkpoint.uniqueContainerName}`, Image: config.imageId, Platform: 'linux', Config: { Image: config.image, User: '1000:1000', WorkingDir: config.policy.cwd === '.' ? '/candidate' : `/candidate/${config.policy.cwd}`, Entrypoint: [config.argv[0]], Cmd: config.argv.slice(1), Labels: checkpoint.labels, Env: config.environment, Healthcheck: { Test: ['NONE'] } }, HostConfig: { ReadonlyRootfs: true, NetworkMode: 'none', Privileged: false, CapDrop: ['ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'], Init: true, AutoRemove: false, CgroupnsMode: 'private', RestartPolicy: { Name: 'no' }, Memory: config.policy.memoryBytes, MemorySwap: config.policy.memoryBytes, NanoCpus: config.policy.cpus * 1e9, PidsLimit: config.policy.pidsLimit, Tmpfs: { '/tmp': `rw,noexec,nosuid,nodev,size=${config.policy.scratchBytes},mode=1777` }, LogConfig: { Type: 'local', Config: { 'max-size': String(config.policy.logBytes), 'max-file': '1', compress: 'false' } }, Binds: null, Devices: [], PidMode: '', IpcMode: 'private' }, Mounts: [{ Type: 'bind', Source: config.candidatePath, Destination: '/candidate', RW: false }, { Type: 'bind', Source: config.runnerPath, Destination: '/runner', RW: false }], State: { Status: containerState, Running: false, ExitCode: containerState === 'exited' && testFails ? 1 : 0, OOMKilled: false, Error: '' } }])) : { ...ok(), exitCode: 1, stderr: 'Error: No such container' }
-    if (argv[1] === 'create') { containerExists = true; containerState = 'created'; return ok('a'.repeat(64)) }
-    if (argv[1] === 'start') { containerState = 'exited'; return ok('a'.repeat(64)) }
-    if (argv[1] === 'logs') return ok([...config.policy.expectedTestIds.map(id => JSON.stringify({ type: testFails || defect === 'recording-continuation-failed' ? 'test:fail' : 'test:pass', data: { name: `${id} controlled`, nesting: 0 } })), JSON.stringify({ type: 'test:summary', data: { counts: { tests: config.policy.expectedTestIds.length }, success: !testFails && defect !== 'recording-continuation-failed' } })].join('\n'))
-    if (argv[1] === 'rm') { containerExists = false; return ok('a'.repeat(64)) }
-    assert.fail(`unexpected controlled verification command ${argv}`)
-  }
+  f.options.verificationDriver = controlledRetryVerification(() => ({ store: currentStore, operation: active, preflightFails, testFails,
+    logsOnlyFailure: defect === 'recording-continuation-failed' }), versionCalls)
   f.options.runner = async request => {
     calls.push(request.purpose)
     if (deliveryRetry && active.id !== f.operation.id) throw new StructuredSessionError('unsupported', '续交付不应重新派发模型')
@@ -11428,12 +11436,13 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native', 'p2-author-formal-retry-nested-diagnostics', 'p2-author-formal-retry-quota', 'p2-author-formal-retry-quota-foreign'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
+for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native', 'p2-author-formal-retry-nested-diagnostics', 'p2-author-formal-retry-nested-diagnostics-delivery', 'p2-author-formal-retry-quota', 'p2-author-formal-retry-quota-foreign'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, { timeout: 180000 }, async t => {
   const closedRejection = mode === 'closed-rejection', routeChanged = mode.startsWith('route-'), foreignDraft = mode === 'route-foreign'
   const mismatchedFrozenInput = mode === 'route-frozen-input'
   const p2AuthorRetry = mode.startsWith('p2-author-formal-retry'), forbiddenRetry = mode === 'p2-author-formal-retry-forbidden'
   const foreignWriter = mode === 'p2-author-formal-retry-foreign-native'
-  const nestedDiagnostics = mode === 'p2-author-formal-retry-nested-diagnostics'
+  const nestedDiagnostics = mode.startsWith('p2-author-formal-retry-nested-diagnostics')
+  const verifiedDelivery = mode === 'p2-author-formal-retry-nested-diagnostics-delivery'
   const quotaRetry = mode.startsWith('p2-author-formal-retry-quota'), foreignCarrier = mode === 'p2-author-formal-retry-quota-foreign'
   const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
@@ -11465,6 +11474,12 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
   let failedSeal: ElaborationResult | undefined, sealRef: BlobRef | undefined, affectedDraft: ElaborationDraft | undefined, initialReviewer: string | undefined
   let legacyDraft: ElaborationDraft | undefined
   let active = f.operation, retried = false, firstWriterPath: string | undefined
+  const runtime = verifiedDelivery ? await f.realTools() : undefined
+  const hook = join(f.root, '.git/hooks/pre-commit'), verificationCalls: string[] = []
+  if (verifiedDelivery) {
+    rmSync(hook)
+    f.options.verificationDriver = controlledRetryVerification(() => ({ store: f.store, operation: active }), verificationCalls)
+  }
   if (routeChanged || p2AuthorRetry) f.options.nativeExecution = { runtime: {
     readRecord: id => records.get(id) ?? null,
     run: async () => assert.fail('夹具禁止真实 Native 派发'),
@@ -11690,7 +11705,7 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     active = f.store.admitAndEnqueue(await prepareSyncAdmission(f.input, f.plan, { ingressKey: 'retry-after-rejected-writer', rootCauseId: 'retry-after-rejected-writer', retryOf: old.id, model: old.model, origin: old.origin, budget: old.budget, managedRoot: f.managedRoot, baselineSelection: f.store.readBusinessBaselineSelection(old.id), executionScope: old.scope, impactDigest: old.impactDigest }))
     active = f.store.ackDispatch(f.input.source.repositoryId, active.dispatchMessageId); f.useOperation(active)
     retried = true
-    if (!forbiddenRetry) {
+    if (!forbiddenRetry && !verifiedDelivery) {
       const checkpoint = f.store.checkpoint.bind(f.store)
       f.store.checkpoint = (fence, ref) => {
         const wrapper = JSON.parse(readEvidence(commonDir, ref).toString())
@@ -11748,7 +11763,10 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
       assert.equal(resumedResult.failure?.code, 'partition_binding')
       assert.equal(retriedCalls.includes('code_review'), false)
     } else {
-      assert.equal(resumedResult.status, 'recovery_required')
+      if (verifiedDelivery) {
+        assert.equal(resumedResult.failure?.code, 'SYNC_DELIVERY_UNSUPPORTED', JSON.stringify(resumedResult.failure))
+        assert.equal(current.verification?.passed, true)
+      } else assert.equal(resumedResult.status, 'recovery_required')
       const generation = JSON.parse(readEvidence(commonDir, stageRef(current, 'generation')).toString()) as import('./generation-types.js').GenerationResult
       assert.ok(generation.candidateValidated && generation.reviewPassed)
       assert.deepEqual(current.candidate, generation.candidate, '同一候选已通过继承作者冷验并进入验证入口')
@@ -11769,6 +11787,66 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     }
     assert.deepEqual(f.store.readAttempt(resumed.id), resumed)
     assert.deepEqual(f.store.listResources(resumed.id), oldResources)
+    if (verifiedDelivery) {
+      const verified = resumedResult.operation, originalCalls = calls.length
+      const deliverAgain = async (retryOf: string, name: string) => {
+        const source = f.store.readOperation(retryOf)
+        active = f.store.admitAndEnqueue(await prepareSyncAdmission(f.input, f.plan, { ingressKey: name, rootCauseId: name, retryOf,
+          model: source.model, origin: source.origin, budget: source.budget, managedRoot: f.managedRoot,
+          baselineSelection: f.store.readBusinessBaselineSelection(source.id), executionScope: source.scope, impactDigest: source.impactDigest }))
+        active = f.store.ackDispatch(f.input.source.repositoryId, active.dispatchMessageId); f.useOperation(active)
+      }
+      copyFileSync(join(runtime!.canonicalHooksDir, 'pre-commit'), hook); chmodSync(hook, 0o755)
+      await deliverAgain(verified.id, 'delivery-after-shared-seal')
+      const superseded = f.store.readAttempt(resumed.id)
+      assert.equal(f.store.readOperation(old.id).phase, 'superseded')
+      assert.deepEqual(superseded, { ...resumed, status: 'superseded' })
+      assert.ok(readSyncCheckpointStageIndex(f.store, verified, current).json.some(row => (row.value as { stage: string }).stage === 'elaboration'))
+
+      const readAttempt = f.store.readAttempt.bind(f.store), hasSettled = f.store.isSupersededOperationSettled.bind(f.store)
+      f.store.isSupersededOperationSettled = id => id !== old.id && hasSettled(id)
+      try { assert.throws(() => readSyncCheckpointStageIndex(f.store, verified, current), { code: 'checkpoint_artifact_binding' }) }
+      finally { f.store.isSupersededOperationSettled = hasSettled }
+      f.store.readAttempt = id => {
+        const saved = readAttempt(id)
+        return id === superseded.id ? { ...saved, failure: null } : saved
+      }
+      const coldFailure = await runSyncOperation(f.store, active.id, f.options)
+      f.store.readAttempt = readAttempt
+      assert.equal(coldFailure.failure?.code, 'checkpoint_artifact_binding')
+      const empty = f.store.readAttempt(coldFailure.operation.currentAttemptId!)
+      assert.equal(coldFailure.operation.callsUsed, 0)
+      assert.equal(empty.composedInput, null)
+      assert.deepEqual(empty.checkpointRefs, [])
+      assert.deepEqual(empty.dispatchPlans, [])
+      assert.deepEqual(f.store.listResources(empty.id), [])
+      assert.deepEqual(f.store.listJournals(coldFailure.operation.id), [])
+
+      await deliverAgain(coldFailure.operation.id, 'delivery-after-empty-checkpoint-rejection')
+      f.store.readAttempt = id => {
+        const saved = readAttempt(id)
+        return id === empty.id ? { ...saved, composedInput: { ...current.composedInput!, tree: '0'.repeat(40) } } : saved
+      }
+      const conflicting = await runSyncOperation(f.store, active.id, f.options)
+      f.store.readAttempt = readAttempt
+      assert.equal(conflicting.failure?.code, 'candidate_retry_binding')
+      assert.equal(conflicting.operation.callsUsed, 0)
+      assert.deepEqual(f.store.listJournals(conflicting.operation.id), [])
+
+      await deliverAgain(conflicting.operation.id, 'delivery-after-persisted-conflicting-composition-rejected')
+      const delivery = await runSyncOperation(f.store, active.id, f.options)
+      assert.equal(delivery.operation.phase, 'workspace_synced', JSON.stringify({ failure: delivery.failure, calls, verificationCalls }))
+      assert.equal(delivery.operation.callsUsed, 0)
+      assert.equal(calls.length, originalCalls)
+      assert.ok(verificationCalls.length > 0 && verificationCalls.every(id => id === verified.id))
+      assert.equal(delivery.receipt?.actualTree, current.candidate!.tree)
+      assert.deepEqual({ ...f.store.readAttempt(empty.id), status: empty.status }, empty)
+      const layers = (ref: BlobRef) => (JSON.parse(readEvidence(commonDir, ref).toString()) as VerificationResultBlob).layers
+      const delivered = f.store.readAttempt(delivery.operation.currentAttemptId!)
+      assert.deepEqual(layers(delivered.verification!.resultBlob).slice(0, 3), layers(current.verification!.resultBlob).slice(0, 3))
+      assert.notDeepEqual(layers(delivered.verification!.resultBlob)[3], layers(current.verification!.resultBlob)[3])
+      assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index)
+    }
   }
   if (routeChanged) {
     const stage = `partition:${affected.partitionId}:elaboration:seal-routed-draft-provenance`
