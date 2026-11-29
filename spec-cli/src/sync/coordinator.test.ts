@@ -10990,7 +10990,30 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
   const result = await runSyncOperation(store, active.id, f.options)
   if (reviewRejected) assert.equal(reviewSeedSha, contentHash(drafts.get('elaboration_generate')!.text), 'review拒绝final不得冒充generation业务行原稿')
   if (mixedAncestors) assert.equal(mixedLabelSeen, false, '较新Git稿不得触发更早Native材料的提示、诊断或provenance')
-  assert.deepEqual(calls.filter(call => call.startsWith('retry:')), mixedAncestors ? ['retry:code_behavior_analyze', 'retry:code_behavior_review', 'retry:elaboration_generate', 'retry:elaboration_generate', 'retry:elaboration_review'] : bindingMismatch === 'owner' || bindingMismatch.startsWith('p1-') ? [] : bindingMismatch !== 'none' ? ['retry:code_behavior_analyze'] : ['retry:code_behavior_analyze', 'retry:code_behavior_review', 'retry:elaboration_generate', 'retry:elaboration_review'], JSON.stringify({ failure: result.failure, phase: result.operation.phase }))
+  const corruptedApproval = bindingMismatch === 'plan' || bindingMismatch === 'readset'
+  assert.deepEqual(calls.filter(call => call.startsWith('retry:')), mixedAncestors ? ['retry:code_behavior_analyze', 'retry:code_behavior_review', 'retry:elaboration_generate', 'retry:elaboration_generate', 'retry:elaboration_review'] : corruptedApproval || bindingMismatch === 'owner' || bindingMismatch.startsWith('p1-') ? [] : bindingMismatch !== 'none' ? ['retry:code_behavior_analyze'] : ['retry:code_behavior_analyze', 'retry:code_behavior_review', 'retry:elaboration_generate', 'retry:elaboration_review'], JSON.stringify({ failure: result.failure, phase: result.operation.phase }))
+  if (corruptedApproval) {
+    const [current] = store.listAttempts(active.id)
+    const originalLocalApprovals = originalRefs.map(({ bytes }) => JSON.parse(bytes.toString()) as { stage: string; resultRef: BlobRef })
+      .filter(wrapper => wrapper.stage.startsWith('partition:') && wrapper.stage.endsWith(':analysis'))
+    assert.equal(result.failure?.code, 'p0_approval_evidence_invalid')
+    assert.match(result.failure.message, /原P0 owner的计划、local或组合输入失配/)
+    const [auditRef] = result.failure.evidenceRefs
+    const audit = JSON.parse(readEvidence(f.input.source.commonDir, auditRef).toString()) as {
+      version: string; decisions: { status: string; source?: { operationId: string; attemptId: string; resultRef: BlobRef } }[]
+    }
+    assert.equal(audit.version, 'p0-approval-audit-v1')
+    const blocked = audit.decisions.filter(decision => decision.status === 'blocked')
+    assert.ok(blocked.length > 0)
+    for (const { source } of blocked) {
+      assert.ok(source)
+      assert.equal(source.operationId, oldOperation.id)
+      assert.equal(source.attemptId, oldAttempt.id)
+      assert.ok(originalLocalApprovals.some(wrapper => source.resultRef.sha256 === wrapper.resultRef.sha256))
+    }
+    assert.deepEqual(current.dispatchPlans, [])
+    assert.equal(result.operation.callsUsed, 0)
+  }
   if (bindingMismatch === 'owner' || bindingMismatch === 'p1-owner') assert.match(result.failure!.message, /草稿owner\/schema\/path或保活ref不匹配/)
   if (bindingMismatch === 'p1-schema') assert.match(result.failure!.message, /草稿seed没有精确只读schema/)
   if (bindingMismatch === 'p1-irrelevant-owner') {
