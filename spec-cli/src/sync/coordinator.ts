@@ -2627,8 +2627,9 @@ type HistoricalElaborationAuthor = {
   generationInputDigest: string
   comparison?: HistoricalP1Comparison
 }
+type IdenticalP1AuthorProof = Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>
 type IdenticalP1Author = ElaborationCrossFreezeAuthor & {
-  proof: Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>
+  proof: IdenticalP1AuthorProof
   approval: NonNullable<ElaborationCrossFreezeAuthor['approval']>
   p0?: CodeBehaviorEvidence
   authorDigest: string
@@ -2763,7 +2764,7 @@ function identicalCrossFreezeP1Author(
 
 function readIdenticalCrossFreezeP1Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, result: Pick<SavedElaboration, 'inputDigest' | 'partitionBinding'>,
-  author: HistoricalElaborationAuthor, marker: Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>,
+  author: HistoricalElaborationAuthor, marker: IdenticalP1AuthorProof,
 ): IdenticalP1Author | null {
   const plan = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result
   if (!plan) return null
@@ -2833,7 +2834,7 @@ function crossFreezeP1RoundSource(store: SyncStore, operation: SyncOperation, re
 
 function authenticateIdenticalP1Generation(
   store: SyncStore, operation: SyncOperation, owner: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
-  marker: IdenticalP1Author['proof'],
+  marker: IdenticalP1AuthorProof,
 ): { generation: HistoricalElaborationAuthor['generation']; material: IdenticalP1Author } | null {
   const source = crossFreezeP1RoundSource(store, operation, result, round)
   if (!source) return null
