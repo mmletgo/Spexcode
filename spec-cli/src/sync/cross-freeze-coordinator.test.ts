@@ -47,12 +47,14 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, hideCurrentReview: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true, scopedOracle: true },
 ] as const
 
 for (const scenario of scenarios) test(
   '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
     : 'hideCurrentReview' in scenario ? ('unchangedTree' in scenario ? 'whole 冷恢复缺少承接的原独审' : 'whole 冷恢复缺少当前独审原件')
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
+    : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
     : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
@@ -65,6 +67,7 @@ for (const scenario of scenarios) test(
   const challengeApproval = 'challengeApproval' in scenario
   const unchangedTree = 'unchangedTree' in scenario
   const sameCommitPolicy = 'sameCommitPolicy' in scenario
+  const scopedOracle = 'scopedOracle' in scenario
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -94,7 +97,7 @@ for (const scenario of scenarios) test(
     .replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', importTest)
   write(importSpec, renamed(exportSpec))
   write(importSource, 'export class ImportService {}\n')
-  write(importTest, 'import assert from "node:assert/strict"\n')
+  write(importTest, 'import assert from "node:assert/strict"\nimport test from "node:test"\nimport { ImportService } from "../src/import.js"\ntest("import-oracle", () => assert.equal(ImportService.name, "ImportService"))\n')
   write('.spec/spexcode.json', JSON.stringify({ mainBranch, harnesses: [] }))
   git(root, 'init', '-q', '-b', mainBranch)
   const commit = (message: string) => {
@@ -117,7 +120,8 @@ for (const scenario of scenarios) test(
     version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths: ['src'], readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
     targets: [{ nodeId: 'export-contract', path: exportSpec }, { nodeId: 'import-contract', path: importSpec }],
-    facts: [], verifications: [], mandatoryTests: [],
+    facts: [], verifications: scopedOracle ? [{ definition: { id: 'VERIFY-IMPORT-ORACLE', command: `node --test ${importTest}`, cwd: '.', timeoutMs: 10_000 },
+      environment: { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64', memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } }] : [], mandatoryTests: [],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
   }
   const admit = async (input: typeof oldInput, name: string, retryOf?: string) => {
@@ -275,7 +279,8 @@ for (const scenario of scenarios) test(
     assert.equal(ancestry.fromAttemptId, oldAttempt.id)
   }
   if (sameCommitPolicy) {
-    plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy!, maxParallel: 2 } }
+    plan = scopedOracle ? { ...plan, mandatoryTests: [{ verificationId: 'VERIFY-IMPORT-ORACLE', testPath: importTest, testId: 'import-oracle' }] }
+      : { ...plan, partitionPolicy: { ...plan.partitionPolicy!, maxParallel: 2 } }
     options.plan = plan
   } else if (unchangedTree) {
     git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
@@ -388,7 +393,9 @@ for (const scenario of scenarios) test(
     assert.equal(accepted.analysis.inheritedReview, true)
     assert.equal(accepted.analysis.crossFreezeAuthor?.version, 'code-behavior-identical-author-v1')
     assert.deepEqual(accepted.analysis.crossFreezeAuthor?.oldResultRef, oldStages.get(analysisKey)!.resultRef)
-    assert.deepEqual(currentCalls, [])
+    assert.deepEqual(currentCalls.map(({ owner, purpose }) => ({ owner, purpose })), scopedOracle ? [
+      { owner: affected, purpose: 'code_behavior_analyze' }, { owner: affected, purpose: 'code_behavior_review' },
+    ] : [])
   } else if (canonicalCheckout) {
     const reusedCalls = currentCalls.filter(call => call.owner === unaffected)
     assert.deepEqual(reusedCalls.map(call => call.purpose), [
