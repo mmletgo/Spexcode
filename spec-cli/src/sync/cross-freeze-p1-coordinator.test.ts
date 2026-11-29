@@ -43,6 +43,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
   'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
   'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role',
+  'identical-visible-tree-p2-builder-planning-formal-retry-precise',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -54,6 +55,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const plannedBuilder = mode.startsWith('identical-visible-tree-p2-builder-planning')
   const formalP2Retry = mode.startsWith('identical-visible-tree-p2-builder-planning-formal-retry')
   const wrongExpansionRole = mode === 'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role'
+  const preciseP2Retry = mode === 'identical-visible-tree-p2-builder-planning-formal-retry-precise'
   const formalP2RetryCalls = mode.endsWith('generation-budget') ? 2 : 1
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
@@ -159,8 +161,11 @@ contract-schema: sync-v1
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
   }
   const admit = async (input: typeof oldInput, name: string) => {
-    const executionScope = { paths: [...targets.map(target => target.path), ...sourcePaths], contractIds: [], flowIds: [] }
-    const selected = operatorChallenge || retryImpactFormat ? store.readBaselineSelection(input.source, executionScope.paths.map(path => ({ kind: 'path' as const, path }))) : undefined
+    const executionScope = { paths: [...targets.map(target => target.path), ...sourcePaths, ...(preciseP2Retry ? ['tests/export.test.mjs'] : [])], contractIds: [], flowIds: [] }
+    const resources = executionScope.paths.map(path => ({ kind: 'path' as const, path }))
+    const ids = preciseP2Retry ? parseContract({ nodeId: 'export-contract', path: targetPath, source: targetSources.get(targetPath)! }).contract!.items
+      .filter(item => item.kind !== 'VERIFY').map(item => ({ kind: item.kind === 'FLOW' ? 'flow' as const : 'contract' as const, id: item.id })) : []
+    const selected = operatorChallenge || retryImpactFormat || preciseP2Retry ? store.readBaselineSelection(input.source, [...resources, ...ids]) : undefined
     if (selected && !('selection' in selected)) assert.fail(selected.failure.message)
     const next = store.admitAndEnqueue(await prepareSyncAdmission(input, plan, {
       ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && !reuseBuilder && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
@@ -360,7 +365,7 @@ contract-schema: sync-v1
   assert.equal(first.failure?.message, candidateReview ? stopAfterCandidateReview : stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
   assert.equal(first.operation.phase, 'failed')
   assert.deepEqual(calls.map(call => call.purpose), [
-    ...specToCode || reuseBuilder ? [] : targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
+    ...((!specToCode && !reuseBuilder) || preciseP2Retry ? targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']) : []),
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
     ...plannedBuilder ? ['implementation_plan'] : [],
     ...reuseBuilder ? ['code_generate'] : [],
@@ -445,6 +450,11 @@ contract-schema: sync-v1
       assert.equal(expanded.crossFreezeBinding, undefined)
       assert.ok(expanded.contractScopeExpansions?.length)
       assert.notDeepEqual(expanded.scope.contractIds, originalCurrent.scope.contractIds)
+      if (preciseP2Retry) {
+        assert.ok(originalCurrent.baselineSelection)
+        assert.equal(expanded.baselineSelection?.digest, originalCurrent.baselineSelection.digest)
+        assert.equal(expanded.readSetDigest, originalCurrent.readSetDigest)
+      }
     }
     if (!reuseBuilder) {
       assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
