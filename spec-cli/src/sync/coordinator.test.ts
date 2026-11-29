@@ -1738,7 +1738,7 @@ function gitReadCounter(directory: string): { reset(): void; entries(): string[]
     },
   }
 }
-async function fixture(t: test.TestContext, budget: import('./operation-types.js').SyncBudget = { maxAttempts: 3, maxCalls: 16, maxRepairs: 2, timeoutMs: 300_000 }, adopt = false, specSource = original, projectId = 'project', factsSource = specSource, planPatch: Partial<SyncCoordinatorPlan> = {}, controlledEdit?: { original: string; replacement: string; intent: string; testPath: string }, origin: 'spec' | 'code' | 'combined' = 'spec', model?: string, precise: boolean | SyncOperation['scope'] = false, extraSpecs: Readonly<Record<string, string>> = {}, committedInput = false, syncSettings?: import('./settings.js').SyncSettings, postCommitOracleEdit = false, canonicalProtocol = false) {
+async function fixture(t: test.TestContext, budget: import('./operation-types.js').SyncBudget = { maxAttempts: 3, maxCalls: 16, maxRepairs: 2, timeoutMs: 300_000 }, adopt = false, specSource = original, projectId = 'project', factsSource = specSource, planPatch: Partial<SyncCoordinatorPlan> = {}, controlledEdit?: { original: string; replacement: string; intent: string; testPath: string }, origin: 'initial' | 'spec' | 'code' | 'combined' = 'spec', model?: string, precise: boolean | SyncOperation['scope'] = false, extraSpecs: Readonly<Record<string, string>> = {}, committedInput = false, syncSettings?: import('./settings.js').SyncSettings, postCommitOracleEdit = false, canonicalProtocol = false) {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'sync-coordinator-'))), root = join(parent, 'source'), managedRoot = join(parent, 'managed'), artifactRoot = join(parent, 'artifacts')
   mkdirSync(root); mkdirSync(managedRoot, { mode: 0o700 }); mkdirSync(artifactRoot, { mode: 0o700 }); cpSync(fixturePath, root, { recursive: true })
   const targetPath = `.spec/${projectId}/export-contract/spec.md`
@@ -10578,8 +10578,8 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale
 })
 
 test('Coordinator 合法file-writer新增源码测试null扩域后仅续原候选评审', async t => {
-  const raw = original.split('## expanded spec')[0].replace(/^code:\n(?:  -.*\n)+/m, '').replace('contract-schema: sync-v1\n', '')
-  const f = await fixture(t, { mode: 'unlimited' }, false, raw, 'project', original, { version: 'sync-coordinator-v2', agentWorkflow: 'native-worktree-v1', direction: 'spec_to_code', writePaths: ['.spec', 'src', 'tests/planned-new.test.mjs'], sourcePaths: ['src'], partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 }, commitTrigger: { before: null, paths: [contractPath] } }, undefined, 'spec', 'claude:default', true)
+  const unmappedSpec = original.replace(/^code:\n  - src\/export\.js#ExportService\n/m, '')
+  const f = await fixture(t, { mode: 'unlimited' }, false, unmappedSpec, 'project', unmappedSpec, { version: 'sync-coordinator-v2', agentWorkflow: 'native-worktree-v1', direction: 'spec_to_code', writePaths: ['.spec', 'src', 'tests/planned-new.test.mjs'], sourcePaths: ['src'], partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 }, commitTrigger: { before: null, paths: [contractPath] } }, undefined, 'initial', 'claude:default', true)
   const newSource = 'src/planned-new.js', newTest = 'tests/planned-new.test.mjs', calls: { attempt: number; purpose: string }[] = []
   f.options.runner = async request => {
     f.calls.push(request)
@@ -10588,14 +10588,12 @@ test('Coordinator 合法file-writer新增源码测试null扩域后仅续原候�
     let output: unknown, witness: ReturnType<typeof nativeWorktreeResult> | undefined
     if (request.purpose === 'code_behavior_analyze') {
       const { task } = readCodeBehaviorContext(request, f.input.source.commonDir)
-      output = { changes: (task.requiredChangedPaths as string[]).map(path => ({ kind: 'refactor', paths: [path], affectedIds: [], ruleIds: [], originalIntent: '遵守导出明确原意', previousBehavior: '导出任务结果不变', sourceBehavior: '内部实现文字编辑，导出结果不变', deliveryBehavior: '共同已验证语义不变', evidence: `冻结源码/断言 ${path}`, counterexample: '重复COMPLETE保首次结果，未改变此断言' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
+      output = { changes: (task.requiredChangedPaths as string[]).map(path => ({ kind: 'refactor', paths: [path], affectedIds: ['RULE-EXPORT-05'], ruleIds: ['RULE-EXPORT-05'], originalIntent: '遵守导出原意', previousBehavior: '现有测试固定导出义务', sourceBehavior: '导出业务和验收保持', deliveryBehavior: '将既有义务绑定到新实现', evidence: `冻结规范及验收 ${path}`, counterexample: '重复COMPLETE保首次结果' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
     } else if (request.purpose === 'code_behavior_review') {
       const { task, pendingAnalysis } = readCodeBehaviorContext(request, f.input.source.commonDir)
       output = { inputDigest: request.inputDigest, analysisDigest: pendingAnalysis!.analysisDigest, verdict: 'accept', checkedPaths: task.requiredChangedPaths, checkedChangeIds: pendingAnalysis!.analysis.changes.map(change => change.id), findings: [] }
     } else if (request.purpose === 'elaboration_generate') {
-      const generated = rows(original)
-      for (const change of generated.changes) { change.code = []; for (const rows of Object.values(change.tables)) for (const row of rows) if (typeof row.source === 'string' && row.source.startsWith('code:')) row.source = 'derived:REQ-EXPORT-01' }
-      output = adaptElaborationNativeOutput(request, generated)
+      output = elaborationDraftFixtureOutput(request, f.input.source.commonDir, rows(unmappedSpec))
     } else if (request.purpose === 'elaboration_review') output = { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
     else if (request.purpose === 'implementation_plan') output = { version: 'sync-implementation-plan-v1', paths: [newSource, newTest] }
     else if (request.purpose === 'code_generate') {
