@@ -71,6 +71,7 @@ test('selects the nearest genuine old initial by admission order and preserves a
   const result = selectCrossFreezeSource(f.store, current)
   assert.ok(result)
   assert.equal(result.operation.id, latest.id)
+  assert.equal(result.legacyImpactEligible, true)
   assert.deepEqual(result.attempts.map(attempt => attempt.id), [last.attempt.id])
   assert.deepEqual(result.provenance.changes.map(change => change.path), ['shared.txt'])
   assert.equal(selectCrossFreezeSource(f.store, current, { oldOperationId: current.id }), null)
@@ -92,7 +93,7 @@ test('rejects live old resources until the original resource is formally removed
   const resource = f.store.planResource(claimed.fence, { key: 'review', kind: 'native_session', payloadDigest: 'resource',
     inputId: original.input.id, candidateDigest: null, planBlob: checkpointRef, checkpointRef })
   const current = f.admit(await f.next('New input.\n'), 'current')
-  const options = { oldOperationId: original.id }
+  const options = { oldOperationId: original.id, allowEquivalenceOnly: true } as const
   assert.equal(f.store.readOperation(original.id).phase, 'superseded')
   assert.equal(selectCrossFreezeSource(f.store, current, options), null)
   const terminal = f.put({ phase: 'terminal' })
@@ -102,6 +103,45 @@ test('rejects live old resources until the original resource is formally removed
   f.store.recordResourceCheckpoint(resource.id, { operationId: original.id, attemptId: claimed.attempt.id, inputId: original.input.id,
     candidateDigest: null, phase: 'removed', expectedCheckpointRef: terminal, checkpointRef: f.put({ phase: 'removed' }) })
   assert.equal(selectCrossFreezeSource(f.store, current, options)?.attempts[0].id, claimed.attempt.id)
+})
+
+test('discovers settled original evidence for another initial at the same exact commit without enabling impact review', async t => {
+  const f = await fixture(t), input = await f.snapshot()
+  const original = f.admit(input, 'source')
+  const claimed = f.start(original)
+  f.fail(claimed)
+  const current = f.admit(input, 'current', { scope: { ...original.scope, paths: ['.spec/demo'] } })
+  assert.notEqual(current.id, original.id)
+  assert.equal(current.input.id, original.input.id)
+  const options = { oldOperationId: original.id, allowEquivalenceOnly: true } as const
+  const selected = selectCrossFreezeSource(f.store, current, options)
+  assert.ok(selected)
+  assert.equal(selected.operation.id, original.id)
+  assert.deepEqual(selected.attempts.map(attempt => attempt.id), [claimed.attempt.id])
+  assert.equal(selected.legacyImpactEligible, false)
+  assert.deepEqual(selected.provenance.previous, selected.provenance.current)
+  assert.deepEqual(selected.provenance.changes, [])
+  assert.equal(selected.provenance.patch, '')
+  assert.equal(selectCrossFreezeSource(f.store, current, { oldOperationId: original.id }), null)
+})
+
+test('discovers historical evidence when the global plan or entry raw changed, preserving strict impact review eligibility', async t => {
+  const f = await fixture(t), original = f.admit(f.first, 'source')
+  f.fail(f.start(original))
+  const changedPlan = f.put({ ...f.plan, facts: [{ source: 'policy', text: 'Changed globally.' }] })
+  const policy = f.admit(await f.next('New policy.\n'), 'policy', { planBlob: changedPlan, policyDigest: changedPlan.sha256 })
+  f.intent('Changed entry requirements.')
+  f.commit()
+  const changed = f.admit(await f.snapshot(), 'changed')
+  for (const [operation, expectedPaths] of [[policy, ['shared.txt']], [changed, [f.path, 'shared.txt']]] as const) {
+    const explicit = { oldOperationId: original.id }
+    const selected = selectCrossFreezeSource(f.store, operation, { ...explicit, allowEquivalenceOnly: true })
+    assert.ok(selected)
+    assert.equal(selected.operation.id, original.id)
+    assert.equal(selected.legacyImpactEligible, false)
+    assert.deepEqual(selected.provenance.changes.map(change => change.path), expectedPaths)
+    assert.equal(selectCrossFreezeSource(f.store, operation, explicit), null)
+  }
 })
 
 test('rejects a different frozen policy, changed raw request, dirty old freeze and non-initial current request', async t => {
@@ -117,16 +157,16 @@ test('rejects a different frozen policy, changed raw request, dirty old freeze a
   f.intent('Original user requirements.')
   f.commit()
   const code = f.admit(await f.snapshot(), 'code', { origin: 'code' })
-  assert.equal(selectCrossFreezeSource(f.store, code, { oldOperationId: original.id }), null)
+  assert.equal(selectCrossFreezeSource(f.store, code, { oldOperationId: original.id, allowEquivalenceOnly: true }), null)
   f.intent('Dirty worktree request.')
   const dirty = f.admit(await f.snapshot(false), 'dirty')
   f.fail(f.start(dirty))
   f.intent('Original user requirements.')
   const next = f.admit(await f.next('A new committed snapshot.\n'), 'next')
-  assert.equal(selectCrossFreezeSource(f.store, next, { oldOperationId: dirty.id }), null)
+  assert.equal(selectCrossFreezeSource(f.store, next, { oldOperationId: dirty.id, allowEquivalenceOnly: true }), null)
   f.fail(f.start(next))
   const retry = f.admit(next.input, 'retry', { retryOf: next.id })
-  assert.equal(selectCrossFreezeSource(f.store, retry, { oldOperationId: original.id }), null)
+  assert.equal(selectCrossFreezeSource(f.store, retry, { oldOperationId: original.id, allowEquivalenceOnly: true }), null)
 })
 
 test('rejects a pending private-delivery journal and reads the closed receipt without altering it', async t => {

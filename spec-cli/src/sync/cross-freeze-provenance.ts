@@ -46,12 +46,13 @@ function changesEmptyDirectory(commonDir: string, beforeTree: string, afterTree:
   return raw.toString('utf8').split('\0').some((record, index) => index % 2 === 0 && record.split(' ').includes(emptyTree))
 }
 
-/** 提供两次冻结间供当前独审逐项核对的完整 Git 差量。 */
-export function deriveCrossFreezeProvenance(previous: InputSnapshot, current: InputSnapshot): CrossFreezeProvenance | null {
+/** 提供两次冻结的精确 Git 差量，同提交只供程序核对等价性。 */
+export function deriveCrossFreezeProvenance(previous: InputSnapshot, current: InputSnapshot, options: { allowSameCommit?: true } = {}): CrossFreezeProvenance | null {
   const source = canonicalSnapshotSource(current.source), { commonDir } = source
-  if (previous.headCommit === current.headCommit || !isDeepStrictEqual(previous.source, source)
+  const sameCommit = previous.headCommit === current.headCommit
+  if ((sameCommit && !options.allowSameCommit) || !isDeepStrictEqual(previous.source, source)
     || !hasOriginalHistory(source) || !exactTree(previous) || !exactTree(current)
-    || !isSourceCommitAncestor(commonDir, previous.headCommit, current.headCommit)) return null
+    || (!sameCommit && !isSourceCommitAncestor(commonDir, previous.headCommit, current.headCommit))) return null
 
   const before = new Map(verifySnapshot(previous).map(entry => [entry.path, objectEntry(entry)]))
   const after = new Map(verifySnapshot(current).map(entry => [entry.path, objectEntry(entry)]))
