@@ -1991,7 +1991,7 @@ async function rejectedReviewFixture(f: Awaited<ReturnType<typeof fixture>>, req
       const rejectedOutput = text === undefined ? undefined : rejectedFinalOutput(text, prompt, execution, identity)
       const record: NativeRunRecord = { session: sessionId, status: 'error', harnessSessionId: identity.threadId, createRequestId: contentHash(key), createPayloadHash: contentHash(JSON.stringify({ prompt, parent: null, launcher: null, ...(base?.trim() ? { base: base.trim() } : {}), structuredExecution: execution })), structuredExecution: { ...execution, ...identity, state: 'failed', errorCode: 'structured_output_format_invalid', error: message, rejectedOutput, ...(failedWorktree ? { failedWorktree } : {}), cancellation: { reason: 'cancelled', requestedAt: Date.now(), nativeStopped: true, acknowledged: true, nativeStatus: 'stopped' } } }
       records.set(sessionId, record)
-      writeRecord({ governed: false, worktreePath: f.root, branch: null, title: null, name: null, parent: null, issues: [], issue: null, proposal: null, merges: 0, note: null, sortKey: null, createdAt: Date.now(), harness: 'codex', runtimeStartToken: null, stopped: false, archived: false, closedAt: null, launcher: null, launchCmd: null, launchOwner: null, ...record })
+      writeRecord({ governed: false, worktreePath: failedWorktree?.worktreePath ?? f.root, branch: null, title: null, name: null, parent: null, issues: [], issue: null, proposal: null, merges: 0, note: null, sortKey: null, createdAt: Date.now(), harness: 'codex', runtimeStartToken: null, stopped: false, archived: false, closedAt: null, launcher: null, launchCmd: null, launchOwner: null, ...record })
       throw new StructuredSessionError('structured_output_format_invalid', message, { sessionId, ...identity, rejectedOutput, ...(failedWorktree ? { failedWorktree } : {}) })
     },
   } })(request)
@@ -10849,25 +10849,32 @@ for (const failureKind of ['format', 'business', 'protocol'] as const) for (cons
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [false] : [false, true]) for (const legacyP1 of !partitioned && legacyP0 ? [false, true] : [false]) for (const mixedAncestors of legacyP1 ? [false, true] : [false]) for (const reviewRejected of legacyP1 && !mixedAncestors ? [false, true] : [false]) for (const unprovenAncestor of partitioned ? [false, true] : [false]) for (const bindingMismatch of partitioned && !unprovenAncestor ? ['none', 'schema', 'owner', 'plan', 'readset', 'p1-schema', 'p1-owner', 'p1-irrelevant-owner'] as const : ['none'] as const) test(`正式retryOf换模型并SQLite重启保留P0/P1原Git稿与八项后置发现 ${partitioned ? 'partition' : 'whole'} unproven=${unprovenAncestor} legacyP0=${legacyP0} legacyP1=${legacyP1} mixed=${mixedAncestors} reviewRejected=${reviewRejected} binding=${bindingMismatch}`, async t => {
+for (const partitioned of [false, true]) for (const historical of partitioned ? ['none'] : ['none', 'p0', 'p1', 'p1-review', 'p1-mixed']) for (const unprovenAncestor of partitioned ? [false, true] : [false]) for (const bindingMismatch of partitioned && !unprovenAncestor ? ['none', 'schema', 'owner', 'plan', 'readset', 'p1-schema', 'p1-owner', 'p1-irrelevant-owner'] as const : ['none'] as const) test(`正式retryOf换模型并SQLite重启核P0/P1原稿与八项后置发现 ${partitioned ? 'partition' : 'whole'} historical=${historical} unproven=${unprovenAncestor} binding=${bindingMismatch}`, async t => {
+  const legacyP0 = historical === 'p0', legacyP1 = historical.startsWith('p1')
+  const mixedAncestors = historical === 'p1-mixed', reviewRejected = historical === 'p1-review'
   const plan = partitioned ? { version: 'sync-coordinator-v2' as const, direction: 'code_to_spec' as const, sourcePaths: ['src'], writePaths: ['.spec'], partitionPolicy: { version: 'sync-partition-policy-v1' as const, maxReadBytes: 524288, maxParallel: 1 }, commitTrigger: { before: null, paths: ['src/export.js'] } } : {}
   const f = await fixture(t, { maxAttempts: 1, maxCalls: 12, maxRepairs: 0, timeoutMs: 120_000 }, false, original, 'project', original, { ...plan, agentWorkflow: 'native-worktree-v1' }, undefined, 'code', 'zcode:fixture/old', partitioned)
-  if (legacyP0) {
+  if (legacyP0 || legacyP1) {
     const claim = f.store.claimAttempt({ operationId: f.operation.id, source: f.input.source, scope: f.operation.scope, leaseMs: 30_000, expectedMessageId: f.operation.dispatchMessageId })
-    f.store.reserveDispatch(claim.fence, { key: `sync:${claim.attempt.id}:legacy-read-p0`, purpose: 'code_behavior_analyze', requestDigest: contentHash('既有只读P0请求不补协议') })
+    if (legacyP0) f.store.reserveDispatch(claim.fence, { key: `sync:${claim.attempt.id}:legacy-read-p0`, purpose: 'code_behavior_analyze', requestDigest: contentHash('既有只读P0请求不补协议') })
     if (legacyP1) f.store.reserveDispatch(claim.fence, { key: `sync:${claim.attempt.id}:legacy-read-p1`, purpose: 'elaboration_generate', requestDigest: contentHash('既有只读P1请求不补协议') })
   }
   let store = f.store, active = f.operation, retry = false, unproven = false
   let reviewSeedSha: string | undefined
+  let originalP0ReviewInput: ReturnType<typeof readCodeBehaviorContext>['pendingAnalysis']
   let mixedLabelSeen: boolean | undefined, latestDraft: { text: string; oid: string; schemaDigest: string } | undefined
   const drafts = new Map<string, { text: string; oid: string; schema: Buffer }>(), calls: string[] = []
   const ids = [...Array.from({ length: 6 }, (_, index) => `RULE-EXPORT-0${index + 1}`), 'STEP-EXPORT-01', 'STEP-EXPORT-02']
   f.options.runner = async request => {
     calls.push(`${retry ? 'retry' : 'old'}:${request.purpose}`)
     const attempt = store.readAttempt(store.readOperation(active.id).currentAttemptId!), seed = request.worktree!
-    if (request.purpose === 'elaboration_review' && !retry && reviewRejected) return rejectedReviewFixture(f, request, '{ORIGINAL_REVIEW_REJECTED_FINAL', '原独审JSON语法错误，不是业务行')
+    const workspace = join(f.parent, `retry-lineage-${calls.length}`)
+    if (request.purpose === 'elaboration_review' && !retry && reviewRejected) {
+      f.git('worktree', 'add', '--detach', workspace, seed.baseCommit)
+      return rejectedReviewFixture(f, request, '{ORIGINAL_REVIEW_REJECTED_FINAL', '原独审JSON语法错误，不是业务行', nativeWorktreeResult(workspace, seed))
+    }
     if (request.purpose === 'elaboration_review') throw Object.assign(new Error('新P1已基于原稿通过程序门，在新独审入口停止'), { code: 'unsupported' })
-    const path = /草稿文件=([^\s；]+)/.exec(request.prompt)?.[1], workspace = join(f.parent, `retry-lineage-${calls.length}`)
+    const path = /草稿文件=([^\s；]+)/.exec(request.prompt)?.[1]
     f.git('worktree', 'add', '--detach', workspace, seed.baseCommit)
     if (unproven) {
       assert.ok(path)
@@ -10876,35 +10883,53 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
       store.requestControl(active.id, 'pause')
       throw new StructuredSessionError('native_worktree_result_invalid', '受控模拟Native身份认证失败，该稿不得复用', { failedWorktree: nativeWorktreeResult(workspace, seed) })
     }
-    const task = nativeTask(request, f.input.source.commonDir) as { requiredChangedPaths: string[]; postGateReview?: import('./code-behavior.js').CodeBehaviorPostGateReview[] }
+    const task = nativeTask(request, f.input.source.commonDir) as { requiredChangedPaths: string[]; direction?: string | null; postGateReview?: import('./code-behavior.js').CodeBehaviorPostGateReview[] }
     if (retry && request.purpose !== 'code_behavior_review') {
       assert.ok(path)
       if (bindingMismatch !== 'none' && (!bindingMismatch.startsWith('p1-') || request.purpose === 'elaboration_generate')) {
         assert.equal(existsSync(join(workspace, path)), false, 'schema/plan/readset不匹配不得把旧JSON带到新seed')
         throw Object.assign(new Error('绑定反例已核新seed无旧材料'), { code: 'unsupported' })
       }
-      if (reviewRejected && request.purpose === 'elaboration_generate') reviewSeedSha = contentHash(readFileSync(join(workspace, path)))
-      const old = drafts.get(request.purpose)!, newestGit = mixedAncestors && attempt.number === 2 && request.purpose === 'elaboration_generate'
-      if (newestGit) {
-        mixedLabelSeen = /旧只读Native成功结构化输出/.test(request.prompt)
-        assert.equal(mixedLabelSeen, false, '较新Git稿不能混入更早Native材料标签')
-        assert.match(request.prompt, /output_json/); assert.doesNotMatch(request.prompt, /materialErrors|refactor_business_meaning_changed/)
-        assert.equal(readTree(f.input.source.commonDir, seed.tree).find(entry => entry.path === path)!.oid, latestDraft!.oid)
-        assert.equal(contentHash(readFileSync(join(workspace, path.replace(/\.json$/, '.schema.json')))), latestDraft!.schemaDigest)
+      if (legacyP0 && request.purpose === 'code_behavior_analyze') {
+        assert.equal(existsSync(join(workspace, path)), false, '旧v7分析不得预填新v8作者稿')
+        assert.equal(task.direction, null)
+        assert.equal(task.postGateReview, undefined, '旧v7批准不能给新分析提供P0后置修复授权')
+        assert.doesNotMatch(request.prompt, /旧只读Native成功结构化输出/)
+      } else {
+        if (reviewRejected && request.purpose === 'elaboration_generate') reviewSeedSha = contentHash(readFileSync(join(workspace, path)))
+        const old = drafts.get(request.purpose)!, newestGit = mixedAncestors && attempt.number === 2 && request.purpose === 'elaboration_generate'
+        if (newestGit) {
+          mixedLabelSeen = /旧只读Native成功结构化输出/.test(request.prompt)
+          assert.equal(mixedLabelSeen, false, '较新Git稿不能混入更早Native材料标签')
+          assert.match(request.prompt, /output_json/); assert.doesNotMatch(request.prompt, /materialErrors|refactor_business_meaning_changed/)
+          assert.equal(readTree(f.input.source.commonDir, seed.tree).find(entry => entry.path === path)!.oid, latestDraft!.oid)
+          assert.equal(contentHash(readFileSync(join(workspace, path.replace(/\.json$/, '.schema.json')))), latestDraft!.schemaDigest)
+        }
+        assert.equal(readFileSync(join(workspace, path), 'utf8'), newestGit ? latestDraft!.text : old.text, '正式retry必须overlay祖先原JSON，不能从零创建')
+        if (!newestGit) assert.equal(readTree(f.input.source.commonDir, seed.tree).find(entry => entry.path === path)!.oid, old.oid)
+        assert.deepEqual(readFileSync(join(workspace, path.replace(/\.json$/, '.schema.json'))), old.schema)
+        if (request.purpose === 'code_behavior_analyze') {
+          assert.equal(task.postGateReview?.length ?? 0, reviewRejected ? 0 : 1)
+          if (!reviewRejected) assert.deepEqual(task.postGateReview![0].findings.map(item => item.finding), rejectedFindings)
+        } else if (!newestGit) {
+          if (legacyP1) assert.match(request.prompt, /旧只读Native成功结构化输出.*不是历史Git草稿/)
+          for (const finding of rejectedFindings) assert.ok(request.prompt.includes(JSON.stringify(finding)), finding.itemId)
+          if (reviewRejected) {
+            assert.match(request.prompt, /elaboration_review_rejected_output/)
+            assert.match(request.prompt, /ORIGINAL_REVIEW_REJECTED_FINAL/)
+            assert.match(request.prompt, /原独审JSON语法错误，不是业务行/)
+          }
+        }
       }
-      assert.equal(readFileSync(join(workspace, path), 'utf8'), newestGit ? '{NEWER_NATIVE_AUTHENTICATED_GIT_JSON_ERROR' : old.text, '正式retry必须overlay祖先原JSON，不能从零创建')
-      if (!newestGit) assert.equal(readTree(f.input.source.commonDir, seed.tree).find(entry => entry.path === path)!.oid, old.oid)
-      assert.deepEqual(readFileSync(join(workspace, path.replace(/\.json$/, '.schema.json'))), old.schema)
-      if (request.purpose === 'code_behavior_analyze') {
-        if (legacyP0) assert.match(request.prompt, /旧只读Native成功结构化输出.*不是历史Git草稿/)
-        assert.equal(task.postGateReview?.length ?? 0, reviewRejected ? 0 : 1)
-        if (!reviewRejected) assert.deepEqual(task.postGateReview![0].findings.map(item => item.finding), rejectedFindings)
-      } else if (!newestGit) { if (legacyP1) assert.match(request.prompt, /旧只读Native成功结构化输出.*不是历史Git草稿/); for (const finding of rejectedFindings) assert.ok(request.prompt.includes(JSON.stringify(finding)), finding.itemId); if (reviewRejected) { assert.match(request.prompt, /elaboration_review_rejected_output/); assert.match(request.prompt, /ORIGINAL_REVIEW_REJECTED_FINAL/); assert.match(request.prompt, /原独审JSON语法错误，不是业务行/) } }
     }
     let output: unknown
     if (request.purpose === 'code_behavior_analyze') output = { changes: task.requiredChangedPaths.map(path => ({ kind: 'refactor', paths: [path], affectedIds: ids, ruleIds: ids.filter(id => id.startsWith('RULE')), originalIntent: '保全部原业务行', previousBehavior: '原导出语义', sourceBehavior: '实现内部编辑', deliveryBehavior: '原导出语义', evidence: path, counterexample: '不改权限与状态事件' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
     else if (request.purpose === 'code_behavior_review') {
-      const reviewed = readCodeBehaviorContext(request, f.input.source.commonDir).pendingAnalysis! as { analysisDigest: string; analysis: import('./writeback-types.js').CodeBehaviorAnalysis }
+      const reviewed = readCodeBehaviorContext(request, f.input.source.commonDir).pendingAnalysis!
+      if (reviewRejected) {
+        if (!retry) originalP0ReviewInput = reviewed
+        else assert.deepEqual(reviewed, originalP0ReviewInput, '换模型续审仍使用原P0分析和输入摘要')
+      }
       output = { inputDigest: request.inputDigest, analysisDigest: reviewed.analysisDigest, verdict: 'accept', checkedPaths: task.requiredChangedPaths, checkedChangeIds: reviewed.analysis.changes.map(change => change.id), findings: [] }
     } else {
       const changed = rows(original)
@@ -10916,15 +10941,18 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
     }
     const text = mixedAncestors && retry && attempt.number === 1 && request.purpose === 'elaboration_generate' ? '{NEWER_NATIVE_AUTHENTICATED_GIT_JSON_ERROR' : JSON.stringify(output)
     if (!path) {
-      assert.equal(legacyP0, true); assert.equal(retry, false)
+      assert.equal(retry, false)
+      assert.equal(request.purpose.startsWith('code_behavior_') ? legacyP0 : legacyP1, true)
+      assert.equal(seed.mode, 'read')
       drafts.set(request.purpose, { text, oid: execFileSync('git', ['hash-object', '--stdin'], { input: text, encoding: 'utf8' }).trim(), schema: Buffer.from(JSON.stringify(request.schema)) })
-      const records = new Map<string, NativeRunRecord>(), fence = { operationId: active.id, attemptId: attempt.id, generation: attempt.generation, leaseToken: attempt.leaseToken, sourceFingerprint: active.input.source.physicalFingerprint }
+      const fence = { operationId: active.id, attemptId: attempt.id, generation: attempt.generation, leaseToken: attempt.leaseToken, sourceFingerprint: active.input.source.physicalFingerprint }
       return createAttemptRunner(store, fence, { pollMs: 2, runtime: {
-        readRecord: id => records.get(id) ?? null, cancel: async () => { throw new Error('禁止控制真实Native') },
+        readRecord, cancel: async () => { throw new Error('禁止控制真实Native') },
         run: async actual => {
           const execution = structuredExecutionPolicy(actual), key = actual.sessionCreateKey ?? actual.requestKey, sessionId = sessionIdForCreateKey(key), identity = { threadId: `legacy-${key}`, turnId: 'turn' }
           const result = { sessionId, ...identity, output, resultDigest: contentHash(JSON.stringify(output)), worktree: nativeWorktreeResult(workspace, seed) }
-          records.set(sessionId, { session: sessionId, status: 'awaiting', harnessSessionId: identity.threadId, createRequestId: contentHash(key), createPayloadHash: contentHash(JSON.stringify({ prompt: nativeWorktreePrompt(actual.prompt, actual.worktree!), parent: null, launcher: null, base: actual.base, structuredExecution: execution })), structuredExecution: { ...execution, ...identity, state: 'completed', output, resultDigest: result.resultDigest, resultWorktree: result.worktree } })
+          configuredSessionApplication().createSession({ sessionId, status: 'awaiting' })
+          writeRecord({ session: sessionId, governed: true, worktreePath: workspace, base: seed.baseCommit, forkCommit: seed.baseCommit, branch: null, title: null, name: null, parent: null, issues: [], issue: null, proposal: null, merges: 0, note: null, sortKey: null, createdAt: Date.now(), harness: 'zcode', runtimeStartToken: null, stopped: false, archived: false, closedAt: null, launcher: null, launchCmd: null, launchOwner: null, status: 'awaiting', harnessSessionId: identity.threadId, createRequestId: contentHash(key), createPayloadHash: contentHash(JSON.stringify({ prompt: nativeWorktreePrompt(actual.prompt, actual.worktree!), parent: null, launcher: null, base: seed.baseCommit, structuredExecution: execution })), structuredExecution: { ...execution, ...identity, state: 'completed', output, resultDigest: result.resultDigest, resultWorktree: result.worktree } })
           return result
         },
       } })(request)
@@ -10988,9 +11016,49 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
   oldBytes = JSON.stringify({ operation: store.readOperation(oldOperation.id), attempts: store.listAttempts(oldOperation.id), resources: oldAttempt.dispatchPlans.map(dispatch => store.findResource(oldAttempt.id, dispatch.key)) })
   f.useOperation(active); retry = true
   const result = await runSyncOperation(store, active.id, f.options)
+  if (legacyP0) {
+    const original = oldAttempt.checkpointRefs.map(ref => JSON.parse(readEvidence(f.input.source.commonDir, ref).toString()))
+    const current = store.listAttempts(active.id)[0].checkpointRefs.map(ref => JSON.parse(readEvidence(f.input.source.commonDir, ref).toString()))
+    const oldApproval = original.find(wrapper => wrapper.stage === 'analysis'), newApproval = current.find(wrapper => wrapper.stage === 'analysis')
+    assert.equal(oldApproval.guidanceContractVersion, 'code-behavior-guidance-v7')
+    assert.equal(newApproval.guidanceContractVersion, CODE_BEHAVIOR_GUIDANCE_VERSION)
+    assert.notDeepEqual(newApproval.resultRef, oldApproval.resultRef)
+    assert.equal(current.some(wrapper => wrapper.stage.startsWith('analysis:') && wrapper.stage.endsWith('material-provenance')), false)
+    const protocol = current.find(wrapper => wrapper.stage === 'behavior-draft-protocol')
+    assert.equal(JSON.parse(readEvidence(f.input.source.commonDir, protocol.resultRef).toString()).contextTransport, 'git-json-v6')
+  }
   if (reviewRejected) assert.equal(reviewSeedSha, contentHash(drafts.get('elaboration_generate')!.text), 'review拒绝final不得冒充generation业务行原稿')
   if (mixedAncestors) assert.equal(mixedLabelSeen, false, '较新Git稿不得触发更早Native材料的提示、诊断或provenance')
-  assert.deepEqual(calls.filter(call => call.startsWith('retry:')), mixedAncestors ? ['retry:code_behavior_analyze', 'retry:code_behavior_review', 'retry:elaboration_generate', 'retry:elaboration_generate', 'retry:elaboration_review'] : bindingMismatch === 'owner' || bindingMismatch.startsWith('p1-') ? [] : bindingMismatch !== 'none' ? ['retry:code_behavior_analyze'] : ['retry:code_behavior_analyze', 'retry:code_behavior_review', 'retry:elaboration_generate', 'retry:elaboration_review'], JSON.stringify({ failure: result.failure, phase: result.operation.phase }))
+  const expectedCalls = bindingMismatch === 'none' ? [
+    ...reviewRejected ? [] : ['retry:code_behavior_analyze'],
+    'retry:code_behavior_review',
+    'retry:elaboration_generate',
+    ...mixedAncestors ? ['retry:elaboration_generate'] : [],
+    'retry:elaboration_review',
+  ] : bindingMismatch === 'schema' ? ['retry:code_behavior_analyze'] : []
+  assert.deepEqual(calls.filter(call => call.startsWith('retry:')), expectedCalls, JSON.stringify({ failure: result.failure, phase: result.operation.phase }))
+  if (bindingMismatch === 'plan' || bindingMismatch === 'readset') {
+    const [current] = store.listAttempts(active.id)
+    const originalLocalApprovals = originalRefs.map(({ bytes }) => JSON.parse(bytes.toString()) as { stage: string; resultRef: BlobRef })
+      .filter(wrapper => wrapper.stage.startsWith('partition:') && wrapper.stage.endsWith(':analysis'))
+    assert.equal(result.failure?.code, 'p0_approval_evidence_invalid')
+    assert.match(result.failure.message, /原P0 owner的计划、local或组合输入失配/)
+    const [auditRef] = result.failure.evidenceRefs
+    const audit = JSON.parse(readEvidence(f.input.source.commonDir, auditRef).toString()) as {
+      version: string; decisions: { status: string; source?: { operationId: string; attemptId: string; resultRef: BlobRef } }[]
+    }
+    assert.equal(audit.version, 'p0-approval-audit-v1')
+    const blocked = audit.decisions.filter(decision => decision.status === 'blocked')
+    assert.ok(blocked.length > 0)
+    for (const { source } of blocked) {
+      assert.ok(source)
+      assert.equal(source.operationId, oldOperation.id)
+      assert.equal(source.attemptId, oldAttempt.id)
+      assert.ok(originalLocalApprovals.some(wrapper => source.resultRef.sha256 === wrapper.resultRef.sha256))
+    }
+    assert.deepEqual(current.dispatchPlans, [])
+    assert.equal(result.operation.callsUsed, 0)
+  }
   if (bindingMismatch === 'owner' || bindingMismatch === 'p1-owner') assert.match(result.failure!.message, /草稿owner\/schema\/path或保活ref不匹配/)
   if (bindingMismatch === 'p1-schema') assert.match(result.failure!.message, /草稿seed没有精确只读schema/)
   if (bindingMismatch === 'p1-irrelevant-owner') {
@@ -11001,14 +11069,30 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
     assert.deepEqual(wrapper.resultRef, original.resultRef)
     assert.match(result.failure!.message, /草稿owner\/schema\/path或保活ref不匹配/, '真正使用该P1稿件时仍须拒绝不合格原件')
   }
-  if (reviewRejected) {
+  if (legacyP1) {
     const current = store.listAttempts(active.id)[0], wrapper = current.checkpointRefs.map(ref => JSON.parse(readEvidence(f.input.source.commonDir, ref).toString())).find(wrapper => wrapper.stage === 'elaboration:draft-material-provenance')
     const provenance = JSON.parse(readEvidence(f.input.source.commonDir, wrapper.resultRef).toString())
-    const generation = oldAttempt.dispatchPlans.filter(dispatch => dispatch.purpose === 'elaboration_generate').map(dispatch => store.findResource(oldAttempt.id, dispatch.key)).find(Boolean)!
-    const review = oldAttempt.dispatchPlans.filter(dispatch => dispatch.purpose === 'elaboration_review').map(dispatch => store.findResource(oldAttempt.id, dispatch.key)).find(Boolean)!
-    assert.equal(provenance.sourceKind, 'native_output'); assert.equal(provenance.fromOperationId, oldOperation.id)
-    assert.equal(provenance.nativePlanRef.sha256, generation.plan.planBlob.sha256); assert.equal(provenance.checkpointRef.sha256, generation.checkpointRef.sha256)
-    assert.notEqual(provenance.nativePlanRef.sha256, review.plan.planBlob.sha256)
+    const generation = oldAttempt.dispatchPlans.flatMap(dispatch => dispatch.purpose === 'elaboration_generate' ? store.findResource(oldAttempt.id, dispatch.key) ?? [] : [])[0]
+    assert.equal(provenance.sourceKind, 'native_output')
+    assert.equal(provenance.fromOperationId, oldOperation.id)
+    assert.equal(provenance.fromAttemptId, oldAttempt.id)
+    assert.deepEqual(provenance.nativePlanRef, generation.plan.planBlob)
+    assert.deepEqual(provenance.checkpointRef, generation.checkpointRef)
+    const plan = JSON.parse(readEvidence(f.input.source.commonDir, generation.plan.planBlob).toString()) as NativeRunPlan
+    const completed = JSON.parse(readEvidence(f.input.source.commonDir, generation.checkpointRef).toString()) as NativeRunCheckpoint
+    assert.equal(plan.request.worktree?.mode, 'read')
+    assert.equal(completed.phase, 'removed')
+    assert.equal(completed.status, 'completed')
+    assert.equal(JSON.stringify(completed.result?.output), drafts.get('elaboration_generate')!.text)
+    assert.equal(JSON.stringify(readRecord(plan.expectedSessionId)?.structuredExecution?.output), drafts.get('elaboration_generate')!.text)
+    if (reviewRejected) {
+      const review = oldAttempt.dispatchPlans.flatMap(dispatch => dispatch.purpose === 'elaboration_review' ? store.findResource(oldAttempt.id, dispatch.key) ?? [] : [])[0]
+      const packet = rejected.rounds.at(-1)!.rejectedOutput!
+      assert.notDeepEqual(provenance.nativePlanRef, review.plan.planBlob)
+      assert.equal(packet.purpose, 'elaboration_review')
+      assert.equal(readEvidence(f.input.source.commonDir, packet.ref!).toString(), '{ORIGINAL_REVIEW_REJECTED_FINAL')
+      assert.equal(readSyncCheckpointStageIndex(store, oldOperation, oldAttempt).raw.has(packet.ref!.sha256), true)
+    }
   }
   if (mixedAncestors) {
     const attempts = store.listAttempts(active.id), wrappers = attempts[1].checkpointRefs.map(ref => JSON.parse(readEvidence(f.input.source.commonDir, ref).toString()))

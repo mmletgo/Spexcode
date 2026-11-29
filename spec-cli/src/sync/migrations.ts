@@ -240,7 +240,8 @@ CREATE INDEX sync_apply_journals_operation ON sync_apply_journals(operation_id,a
 { version: 84, sql: 'SELECT 1; -- Protect cross-freeze P0 authors authenticated through settled retry ancestry.' },
 { version: 85, sql: 'SELECT 1; -- Protect first partition impact reviews that inherit a settled formal retry source.' },
 { version: 86, sql: 'SELECT 1; -- Protect partition review approvals carried with equivalent visible Git inputs.' },
-{ version: 87, sql: 'SELECT 1; -- Protect sealed P1 and prepared writer provenance on a formal pre-candidate retry.' }]
+{ version: 87, sql: 'SELECT 1; -- Protect sealed P1 and prepared writer provenance on a formal pre-candidate retry.' },
+{ version: 88, sql: 'SELECT 1; -- Protect the frozen owner scope of deferred P2 implementation diagnostics.' }]
 
 /** 升级前以 SQLite online backup 保存一致性旧库；迁移本身由组件事务执行。 */
 export async function migrateSyncStore(protocol: SessionProtocol, options: { backupPath?: string } = {}): Promise<number> {

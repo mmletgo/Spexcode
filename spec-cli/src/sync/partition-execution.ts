@@ -16,7 +16,7 @@ import type { AnalysisOnlyPartitionEvidence, Applicability, ElaborationGapRepair
 import { elaborationTargetBindings, projectVerificationTable, withoutVerificationTables, readonlyFactRepairPreservesTarget, targetHasCurrentChanges } from './elaboration-markdown.js'
 import { actualTreeDiff, isHostPrivatePath, verifyCandidate } from './candidate.js'
 import type { CandidateChanges } from './candidate.js'
-import { freezeGenerationCandidate, freezeGenerationInput, generationBrief, generationStageTree, runGeneration } from './generation.js'
+import { freezeGenerationCandidate, freezeGenerationInput, generationBrief, generationStageTree, implementationRepairContext, runGeneration } from './generation.js'
 import type { GenerationReadCache } from './generation.js'
 import type { GenerationInput, GenerationOptions, GenerationResult } from './generation-types.js'
 import type { BlobRef, ComposedInputRef } from './operation-types.js'
@@ -814,7 +814,7 @@ export function completeSyncPartitionPlan(plan: SyncPartitionPlan, contracts: re
   return { ...completed, digest: contentHash(JSON.stringify({ parentPlanDigest: plan.digest, ...completed, digest: undefined })) }
 }
 
-function localGeneration(input: GenerationInput, partition: SyncPartition, commonDir: string): GenerationInput {
+function localGeneration(input: GenerationInput, partition: SyncPartition, commonDir: string, repair?: GenerationOptions['implementationRepair']): GenerationInput {
   const lifecyclePaths = input.nodeChanges?.filter(change => partition.targets.some(target => target.path === change.from.path || change.action === 'move' && target.path === change.to.path)).map(change => change.from.path) ?? []
   const oldTests = input.existingAcceptance.filter(item => partition.targets.some(target => target.path === item.path) || lifecyclePaths.includes(item.path)).map(item => item.test.split('#')[0])
   const readPaths = unique([...partition.readPaths, ...lifecyclePaths, ...oldTests, ...input.elaboratedSpecs.filter(spec => partition.targets.some(target => target.path === spec.path) || input.analysis?.analysis.newNodes.some(node => node.path === spec.path && partition.sourcePaths.includes(node.codePath))).map(spec => spec.path)])
@@ -840,6 +840,7 @@ function localGeneration(input: GenerationInput, partition: SyncPartition, commo
     existingAcceptance: input.existingAcceptance.filter(item => within(item.path, readPaths)),
     mandatoryTests: input.mandatoryTests.filter(test => within(test.testPath, readPaths)),
     nodeChanges: input.nodeChanges?.filter(change => partition.targets.some(target => target.path === change.from.path || change.action === 'move' && target.path === change.to.path)),
+    ...(repair && { repairContext: implementationRepairContext(repair.previous, repair.findings.filter(finding => finding.relatedIds?.some(id => owned.has(id)))) }),
     allowedScope: { paths: writablePaths.filter(path => path !== '.spec' && !path.startsWith('.spec/') || ownedSpecPaths.has(path)), contractIds: input.allowedScope.contractIds.filter(id => owned.has(id)), flowIds: input.allowedScope.flowIds.filter(id => owned.has(id)) },
   }
 }
@@ -871,15 +872,16 @@ export function implementationPlanningPartitions(partitions: readonly SyncPartit
 }
 
 /** 从真实局部/跨边输入投影尚需派发的阶段，预算和最终独审共用同一业务集合。 */
-export function implementationGenerationDispatch(input: GenerationInput, plan: SyncPartitionPlan, specOnly: boolean): { interfaceParents: Set<string>; locals: LocalGeneration[]; reviews: { id: string; input: GenerationInput }[]; planningIds: string[]; requiredKeys: string[]; specWritePaths: string[] } {
+export function implementationGenerationDispatch(input: GenerationInput, plan: SyncPartitionPlan, specOnly: boolean, options?: Pick<GenerationOptions, 'implementationRepair' | 'specOnlyAuthorGuidance'>): { interfaceParents: Set<string>; locals: LocalGeneration[]; reviews: { id: string; input: GenerationInput }[]; planningIds: string[]; requiredKeys: string[]; specWritePaths: string[] } {
   const commonDir = input.snapshot.source.commonDir
+  const repair = options?.implementationRepair
   const selection = implementationPartitionSelection(plan, input.contracts)
-  const locals = selection.partitions.map(partition => ({ partition, input: localGeneration(input, partition, commonDir) })).filter(local => local.input.readyIds.length)
+  const locals = selection.partitions.map(partition => ({ partition, input: localGeneration(input, partition, commonDir, repair) })).filter(local => local.input.readyIds.length)
   const reviews = [...locals.map(local => ({ id: local.partition.id, input: local.input })), ...selection.dependencies.map((edge, index) => {
     const endpoints = plan.partitions.filter(partition => [edge.from, edge.to].includes(partition.id))
     const paths = unique(endpoints.flatMap(partition => partition.readPaths)), targets = endpoints.flatMap(partition => partition.targets)
     const combined = { ...endpoints[0], id: `edge-${index}`, readPaths: paths, writePaths: unique(endpoints.flatMap(partition => partition.writePaths)), sourcePaths: unique(endpoints.flatMap(partition => partition.sourcePaths)), targets }
-    const projected = { ...localGeneration(input, combined, commonDir), analysisEvidence: endpoints.flatMap(partition => { const evidence = partitionAnalysisEvidence(commonDir, input.analysis, partition.id); return evidence ? [evidence] : [] }) }
+    const projected = { ...localGeneration(input, combined, commonDir, repair), analysisEvidence: endpoints.flatMap(partition => { const evidence = partitionAnalysisEvidence(commonDir, input.analysis, partition.id); return evidence ? [evidence] : [] }) }
     return { id: `edge:${edge.from}:${edge.to}`, input: { ...projected, readyIds: input.readyIds.filter(id => edge.contractIds.includes(id) || projected.retiredIds?.includes(id)) } }
   })].filter(local => local.input.readyIds.length)
   const activeIds = new Set(locals.map(local => local.partition.id))
@@ -890,7 +892,13 @@ export function implementationGenerationDispatch(input: GenerationInput, plan: S
     ...reviews.map(local => `${input.requestKey}:final:${local.id}:code_review`),
   ]
   const specWritePaths = specOnly ? [] : input.elaboratedSpecs.filter(spec => locals.some(local => within(spec.path, local.input.allowedScope.paths) && !local.input.readonlyContractPaths?.includes(spec.path))).map(spec => spec.path)
-  return { interfaceParents: selection.interfaceParents, locals, reviews, planningIds, requiredKeys, specWritePaths: unique(specWritePaths) }
+  const authorGuidance = options?.specOnlyAuthorGuidance
+  const authors = !specOnly && input.nativeWorktree && authorGuidance ? locals.map(local => {
+    const paths = local.input.allowedScope.paths
+    return paths.length && paths.every(path => path.startsWith('.spec/') && path.endsWith('/spec.md'))
+      ? { ...local, input: { ...local.input, specOnlyAuthorGuidance: authorGuidance } } : local
+  }) : locals
+  return { interfaceParents: selection.interfaceParents, locals: authors, reviews, planningIds, requiredKeys, specWritePaths: unique(specWritePaths) }
 }
 
 async function implementationFileWriters(input: GenerationInput, locals: readonly LocalGeneration[], planningIds: readonly string[], maxParallel: number, options: GenerationOptions, checkpoints: PartitionCheckpoints): Promise<FileWriterPlan> {
@@ -908,7 +916,7 @@ async function implementationFileWriters(input: GenerationInput, locals: readonl
     if (prior && !prior.inheritedPlan) return { partitionId: local.partition.id, ...prior }
     const policy = options.implementationPolicy
     if (!policy) return reject('新功能分区缺少冻结的实现文件规划授权')
-    const context = { partitionId: local.partition.id, inputId: input.snapshot.id, policy: input.policy, intent: local.input.intent, specs: local.input.elaboratedSpecs, contracts: local.input.contracts, facts: local.input.facts, files: [...local.input.files], authorizedWritePaths: policy.writePaths.filter(path => !path.startsWith('.spec/')), sourcePaths: policy.sourcePaths, readonlyTests: local.input.mandatoryTests, repairContext: input.repairContext }
+    const context = { partitionId: local.partition.id, inputId: input.snapshot.id, policy: input.policy, intent: local.input.intent, specs: local.input.elaboratedSpecs, contracts: local.input.contracts, facts: local.input.facts, files: [...local.input.files], authorizedWritePaths: policy.writePaths.filter(path => !path.startsWith('.spec/')), sourcePaths: policy.sourcePaths, readonlyTests: local.input.mandatoryTests, repairContext: local.input.repairContext }
     const worktree = input.nativeWorktree ? stageWorktree(commonDir, input.snapshot.headCommit, generationStageTree(input)) : undefined
     const inputDigest = contentHash(JSON.stringify(worktree ? { context, worktree } : context)), purpose = 'implementation_plan'
     if (input.signal?.aborted) throw Object.assign(new Error('文件规划已取消'), { code: 'cancelled' })
@@ -962,7 +970,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   input = { ...structuredClone(data), signal }; plan = structuredClone(plan)
   const commonDir = input.snapshot.source.commonDir
   let generationPartitions = [...plan.partitions]
-  let dispatch = implementationGenerationDispatch(input, plan, specOnly)
+  let dispatch = implementationGenerationDispatch(input, plan, specOnly, options)
   const interfaceParents = dispatch.interfaceParents
   let locals = dispatch.locals
   let planned: FileWriterPlan = { version: 'sync-file-writers-v1', writers: [], traces: [] }
@@ -976,7 +984,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     if (authorization) { input = { ...input, allowedScope: authorization.scope, composed: authorization.composed ?? input.composed } }
     generationPartitions = generationPartitions.map(partition => { const paths = planned.writers.find(writer => writer.partitionId === partition.id)?.paths ?? []; return { ...partition, readPaths: unique([...partition.readPaths, ...paths]), writePaths: unique([...partition.writePaths, ...paths]) } })
     if (input.nativeWorktree) input = { ...input, stageTree: generationStageTree(input) }
-    dispatch = implementationGenerationDispatch(input, { ...plan, partitions: generationPartitions }, specOnly)
+    dispatch = implementationGenerationDispatch(input, { ...plan, partitions: generationPartitions }, specOnly, options)
     locals = dispatch.locals
   } catch (error) {
     const cause = error as { code?: string; message?: string; sessionId?: string; threadId?: string; turnId?: string; requestKey?: string; inputDigest?: string }

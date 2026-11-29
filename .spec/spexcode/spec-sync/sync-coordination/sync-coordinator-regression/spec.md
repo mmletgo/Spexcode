@@ -201,6 +201,8 @@ code→Spec的分区AC提案引用未变只读父规则时，完整原proposal�
 
 正式实现重试首个 P2 派发在候选形成前报额度失败时，下一尝试保留原分区计划、P0 及全图 P1 摘要，只登记 P2 派发。若封口副本指向原操作的其他尝试，零派发拒绝。
 
+正式重试中，若测试替换原 P0 已批准分区的计划摘要或阶段读取集，协调器返回 `p0_approval_evidence_invalid`，保留原批准引用并停止。新尝试的派发记录和调用计数均为零。
+
 正式重试夹具另覆盖已有真实Native生成及独审的返修中断，保留已修复分区的批准，仅派发剩余受影响分区。改动旧Native请求摘要的对照在派发前拒绝。
 
 同一正式封口返修夹具核对新提示仅带摘要绑定的目录入口。真实 Git seed 包含完整失败并集的诊断文件，原生成草稿字节、独审、封口及错误原件拒绝继续核验。
@@ -410,7 +412,9 @@ P1 Manager 预约拒绝回归用真实 Git、隔离 SQLite 和受控运行时覆
 
 正式retryOf的真实Git/隔离SQLite回归先生成P0独审通过、P1八项真实refactor业务拒绝，再经正式换模型接入与SQLite重启；whole与partition的新Native请求必须含原JSON字节/OID、精确只读schema与完整finding，重跑分析及独审并到新P1独审入口。正式pause→run恢复同retry时，较新未认证Git见证不得遮蔽祖先原稿。旧只读Native成功输出须由原请求/资源/结果认证并标native_output，不冒充历史Git稿；已认证syntax/schema拒绝原文沿相同接缝续修。schema、owner、plan及readSet失配拒绝；来源认证不改旧CAS/Git/wrapper或在正式接入后的历史记录，接入本身的状态变化单独留证。schema选源回调只在进程内，未进入持久wrapper或receipt；不放宽原兄弟归属、接受缓存、独审、V1–V4或Docker门，此受控回归不代表真实模型或正式交付完成。
 
-原v6只读Native业务稿与较新认证Git syntax坏稿共存时，同retry下一attempt必须续较新Git字节/OID/schema及自己的具体错误，material loader不再派生较早Native标签、errors或provenance。另一路先完成原Native generation，再由独立review产生真实格式拒绝；正式retry的业务JSON与gen Native计划/终态绑定，review原文仅留诊断，新独审仍必须派发。两条均先建立失败证据，再经同一coordinator/Git/SQLite场景验证。无worktree旧frozen不在本条新迁接范围，既有历史恢复保持。
+普通正式重试遇到旧 v7 P0 时，以 v6 Git 传输重新分析及独立审查，产生新的 v8 批准。新 P0 作者 seed 缺旧输出，旧 P0 批准不能提供 P0 后置修复授权。P1 仍可按自身证据承接已认证材料。
+
+旧只读 Native P1 原稿与较新认证 Git 语法坏稿共存时，同一 retry 的下一 attempt 续较新 Git 字节、OID、schema 及自己的具体错误。较早 Native 标签、错误和来源记录停留在原轮。另一路先完成原 Native P1 作者，再由独立审查产生真实格式拒绝。正式 retry 的业务 JSON 与原 P1 作者 Native 计划及终态绑定，独审原文留作诊断，随后仍派新 P1 独审。两个夹具的历史 P0 均使用现行 v8，另核格式拒绝场景换模型只续 P0 独审时原分析完整保持。两条均经真实 Git 提交、隔离 SQLite 重启及受控 Native 原件验证。无工作树的旧冻结执行继续沿旧恢复路径。
 
 已认证Native completed但ruleLocation字段无效的完整协调回归覆盖新早验与旧已归一化成功原件：旧版须复现下一attempt零派发并unsupported/readonly_spec_repair_binding；修复后只给原失败组同candidate原JSON/schema/错误/trace临时稿，连续两次正常Git续稿且清空进程内旧会话后仍能从原CAS/dispatch冷验。兄弟accept原ref跨轮不变，严格位置修好后仅原owner进入P1，code_generate为零、源码/tests对象不变；缺Native原件、非completed和伪thread不取得稿权限。该真实Git/私有SQLite及受控Native资源桥在P1入口停止，不修改实际Scene或宣称真实Agent、Docker、正式重试/采纳通过。
 
