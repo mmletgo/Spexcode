@@ -11038,22 +11038,25 @@ for (const partitioned of [false, true]) for (const legacyP0 of partitioned ? [f
 
 for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none', 'review-identity', 'newer-review', 'seal-repair', 'seal-anchor', 'seal-dispatched', 'seal-request', 'seal-fence'] as const : ['none'] as const) test(`P1正式retry保留局部accept与原Native模型，SQLite冷恢复后仅派发未审owner parent=${parentSeed} defect=${defect}`, async t => {
   const parentPath = '.spec/project/spec.md', parentId = 'REQ-PARENT-01', importPath = '.spec/project/beta/import-contract/spec.md'
+  const verificationPath = parentSeed ? '.spec/project/verification/spec.md' : parentPath
   const sealRepair = defect.startsWith('seal-')
   const afterDispatch = defect === 'seal-dispatched' || defect === 'seal-request' || defect === 'seal-fence'
   const raw = '保留导出与导入两个模块的已有业务。'
   const parent = `---\ntitle: 共享接口\nstatus: pending\n---\n## raw source\n\n${raw}\n`
   const parentSource = `${parent}\n## expanded spec\n\n### REQ\n\n| id | goal | source | constraints | success | depends-on |\n| --- | --- | --- | --- | --- | --- |\n| ${parentId} | 保留两个模块 | user:raw | 保持既有业务 | 既有验收通过 | - |\n`.replace('status: pending', 'status: active\ncontract-schema: sync-v1')
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', 'src/beta/import.js').replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
-  const rawOnly = (source: string) => source.slice(0, source.indexOf('## expanded spec')).replace('contract-schema: sync-v1\n', '')
+  const rawOnly = (source: string) => source.slice(0, source.indexOf('## expanded spec')).replace('contract-schema: sync-v1\n', `related:\n  - ${verificationPath}\n`)
   const environment = { version: 'trusted-test-v1' as const, image: 'node@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392', platform: 'linux/arm64' as const, memoryBytes: 128 * 1024 * 1024, cpus: 1, pidsLimit: 64, scratchBytes: 16 * 1024 * 1024, logBytes: 128 * 1024 }
   const verifications = [original, other].map(source => { const definition = parseContract({ nodeId: 'fixture', path: contractPath, source }).contract!.items.find(item => item.kind === 'VERIFY')!; assert.equal(definition.kind, 'VERIFY'); return { definition: { id: definition.id, command: definition.command, cwd: definition.cwd, timeoutMs: definition.timeoutMs }, environment } })
   const mandatoryTests = [original, other].map(source => { const acceptance = parseContract({ nodeId: 'fixture', path: contractPath, source }).contract!.items.find(item => item.kind === 'AC')!; assert.equal(acceptance.kind, 'AC'); const [testPath, testId] = acceptance.test.split('#'); return { verificationId: acceptance.command, testPath, testId } })
+  const verificationRows = verifications.map(({ definition }) => `| ${definition.id} | ${JSON.stringify(definition.command)} | ${definition.cwd} | ${definition.timeoutMs} |`).join('\n')
+  const frozenVerifications = `---\ntitle: 固定验收命令\ncontract-schema: sync-v1\n---\n## raw source\n\n使用原有导出和导入测试。\n\n## expanded spec\n\n### VERIFY\n\n| id | command | cwd | timeout-ms |\n| --- | --- | --- | --- |\n${verificationRows}\n`
   const f = await fixture(t, { maxAttempts: sealRepair ? 2 : 1, maxCalls: 24, maxRepairs: sealRepair ? 1 : 0, timeoutMs: 180_000 }, false, rawOnly(original), 'project', original, {
     version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', intentNodeId: parentSeed ? 'project' : 'export-contract', sourcePaths: ['src'], verifications, mandatoryTests,
     targets: [...(parentSeed ? [{ nodeId: 'project', path: parentPath, rawSource: raw }] : []), { nodeId: 'export-contract', path: contractPath }, { nodeId: 'import-contract', path: importPath }],
     ...(!parentSeed ? { executionScope: { paths: [contractPath, importPath], contractIds: [], flowIds: [] } } : {}),
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 },
-  }, undefined, 'spec', 'claude:MiniMax-M3.1-Flash', true, { ...(parentSeed ? { [parentPath]: parent } : {}), [importPath]: rawOnly(other), 'src/beta/import.js': readFileSync(new URL('src/export.js', fixturePath), 'utf8'), 'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('src/export.js', 'src/beta/import.js') })
+  }, undefined, 'spec', 'claude:MiniMax-M3.1-Flash', true, { ...(parentSeed ? { [parentPath]: parent } : {}), [importPath]: rawOnly(other), [verificationPath]: frozenVerifications, 'src/beta/import.js': readFileSync(new URL('src/export.js', fixturePath), 'utf8'), 'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('src/export.js', 'src/beta/import.js') })
   let store = f.store, active = f.operation, approvedLeaf = '', retryRound = 0
   let sealRef: BlobRef | undefined, approvedLeafDraft: ElaborationDraft | undefined, interruptedRepair: SyncAttempt | undefined
   const calls: { operation: string; nodeId: string; purpose: string; model?: string }[] = [], records = new Map<string, NativeRunRecord>(), workspaces: string[] = []
@@ -11089,11 +11092,13 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
       const generated = rows(nodeId === 'project' ? parentSource : nodeId === 'export-contract' ? original : other, path)
       generated.changes[0].nodeId = nodeId
       generated.applicability = generated.applicability.map(entry => ({ ...entry, applies: nodeId !== 'project', affectedIds: [nodeId === 'project' ? parentId : nodeId === 'export-contract' ? 'REQ-EXPORT-01' : 'REQ-IMPORT-01'] }))
+      if (nodeId !== 'project') generated.changes[0].related = [verificationPath]
+      generated.changes[0].tables.VERIFY = []
       if (parentSeed && nodeId !== 'project') {
         if (!sealRepair || retryRound === 2) for (const row of generated.changes[0].tables.FLOW) row.req = [...row.req as string[], parentId]
         for (const row of generated.changes[0].tables.AC) row.covers = [...row.covers as string[], parentId]
       }
-      output = adaptElaborationNativeOutput(request, generated)
+      output = elaborationDraftFixtureOutput(request, f.input.source.commonDir, generated)
     } else if (active.id === f.operation.id && nodeId !== 'project') approvedLeaf = nodeId
     const writing = behavior || request.purpose === 'elaboration_generate', workspace = join(f.parent, `partial-p1-${calls.length}`)
     if (!writing) f.git('worktree', 'add', '--detach', workspace, request.worktree!.baseCommit)
