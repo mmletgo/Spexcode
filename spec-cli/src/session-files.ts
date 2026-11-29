@@ -11,7 +11,6 @@ export class SessionFileError extends Error {
   }
 }
 
-type SessionFileLock = <T>(id: string, body: () => T) => T
 type SessionFileAsyncLock = <T>(id: string, body: () => Promise<T>) => Promise<T>
 
 export const SESSION_FILE_PREVIEW_MAX_BYTES = 16 * 1024 * 1024
@@ -111,10 +110,10 @@ export function resolveFileReference(name: string, files: readonly string[]): { 
   return { error: `${JSON.stringify(tail)} names ${matches.length} posted files — use more of the path: ${matches.join(', ')}` }
 }
 
-export function addSessionFile(id: string, input: string, lock: SessionFileLock, cwd = process.cwd()): { path: string; added: boolean; reference: string } {
+export async function addSessionFile(id: string, input: string, lock: SessionFileAsyncLock, cwd = process.cwd()): Promise<{ path: string; added: boolean; reference: string }> {
   const path = resolve(cwd, input)
-  currentFile(path)
-  return lock(id, () => {
+  return lock(id, async () => {
+    currentFile(path)
     const manifest = requireFilesPath(id)
     const files = readFiles(manifest)
     if (files.includes(path)) return { path, added: false, reference: fileReference(path, files) }
@@ -149,9 +148,9 @@ export async function postSentUploads(id: string, text: string, lock: SessionFil
   })
 }
 
-export function retractSessionFile(id: string, input: string, lock: SessionFileLock, cwd = process.cwd()): { path: string; removed: boolean } {
+export async function retractSessionFile(id: string, input: string, lock: SessionFileAsyncLock, cwd = process.cwd()): Promise<{ path: string; removed: boolean }> {
   const path = resolve(cwd, input)
-  return lock(id, () => {
+  return lock(id, async () => {
     const manifest = requireFilesPath(id)
     const files = readFiles(manifest)
     if (!files.includes(path)) return { path, removed: false }

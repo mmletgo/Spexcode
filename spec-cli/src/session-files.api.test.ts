@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { SESSION_FILE_PREVIEW_MAX_BYTES, sessionFilesPath } from './session-files.js'
+import { trySessionRecordLockSync } from './session-record-lock.js'
 import { encodeProject, sessionStoreDir } from '@spexcode/spec-core'
 import { openProjectSessionApplication, requireLocalDatabasePath } from '@spexcode/session-application'
 import { tsxBin } from './tsx-bin.js'
@@ -532,7 +533,46 @@ test('a prompt that carries a completed upload posts it to the receiving session
     // an agent's own posted path is listed but is not the human's upload
     const agentFile = join(fixture, 'report.html')
     writeFileSync(agentFile, '<h1>report</h1>\n')
-    const agentPost = await runCli(project, { ...env, SPEXCODE_SESSION_ID: session }, 'session', 'files', 'add', agentFile)
+    const lockAttempt = join(fixture, 'agent-lock-contended')
+    const observeLock = join(fixture, 'observe-lock.cjs')
+    writeFileSync(observeLock, `
+const fs = require('node:fs'), path = require('node:path');
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  try { return rename(from, to); }
+  catch (error) {
+    if (typeof to === 'string' && path.basename(path.dirname(to)) === '.session-record-locks'
+      && path.basename(to) === ${JSON.stringify(session + '.lock')}) {
+      fs.writeFileSync(${JSON.stringify(lockAttempt)}, 'observed');
+    }
+    throw error;
+  }
+};
+require('node:module').syncBuiltinESMExports();
+`)
+    const originalHome = process.env.SPEXCODE_HOME, originalCwd = process.cwd()
+    let releaseLock: (() => void) | null
+    try {
+      process.chdir(project)
+      process.env.SPEXCODE_HOME = home
+      releaseLock = trySessionRecordLockSync(session)
+    } finally {
+      process.chdir(originalCwd)
+      if (originalHome === undefined) delete process.env.SPEXCODE_HOME
+      else process.env.SPEXCODE_HOME = originalHome
+    }
+    assert(releaseLock, 'fixture must hold the session record lock')
+    const cliEnv = { ...env, SPEXCODE_SESSION_ID: session, NODE_OPTIONS: `--require=${JSON.stringify(observeLock)}` }
+    const post = runCli(project, cliEnv, 'session', 'files', 'add', agentFile)
+    try {
+      const deadline = Date.now() + 20_000
+      while (!existsSync(lockAttempt) && Date.now() < deadline) await new Promise(done => setTimeout(done, 20))
+      assert(existsSync(lockAttempt), 'the CLI reached the currently held session file lock')
+      assert.deepEqual(await postedFiles(2), [shot, buildLog])
+    } finally {
+      releaseLock()
+    }
+    const agentPost = await post
     assert.equal(agentPost.code, 0, agentPost.err)
     const mixed = await fetch(`${base}/api/sessions/${session}`).then((response) => response.json()) as { files: string[]; uploadedFiles: { path: string }[] }
     assert.deepEqual(mixed.files, [shot, buildLog, agentFile])
