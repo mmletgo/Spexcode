@@ -4031,16 +4031,6 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           }
           allowCommitted = !attempt!.dispatchPlans.some(dispatch => dispatch.purpose === 'elaboration_generate' && dispatch.key.startsWith(`${ownerRequestKey}:`))
         }
-        if (binding && request && !request.existingDraft && sealRepairSource) {
-          const source = await sealRepairSource, local = source?.locals.get(binding.partitionId), round = local?.result.rounds.at(-1)
-          const current = store.readAttempt(attempt!.id)
-          const provenance = stage<{ fromAttemptId: string; resultRef: BlobRef; generationRef: BlobRef }>(store, operation, current, `${key}:readonly-repair-provenance`)
-          if (source && local && source.owners.has(binding.partitionId) && round?.review?.verdict === 'repair' && round.draft
-            && provenance?.fromAttemptId === source.attempt.id && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
-            assertMaterialFence()
-            return { source: readStageDraft(commonDir, round.draft, request.binding), errors: round.draft.errors, sourceKind: 'git_draft' }
-          }
-        }
         const sources = retryDraftSources(store, operation, attempt!.number), existingDraft = request?.existingDraft
         const identity = ({ errors: _errors, ...draft }: ElaborationDraft) => canonical(draft)
         const existingOrigin = existingDraft ? await (async () => {
@@ -4200,6 +4190,16 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           }
           saveStage(store, fence!, `${key}:draft-material-provenance`, { fromOperationId: owner.id, fromAttemptId: prior.id, resultRef: source.resultRef, ...nativeMaterial })
           return { source: text, ...(owner.id !== operation.id && !rejectedGeneration ? { sourceKind: 'native_output' as const } : {}), errors: [...round.findings, ...(rejectedReview ? [{ code: 'elaboration_review_rejected_output', message: JSON.stringify({ ...rejectedReview, role: 'review_format_diagnostic' }) }] : []), ...round.review?.findings.map(({ code, message, evidence, decision }) => ({ code, message: `${message}; ${evidence}; ${decision}` })) ?? [], ...source.result.failure ? [{ code: source.result.failure.code, message: source.result.failure.message }] : []] }
+        }
+        if (binding && request && !existingDraft && sealRepairSource) {
+          const source = await sealRepairSource, local = source?.locals.get(binding.partitionId), round = local?.result.rounds.at(-1)
+          const current = store.readAttempt(attempt!.id)
+          const provenance = stage<{ fromAttemptId: string; resultRef: BlobRef; generationRef: BlobRef }>(store, operation, current, `${key}:readonly-repair-provenance`)
+          if (source && local && source.owners.has(binding.partitionId) && round?.review?.verdict === 'repair' && round.draft
+            && provenance?.fromAttemptId === source.attempt.id && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
+            assertMaterialFence()
+            return { source: readStageDraft(commonDir, round.draft, request.binding), errors: round.draft.errors, sourceKind: 'git_draft' }
+          }
         }
         return null
       }
