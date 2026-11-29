@@ -4031,6 +4031,16 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           }
           allowCommitted = !attempt!.dispatchPlans.some(dispatch => dispatch.purpose === 'elaboration_generate' && dispatch.key.startsWith(`${ownerRequestKey}:`))
         }
+        if (binding && request && !request.existingDraft && sealRepairSource) {
+          const source = await sealRepairSource, local = source?.locals.get(binding.partitionId), round = local?.result.rounds.at(-1)
+          const current = store.readAttempt(attempt!.id)
+          const provenance = stage<{ fromAttemptId: string; resultRef: BlobRef; generationRef: BlobRef }>(store, operation, current, `${key}:readonly-repair-provenance`)
+          if (source && local && source.owners.has(binding.partitionId) && round?.review?.verdict === 'repair' && round.draft
+            && provenance?.fromAttemptId === source.attempt.id && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
+            assertMaterialFence()
+            return { source: readStageDraft(commonDir, round.draft, request.binding), errors: round.draft.errors, sourceKind: 'git_draft' }
+          }
+        }
         const sources = retryDraftSources(store, operation, attempt!.number), existingDraft = request?.existingDraft
         const identity = ({ errors: _errors, ...draft }: ElaborationDraft) => canonical(draft)
         const existingOrigin = existingDraft ? await (async () => {
@@ -4464,9 +4474,9 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             await yieldToControl()
             assertMaterialFence()
             const local = partitionStage<SavedElaboration>(store, owner, prior, `partition:${member.partitionId}:elaboration`, undefined, checkpoints)
-            if (!local || local.resultRef.sha256 !== member.resultRef.sha256 || local.result.partitionBinding?.planDigest !== partitions.digest || local.result.partitionBinding.partitionId !== member.partitionId || !local.result.structurePassed || !local.result.reviewPassed || local.result.failure || local.result.rounds.at(-1)?.review?.verdict !== 'accept' || locals.has(member.partitionId)) fail('partition_final_seal_binding', '全局seal诊断缺少同计划真实已审局部原件')
+            if (!local || local.resultRef.sha256 !== member.resultRef.sha256 || local.result.partitionBinding?.planDigest !== partitions.digest || local.result.partitionBinding.partitionId !== member.partitionId || !hasApprovedElaborationReview(local.result) || locals.has(member.partitionId)) fail('partition_final_seal_binding', '全局seal诊断缺少同计划真实已审局部原件')
             const round = local.result.rounds.at(-1)!
-            const reviewBound = round.inheritedReview ? authenticatedApprovedElaboration(store, owner, prior, local.result)
+            const reviewBound = round.inheritedReview || round.review!.verdict === 'repair' ? authenticatedApprovedElaboration(store, owner, prior, local.result, { allowDeferredImplementation: true })
               : round.review!.inputDigest === local.result.inputDigest && round.review!.candidateDigest === round.candidateDigest
             if (!round.candidate || local.result.candidateDigest !== round.candidateDigest || !reviewBound || round.candidate.inputDigest !== local.result.inputDigest || round.candidateDigest !== contentHash(JSON.stringify(round.candidate)) || round.candidate.changes.length !== local.result.changes.length || round.candidate.changes.some(change => !local.result.changes.some(saved => saved.nodeId === change.nodeId && saved.path === change.path && saved.beforeDigest === change.beforeDigest && saved.source === change.source))) fail('partition_final_seal_binding', '全局seal局部原件缺少真实候选与独审摘要绑定')
             locals.set(member.partitionId, local)

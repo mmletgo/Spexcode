@@ -153,6 +153,8 @@ Native git-json-v6 分区 P0 重续时，从本轮和正式已结算来源逐区
 
 封口返修在复制载体找不到原Native生成时，沿同owner及同resultRef的正式provenance逐跳回到原生成和独立只读审查。每跳核原冻结计划、组合树、读集和业务selection，只承接严格较早且已结算的同操作轮次或正式重试祖先。草稿新鲜度以实际生成的operation、attempt及轮次比较，原批准与Git见证保持原样。
 
+封口返修沿 [[sync-elaboration]] 的局部批准判据读取已审原件。纯 `implementation-review` 延后实现的局部批准须认证原 Native 作者、Git 稿、独审与实际递延发现，保留其 `repair` 结论。原全局拒绝及发现保持，按实际受影响分区续修并重新严格封口。
+
 P0 分析的精确 owner 请求首次派发保留前，可沿既有 Native 停止资格观察原正常提交，复用 [[sync-stage-worktree]] 的已提交草稿核验，包括从原冻结树重建的托管投影。全量保护文件、索引与原停止身份均通过时，冻结真实草稿 Git 引用及当前 input、seed、owner、schema。续入先读取该冻结稿，旧已保留请求沿原规则。原稿仍待新分析及独审，原批准分区和诊断运输协议保持原绑定。
 
 [[sync-p0-review-challenge]] v2 批准及业务返修均使用真实产出独审的冻结 context 和 schema。冷验从原诊断 CAS 复算必审集合，要求与原请求及结果一致。覆盖拒绝沿同候选继续独审，同 operation 的其他已批准 owner 和历史 v1 审查仍按原依据承接。
