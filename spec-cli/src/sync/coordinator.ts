@@ -1149,8 +1149,7 @@ function inheritedImplementationPlan(
   if (request.worktree?.mode !== 'read' || request.purpose !== 'implementation_plan' || context.inputId !== operation.input.id
     || context.policy.digest !== operation.policyDigest || basis.sourceTree !== operation.input.immutableTree
     || request.inputDigest !== contentHash(JSON.stringify({ context, worktree: request.worktree }))) return null
-  const locked = marker ? findLockedCrossFreezeSource(store, operation, marker.bindingRef)?.selected
-    : readLockedCrossFreezeSource(store, store.readOperation(operation.id))
+  const locked = findLockedCrossFreezeSource(store, operation, marker?.bindingRef, 'approved-expansion')?.selected
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const prompt = request.prompt.split('\n任务:\n')
@@ -1247,8 +1246,7 @@ async function inheritedGenerationBuilder(
   const partitionId = key.slice('partition:'.length, -':generation'.length)
   const local = plan.partitions.find(partition => partition.id === partitionId)
   if (!local) return null
-  const locked = marker ? findLockedCrossFreezeSource(store, operation, marker.bindingRef)?.selected
-    : readLockedCrossFreezeSource(store, store.readOperation(operation.id))
+  const locked = findLockedCrossFreezeSource(store, operation, marker?.bindingRef, 'approved-expansion')?.selected
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const reviewKey = `partition:${partitionId}:candidate-review`
@@ -1419,8 +1417,7 @@ function inheritedCandidateReview(
   marker?: CandidateReviewInheritance,
 ): { result: SavedGeneration; request: ElaborationSessionRequest } | null {
   if (!input.nativeWorktree || input.priorContext?.length || input.reviewRepair || input.repairContext) return null
-  const locked = marker ? findLockedCrossFreezeSource(store, operation, marker.bindingRef)?.selected
-    : readLockedCrossFreezeSource(store, store.readOperation(operation.id))
+  const locked = findLockedCrossFreezeSource(store, operation, marker?.bindingRef, 'approved-expansion')?.selected
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const policy = JSON.parse(readEvidence(commonDir, old.planBlob!).toString()) as SyncCoordinatorPlan
@@ -2431,25 +2428,49 @@ function readLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation)
   return selected
 }
 
-function* crossFreezeRetryOwners(store: SyncStore, operation: SyncOperation): Generator<SyncOperation> {
+/** 正式入队已核父操作的读集与写入路径，P2 沿现有扩域原件复核后继增加的 scope。 */
+function crossFreezeApprovedScopeExpansion(store: SyncStore, operation: SyncOperation, parent: SyncOperation, selection: FrozenBaselineSelection | undefined, previous: FrozenBaselineSelection | undefined): boolean {
+  const expansions = operation.contractScopeExpansions
+  if (!expansions?.length || !(['paths', 'contractIds', 'flowIds'] as const).every(field =>
+    canonical(unique([...parent.scope[field], ...expansions.flatMap(record => record[field] ?? [])])) === canonical(operation.scope[field]))) return false
+  const ingress = store.findIngressReceipt(operation.ingressKey)
+  if (ingress?.operationId !== operation.id || ingress.payloadDigest !== operation.payloadDigest
+    || (ingress.baselineSelection?.digest ?? null) !== (previous?.digest ?? null)) return false
+  let digest = previous?.digest
+  for (const record of expansions) {
+    if (record.previousBaselineSelectionDigest !== digest) return false
+    readEvidence(operation.input.source.commonDir, record.evidenceRef)
+    digest = record.baselineSelectionDigest
+  }
+  if (!selection || !previous) return !selection && !previous && digest === undefined
+    && operation.readSetDigest === parent.readSetDigest && canonical(operation.scope.paths) === canonical(parent.scope.paths)
+  return digest === selection.digest && extendsWithUninitializedResources(previous, selection)
+}
+
+function* crossFreezeRetryOwners(store: SyncStore, operation: SyncOperation, scopeBasis?: 'approved-expansion'): Generator<SyncOperation> {
   yield operation
   if (!operation.retryOf) return
-  const selection = canonical(store.readBusinessBaselineSelection(operation.id))
+  let successor = operation, selection = store.readBusinessBaselineSelection(operation.id)
   for (const owner of retryOperationLineage(store, operation)) {
     if (owner.id === operation.id) continue
     if (!settledApprovalSource(store, owner) || canonical(owner.input) !== canonical(operation.input)
-      || owner.readSetDigest !== operation.readSetDigest || owner.planBlob?.sha256 !== operation.planBlob?.sha256
-      || owner.impactDigest !== operation.impactDigest || canonical(owner.scope) !== canonical(operation.scope)
-      || canonical(store.readBusinessBaselineSelection(owner.id)) !== selection) return
+      || owner.planBlob?.sha256 !== operation.planBlob?.sha256 || owner.impactDigest !== operation.impactDigest) return
+    const previous = store.readBusinessBaselineSelection(owner.id)
+    const exact = owner.readSetDigest === successor.readSetDigest && canonical(owner.scope) === canonical(successor.scope) && canonical(previous) === canonical(selection)
+    if (!exact && (!scopeBasis || !crossFreezeApprovedScopeExpansion(store, successor, owner, selection, previous))) return
+    if (scopeBasis) { successor = owner; selection = previous }
     yield owner
   }
 }
 
-function findLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation, bindingRef: BlobRef) {
-  for (const owner of crossFreezeRetryOwners(store, operation)) {
-    if (owner.crossFreezeBinding?.ref.sha256 !== bindingRef.sha256) continue
+function findLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation, bindingRef?: BlobRef, scopeBasis?: 'approved-expansion') {
+  if (!bindingRef) operation = store.readOperation(operation.id)
+  for (const owner of crossFreezeRetryOwners(store, operation, scopeBasis)) {
+    const lockedRef = owner.crossFreezeBinding?.ref
+    if (!lockedRef || bindingRef && lockedRef.sha256 !== bindingRef.sha256) continue
     const selected = readLockedCrossFreezeSource(store, owner)
     if (selected) return { owner, selected }
+    if (!bindingRef) return null
   }
   return null
 }
@@ -2826,7 +2847,7 @@ function readCrossFreezeP1Impact(
 function crossFreezeP1RoundSource(store: SyncStore, operation: SyncOperation, result: SavedElaboration, round: ElaborationResult['rounds'][number]) {
   const marker = round.crossFreezeAuthor!
   if (result.partitionBinding?.partitionId !== marker.oldPartitionId || !round.draft) return null
-  const locked = findLockedCrossFreezeSource(store, operation, marker.bindingRef)
+  const locked = findLockedCrossFreezeSource(store, operation, marker.bindingRef, 'approved-expansion')
   if (!locked) return null
   const author = historicalElaborationAuthor(store, locked.selected.source, marker.oldPartitionId)
   if (!author || canonical(round.draft) !== canonical(author.draft) || canonical(round.output) !== canonical(author.receipt)
@@ -4983,9 +5004,9 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         }
         return null
       }
-      const loadCrossFreezeDispatchSource = (key: string, inputDigest: string, existing?: BlobRef) => {
+      const loadCrossFreezeDispatchSource = (key: string, inputDigest: string, existing?: BlobRef, scopeBasis?: 'approved-expansion') => {
         if (existing) {
-          const locked = findLockedCrossFreezeSource(store, operation, existing)
+          const locked = findLockedCrossFreezeSource(store, operation, existing, scopeBasis)
           return locked && { ...locked, pendingImpact: false }
         }
         if (crossFreezeSource) return { owner: operation, selected: crossFreezeSource, pendingImpact: false }
@@ -5055,7 +5076,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       }
       const loadCrossFreezeElaborationAuthor: NonNullable<PartitionCheckpoints['loadCrossFreezeElaborationAuthor']> = async (key, plan, partition, input, inputDigest, existing, authorRequest) => {
         if (!input.worktree || input.refinement || input.gapRepair || input.readonlySpecRepair) return null
-        const locked = loadCrossFreezeDispatchSource(key, inputDigest, existing?.bindingRef)
+        const locked = loadCrossFreezeDispatchSource(key, inputDigest, existing?.bindingRef, 'approved-expansion')
         if (!locked) return null
         const { owner: bindingOwner, selected, pendingImpact } = locked
         assertMaterialFence()
@@ -5542,7 +5563,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const minimumCalls = partitions.partitions.length * ((hasPriorWork ? 0 : (behaviorOrigin ? 2 : 0) + 2) + (plan.direction === 'code_to_spec' ? 1 : 2)) + partitions.dependencies.length
           const remainingCalls = budget ? budget.maxCalls - store.readBudgetUsage(operation.id).callsUsed : null
           partitionCheckpoints.save('partition-budget', { minimumCalls, remainingCalls, partitionCount: partitions.partitions.length, dependencyCount: partitions.dependencies.length, direction: plan.direction })
-          if (!crossFreezeSource && remainingCalls !== null && remainingCalls < minimumCalls) fail('partition_budget_insufficient', `完整分区执行至少需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原预算，需明确调整后新接入`, [writeEvidence(operation.input.source.commonDir, { partitionPlan: partitions, minimumCalls, remainingCalls })])
+          if (remainingCalls !== null && remainingCalls < minimumCalls && !findLockedCrossFreezeSource(store, operation, undefined, 'approved-expansion')) fail('partition_budget_insufficient', `完整分区执行至少需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原预算，需明确调整后新接入`, [writeEvidence(operation.input.source.commonDir, { partitionPlan: partitions, minimumCalls, remainingCalls })])
         }
       }
       const postGateReview: CodeBehaviorPostGateReview[] = []
@@ -6045,7 +6066,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const mustRetry = new Set(reviewContinuation?.failedReviewKeys.map(key => `${generationInput.requestKey}:final:${key.slice('partition:'.length, -':candidate-review'.length)}:code_review`))
           const minimumCalls = requiredKeys.filter(key => (!reviewContinuation || mustRetry.has(key)) && !dispatched.has(key)).length, remainingCalls = budget ? budget.maxCalls - store.readBudgetUsage(operation.id).callsUsed : null
           partitionCheckpoints.save('partition-generation-budget', { minimumCalls, remainingCalls, implementationPlanningPartitions: planningIds, requiredKeys })
-          if (!crossFreezeSource && remainingCalls !== null && minimumCalls > remainingCalls) fail('partition_budget_insufficient', `最终分区及精确文件规划至少还需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原共享预算`, [writeEvidence(operation.input.source.commonDir, { minimumCalls, remainingCalls, requiredKeys })])
+          if (remainingCalls !== null && minimumCalls > remainingCalls && !findLockedCrossFreezeSource(store, operation, undefined, 'approved-expansion')) fail('partition_budget_insufficient', `最终分区及精确文件规划至少还需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原共享预算`, [writeEvidence(operation.input.source.commonDir, { minimumCalls, remainingCalls, requiredKeys })])
         }
         const generationOptions: import('./generation-types.js').GenerationOptions = { runner, protectedReadPaths: view.readPaths, ...(reviewContinuation ? { reviewCandidate: reviewContinuation.generation.candidate!, builderTraces: reviewContinuation.generation.traces.filter(trace => trace.purpose !== 'code_review'), inheritedBuilders: reviewContinuation.generation.inheritedBuilders } : {}), ...(partitions ? { implementationPolicy: { writePaths: options.plan.writePaths, sourcePaths: options.plan.sourcePaths ?? [] }, beforePartitionGeneration: async (paths: readonly string[], evidenceRef: BlobRef) => {
           if (paths.some(path => !within(path, options.plan.writePaths) || options.plan.mandatoryTests.some(test => overlap(path, test.testPath)))) fail('implementation_plan_scope', '明确实现文件计划越过冻结授权或独立oracle')

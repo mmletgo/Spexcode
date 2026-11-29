@@ -41,6 +41,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
   'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
   'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
+  'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -50,6 +51,8 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
   const builderThreeFreezes = reuseBuilder && mode.endsWith('three-freezes')
   const plannedBuilder = mode.startsWith('identical-visible-tree-p2-builder-planning')
+  const formalP2Retry = mode.startsWith('identical-visible-tree-p2-builder-planning-formal-retry')
+  const formalP2RetryCalls = mode.endsWith('generation-budget') ? 2 : 1
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
@@ -173,6 +176,7 @@ contract-schema: sync-v1
   let firstImpactOwner: string | undefined, failedImpactOwner: string | undefined
   const old = await admit(oldInput, 'p1-old-initial')
   let active = old
+  let stopBeforeP2 = false
   let challenge: P1ReviewChallenge | undefined
   let rejectedReviewSeed: { baseCommit: string; tree: string; mode: 'read' } | undefined
   const options: SyncCoordinatorOptions = {
@@ -344,7 +348,7 @@ contract-schema: sync-v1
       if (failAfterP0 && stage === 'analysis') throw new StructuredSessionError('unsupported', 'fixture stopped after P0 and before P1 dispatch')
       if (stage && stage === interruptAfter) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture exits after saving ' + stage)
       if (candidateReview && stage === 'generation' && (active.id === old.id || builderThreeFreezes)) throw new StructuredSessionError('unsupported', stopAfterCandidateReview)
-      if (!candidateReview && stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
+      if ((!candidateReview || stopBeforeP2) && stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
       return saved
     }
     try { return await runSyncOperation(store, active.id, options) }
@@ -389,6 +393,29 @@ contract-schema: sync-v1
     const previous = read<GenerationResult>(oldStages.get('generation')!), oldEvidence = previous.partitionEvidence!
     assert.ok(previous.reviewPassed && previous.candidateValidated)
     assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, plannedBuilder ? 0 : 1)
+    const originalCurrent = active
+    if (formalP2Retry) {
+      stopBeforeP2 = true
+      const stopped = await runUntilP1()
+      assert.equal(stopped.failure?.message, stopBeforeGeneration, JSON.stringify(stopped.failure))
+      assert.equal(stopped.operation.phase, 'failed')
+      assert.ok(stopped.operation.crossFreezeBinding)
+      assert.equal(store.readRetryEligibility(active.id).eligible, true)
+      assert.ok(stages(store.listAttempts(active.id)[0]).has('elaboration'))
+      assert.equal(stages(store.listAttempts(active.id)[0]).has('partition-generation-budget'), false)
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      stopBeforeP2 = false
+      reopen()
+      const retry = store.admitAndEnqueue(await prepareSyncAdmission(currentInput, plan, {
+        ingressKey: 'p2-formal-retry-before-generation', rootCauseId: 'p2-formal-retry-before-generation', retryOf: originalCurrent.id,
+        origin: originalCurrent.origin, budget: { maxAttempts: 1, maxCalls: formalP2RetryCalls, maxRepairs: 0, timeoutMs: 120_000 },
+        managedRoot, model: 'claude:default', baselineSelection: store.readBusinessBaselineSelection(originalCurrent.id),
+        executionScope: originalCurrent.scope, impactDigest: originalCurrent.impactDigest,
+      }))
+      active = store.ackDispatch(currentInput.source.repositoryId, retry.dispatchMessageId)
+      assert.equal(active.input.id, originalCurrent.input.id)
+      assert.equal(active.crossFreezeBinding, undefined)
+    }
     if (!builderThreeFreezes) interruptAfter = 'generation'
     const oldEdge = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!
     const edgeRecord = builderReviewOnly ? realpathSync(sessionRecordPath(oldEdge.traces[0].sessionId)) : undefined
@@ -406,6 +433,17 @@ contract-schema: sync-v1
     else assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
     const expectedCalls = builderReviewOnly ? ['code_review'] : []
     assert.deepEqual(currentCalls(), expectedCalls, '保留等价实际构建，独审只派缺失分区')
+    if (formalP2Retry) {
+      const partitionBudget = read<{ minimumCalls: number }>(currentStages.get('partition-budget')!)
+      const generationBudget = read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!)
+      assert.equal(partitionBudget.minimumCalls > formalP2RetryCalls, formalP2RetryCalls === 1)
+      assert.ok(generationBudget.minimumCalls > formalP2RetryCalls)
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const expanded = store.readOperation(active.id)
+      assert.equal(expanded.crossFreezeBinding, undefined)
+      assert.ok(expanded.contractScopeExpansions?.length)
+      assert.notDeepEqual(expanded.scope.contractIds, originalCurrent.scope.contractIds)
+    }
     if (!reuseBuilder) {
       assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
       const budget = active.budget
@@ -489,6 +527,14 @@ contract-schema: sync-v1
       const planner = previous.traces.find(trace => trace.purpose === 'implementation_plan')
       assert.ok(planner)
       assert.deepEqual(carried.traces.filter(trace => trace.purpose === 'implementation_plan'), [planner])
+    }
+    if (formalP2Retry) {
+      const binding = store.readOperation(originalCurrent.id).crossFreezeBinding!.ref
+      const fileWriterPlan = read<import('./partition-execution.js').FileWriterPlan>(carried.fileWriterPlanRef!)
+      const proposal = read<import('./partition-execution.js').ImplementationPlanProposal>(fileWriterPlan.inheritedPlans![0].resultRef)
+      assert.deepEqual(proposal.inheritedPlan?.bindingRef, binding)
+      assert.deepEqual(read<GenerationResult>(carried.inheritedBuilders![0].resultRef).inheritedBuilder?.bindingRef, binding)
+      assert.deepEqual(carried.partitionEvidence!.map(member => member.inheritedReview?.bindingRef), [binding])
     }
     const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === (plannedBuilder ? 'implementation_plan' : 'code_generate'))!.sessionId
       : oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
