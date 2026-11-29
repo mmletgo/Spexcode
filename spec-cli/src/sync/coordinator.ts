@@ -23,7 +23,7 @@ import { readHistoryRequest, readReceiptHistoryRestorations } from './history-in
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
 import { p1ReviewDiagnosticMarker, p1ReviewDiagnosticRef, readP1ReviewDiagnostic, type P1ReviewChallengeRequest } from './elaboration-review-challenge.js'
 import { composeAuthoredInput } from './author-input.js'
-import { elaborationApprovalCandidateDigest, elaborationApprovalRequestDigest, elaborate, hasApprovedElaborationReview, elaborationGapRepairFindings, elaborationMaterialContext, freezeElaborationInput, gapBlockedFinding, incrementalDraftCommand, isParentInterfaceImplementationReviewRejection, matchesProviderDraftSeed, verifyElaborationDraftCache } from './elaboration.js'
+import { elaborationApprovalCandidateDigest, elaborationApprovalRequestDigest, elaborate, hasApprovedElaborationReview, elaborationGapRepairFindings, elaborationMaterialContext, freezeElaborationInput, gapBlockedFinding, implementationFinding, incrementalDraftCommand, isParentInterfaceImplementationReviewRejection, matchesProviderDraftSeed, verifyElaborationDraftCache } from './elaboration.js'
 import { outputErrors } from './elaboration-schema.js'
 import type { ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, ReadonlySpecRepair } from './elaboration-types.js'
 import { claimFileMutex } from './file-mutex.js'
@@ -4040,12 +4040,20 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         if (signal.aborted || current.control !== 'run' || current.currentAttemptId !== active.id || current.generation !== fence!.generation || active.generation !== fence!.generation || active.leaseToken !== fence!.leaseToken || ['failed', 'superseded', 'settled'].includes(active.status) || active.expiresAtMs <= Date.now() || store.readPhysicalControl(current.input.source).control !== 'run') fail('cancelled', '新草稿材料观察已失去当前运行fence')
       }
       let materialCheckpoints: ReturnType<typeof readSyncCheckpoints> | undefined
+      const sealDraftRoutes = new Map<string, { input: ElaborationInput; repair: ReadonlySpecRepair; seal: SealRepairSource; inputDigest: string }>()
       const loadElaborationDraftMaterial = async (key: string, binding?: NonNullable<ElaborationResult['partitionBinding']>, schemaDigest?: string, request?: StageDraftMaterialRequest): Promise<ElaborationDraftMaterial | null> => {
         const commonDir = operation.input.source.commonDir, provenanceKey = `${key}:stopped-git-material-provenance`
         const ownerSuffix = `elaborate${binding ? `:partition:${binding.partitionId}` : ''}`
         const ownerRequestKey = `sync:${attempt!.id}:${ownerSuffix}`
+        const existingDraft = request?.existingDraft, route = !existingDraft && sealDraftRoutes.get(key)
+        const routed = route && route.inputDigest === request?.inputDigest ? route : null
+        const routedKey = `${key}:seal-routed-draft-provenance`
+        const current = binding && request ? store.readAttempt(attempt!.id) : attempt!
+        const frozenRouted = binding && request && stage<{ fromAttemptId: string; resultRef: BlobRef; resultCommit: string; oid: string; inputDigest: string }>(store, operation, current, routedKey)
+        if (frozenRouted && (!routed || frozenRouted.inputDigest !== request?.inputDigest)) fail('draft_material_binding', '已冻结的封口续修稿不匹配本轮完整输入')
+        const routedAvailable = routed && (frozenRouted || !current.dispatchPlans.some(dispatch => dispatch.key.startsWith(`${ownerRequestKey}:`)))
         let allowCommitted = false
-        if (request?.allowStoppedGitDraft) {
+        if (request?.allowStoppedGitDraft && !frozenRouted) {
           const saved = stage<{ sourceKind: string; approved: boolean; currentInputDigest: string; currentSeed: StageDraftMaterialRequest['worktree']; schemaDigest: string; draftSha256: string; materialRef: BlobRef }>(store, operation, attempt!, provenanceKey, 'automatic', materialCheckpoints ??= readSyncCheckpoints(store, operation, attempt!))
           if (saved) {
             const packet = JSON.parse(readEvidence(commonDir, saved.materialRef).toString('utf8')) as ElaborationDraftMaterial & { version: string; path: string }
@@ -4055,7 +4063,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           }
           allowCommitted = !attempt!.dispatchPlans.some(dispatch => dispatch.purpose === 'elaboration_generate' && dispatch.key.startsWith(`${ownerRequestKey}:`))
         }
-        const sources = retryDraftSources(store, operation, attempt!.number), existingDraft = request?.existingDraft
+        const sources = retryDraftSources(store, operation, attempt!.number)
         const identity = ({ errors: _errors, ...draft }: ElaborationDraft) => canonical(draft)
         const existingOrigin = existingDraft ? await (async () => {
           for (const { owner, prior } of sources) {
@@ -4080,6 +4088,49 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const checkpoints = historyCheckpoints(owner, prior)
           const source = draftMaterialStage(owner, prior, key), round = source?.result.rounds.at(-1)
           if (!source || !round || source.result.phase === 'partitioned_final' || source.result.partitionBinding?.partitionId !== binding?.partitionId) continue
+          if (routedAvailable && request && binding && schemaDigest === request.binding.schemaDigest && owner.id === operation.id && prior.id !== routed.seal.attempt.id && round.draft
+            && !prior.candidate && !prior.verification && !prior.publicationBase && !source.result.reviewPassed && source.result.failure
+            && canonical(source.result.partitionBinding) === canonical(binding)
+            && priorElaborationInputMatches(prior, binding, owner, checkpoints)
+            && stage<SealRepairProtocol>(store, owner, prior, 'elaboration-draft-protocol', 'automatic', checkpoints)?.sealRepairProtocol === undefined) {
+            const draft = round.draft, repair = source.result.readonlySpecRepair
+            const proof = { fromAttemptId: prior.id, resultRef: source.resultRef, resultCommit: draft.resultCommit, oid: draft.oid, inputDigest: request.inputDigest }
+            const anchor = partitionStage<ReadonlyRepairProvenance>(store, owner, prior, `${key}:readonly-repair-provenance`, undefined, checkpoints)?.result
+            if ((!frozenRouted || canonical(frozenRouted) === canonical(proof)) && repair?.kind === 'partition_seal'
+              && partitionStage<SavedElaboration>(store, owner, prior, key, undefined, checkpoints)?.resultRef.sha256 === source.resultRef.sha256
+              && anchor?.fromAttemptId === routed.seal.attempt.id && (anchor.fromOperationId ?? owner.id) === routed.seal.attempt.operationId
+              && anchor.generationRef.sha256 === routed.repair.generationRef.sha256 && anchor.resultRef.sha256 === routed.repair.acceptedRef.sha256
+              && canonical({ ...repair, findings: routed.repair.findings }) === canonical(routed.repair)
+              && repair.findings.length > routed.repair.findings.length && canonical(repair.findings.filter(issue => !implementationFinding(issue))) === canonical(routed.repair.findings)
+              && source.result.inputDigest === freezeElaborationInput({ ...routed.input, readonlySpecRepair: repair }).inputDigest
+              && draft.sourceInputId === request.binding.sourceInputId && draft.schemaDigest === request.binding.schemaDigest
+              && draft.ownerDigest === request.binding.ownerDigest && draft.path === request.binding.path) {
+              const oldOwners = partitionSealRepairOwners(partitions!, routed.seal.result, new Map([...routed.seal.locals].map(([id, local]) => [id, local.result])), true)
+              const trace = round.traces.find(item => item.purpose === 'elaboration_generate')
+              const dispatch = prior.dispatchPlans.find(item => item.purpose === trace?.purpose && item.session?.sessionId === trace?.sessionId
+                && item.key.startsWith(`sync:${prior.id}:${ownerSuffix}:`))
+              const original = dispatch && settledSealRepairRequest(store, owner, prior, dispatch)
+              if (original?.kind === 'partition_seal' && trace && dispatch && canonical(original.owner) === canonical(binding)
+                && original.generationRef.sha256 === repair.generationRef.sha256 && original.acceptedRef.sha256 === repair.acceptedRef.sha256
+                && original.candidateDigest === repair.candidateDigest && canonical(original.findings) === canonical(repair.findings)
+                && canonical(oldOwners.get(binding.partitionId)) === canonical(repair.findings)) {
+                const native = authenticatedDraftResult(store, owner, prior, dispatch.key, trace.purpose, draft, options.nativeExecution?.runtime?.readRecord ?? readRecord)
+                if (native?.request && native.result && native.request.root === operation.input.source.canonicalRoot && native.request.base === draft.seed.baseCommit
+                  && native.request.inputDigest === elaborationNativeInputDigest(source.result.inputDigest, native.request)
+                  && native.request.inputDigest === trace.inputDigest && native.result.resultDigest === trace.resultDigest
+                  && native.result.threadId === trace.threadId && native.result.turnId === trace.turnId && canonical(native.result.output) === canonical(round.output)) {
+                  const protectedObjects = (tree: string) => readTree(commonDir, tree).filter(entry => entry.path !== draft.path)
+                  if (canonical(protectedObjects(draft.seed.tree)) === canonical(protectedObjects(request.worktree.tree))) {
+                    const text = readStageDraft(commonDir, draft, request.binding)
+                    assertMaterialFence()
+                    if (!frozenRouted) saveStage(store, fence!, routedKey, proof)
+                    return { source: text, errors: draft.errors, sourceKind: 'git_draft' }
+                  }
+                }
+              }
+            }
+          }
+          if (frozenRouted) continue
           if (existingDraft && (!existingOrigin || sourceIndex > existingOrigin.sourceIndex || sourceIndex === existingOrigin.sourceIndex && round.index <= existingOrigin.roundIndex)) continue
           if (request && schemaDigest === request.binding.schemaDigest && (!binding || source.result.partitionBinding?.planDigest === binding.planDigest && partitionStage<SyncPartitionPlan>(store, owner, prior, 'partition-plan', undefined, checkpoints)?.result.digest === binding.planDigest) && !round.draft && (owner.id !== operation.id || priorElaborationInputMatches(prior, binding, operation, checkpoints))) {
             const requestKey = `sync:${prior.id}:elaborate${binding ? `:partition:${binding.partitionId}` : ''}:${round.index}:elaboration_generate`, resource = store.findResource(prior.id, requestKey)
@@ -4215,6 +4266,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           saveStage(store, fence!, `${key}:draft-material-provenance`, { fromOperationId: owner.id, fromAttemptId: prior.id, resultRef: source.resultRef, ...nativeMaterial })
           return { source: text, ...(owner.id !== operation.id && !rejectedGeneration ? { sourceKind: 'native_output' as const } : {}), errors: [...round.findings, ...(rejectedReview ? [{ code: 'elaboration_review_rejected_output', message: JSON.stringify({ ...rejectedReview, role: 'review_format_diagnostic' }) }] : []), ...round.review?.findings.map(({ code, message, evidence, decision }) => ({ code, message: `${message}; ${evidence}; ${decision}` })) ?? [], ...source.result.failure ? [{ code: source.result.failure.code, message: source.result.failure.message }] : []] }
         }
+        if (frozenRouted) fail('draft_material_binding', '已冻结的封口续修稿缺少精确原路由、Native或Git材料')
         if (binding && request && !existingDraft && sealRepairSource) {
           const source = await sealRepairSource, local = source?.locals.get(binding.partitionId), round = local?.result.rounds.at(-1), draft = round?.draft
           const current = store.readAttempt(attempt!.id)
@@ -5428,7 +5480,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           if (!eligible || !saved) saveStage(store, fence!, name, provenance)
           return { prior, priorInput, wholeFileSourcePaths, repair: { ...(kind ? { kind, reviewEvidence: readonlyOwnerRepair!.reviewEvidence } : findings.every(issue => issue.citation) ? { applicability: round.candidate!.applicability } : {}), ...(renderBase ? { renderBase } : {}), baseInputDigest: inputDigest, candidateDigest: readonlyOwnerRepair!.candidateDigest, generationRef: readonlyOwnerRepair!.generationRef, acceptedRef: owner.resultRef, changes: prior.changes, output: round.output, review: round.review, findings } }
         },
-        loadPartitionSealRepair: async (key, binding, inputDigest) => {
+        loadPartitionSealRepair: async (key, binding, inputDigest, input) => {
           const source = await loadSealRepairSource()
           assertMaterialFence()
           const local = source?.locals.get(binding.partitionId), findings = source?.owners.get(binding.partitionId)
@@ -5449,7 +5501,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             }
           }
           saveStage(store, fence!, name, provenance)
-          return { prior, repair: { kind: 'partition_seal', baseInputDigest: inputDigest, candidateDigest: source.result.candidateDigest!, generationRef: source.resultRef, acceptedRef: local.resultRef, changes: prior.changes, output: round.output, review: round.review, findings } }
+          const repair: ReadonlySpecRepair = { kind: 'partition_seal', baseInputDigest: inputDigest, candidateDigest: source.result.candidateDigest!, generationRef: source.resultRef, acceptedRef: local.resultRef, changes: prior.changes, output: round.output, review: round.review, findings }
+          if (stage<SealRepairProtocol>(store, operation, store.readAttempt(attempt!.id), 'elaboration-draft-protocol')?.sealRepairProtocol === 'v1')
+            sealDraftRoutes.set(key, { input, repair, seal: source, inputDigest: freezeElaborationInput({ ...input, readonlySpecRepair: repair }).inputDigest })
+          return { prior, repair }
         },
         loadGapRepair: async (key, binding, inputDigest) => {
           const source = await loadGapRepairSource()

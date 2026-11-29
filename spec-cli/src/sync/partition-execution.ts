@@ -57,7 +57,7 @@ export type PartitionCheckpoints = {
   loadElaborationRepairDiagnostics?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string): ElaborationRepairDiagnostics | null
   readonlyFactRepairSource?(key: string, repair: ReadonlySpecRepair): boolean
   loadReadonlySpecRepair?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string, localInput: ElaborationInput): PartitionSealRepair | null | Promise<PartitionSealRepair | null>
-  loadPartitionSealRepair?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string): PartitionSealRepair | null | Promise<PartitionSealRepair | null>
+  loadPartitionSealRepair?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string, input: ElaborationInput): PartitionSealRepair | null | Promise<PartitionSealRepair | null>
   loadGapRepair?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string): { prior: Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>; repair: ElaborationGapRepair } | null | Promise<{ prior: Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>; repair: ElaborationGapRepair } | null>
   save(key: string, value: unknown): BlobRef
 }
@@ -598,7 +598,7 @@ export async function elaborateSyncPartitions(input: ElaborationInput, plan: Syn
       return draft && cacheDraft ? { ...draft, errors: [...draft.errors, ...cacheDraft.errors] } : draft
     } : undefined
     const inputDigest = freezeElaborationInput(localInput).inputDigest
-    const readonlyRepair = await checkpoints.loadReadonlySpecRepair?.(key, partitionBinding, inputDigest, localInput) ?? await checkpoints.loadPartitionSealRepair?.(key, partitionBinding, inputDigest)
+    const readonlyRepair = await checkpoints.loadReadonlySpecRepair?.(key, partitionBinding, inputDigest, localInput) ?? await checkpoints.loadPartitionSealRepair?.(key, partitionBinding, inputDigest, localInput)
     const gapRepair = readonlyRepair ? null : await checkpoints.loadGapRepair?.(key, partitionBinding, inputDigest)
     if (readonlyRepair || gapRepair) {
       const prior = (readonlyRepair ?? gapRepair)!.prior
