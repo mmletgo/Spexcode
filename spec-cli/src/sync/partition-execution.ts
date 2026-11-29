@@ -8,7 +8,7 @@ import { contractReferences, parseContract, parseParts } from '@spexcode/spec-co
 import { analyzeCodeBehavior, CodeBehaviorCrossFreezeAuthorRejectedError, CodeBehaviorReviewRepairError, CodeBehaviorAuthorEvidenceError, compositionConflictPaths, deriveBehaviorAuthorization, partitionBehaviorChangedPaths, uncoveredCompositionConflicts, verifyBehaviorReadBasis } from './code-behavior.js'
 import type { CodeBehaviorApprovalBinding, CodeBehaviorApprovalInput, CodeBehaviorCheckpoints, CodeBehaviorInput, CodeBehaviorContinuation, CodeBehaviorMaterialRequest, CodeBehaviorReviewReference } from './code-behavior.js'
 import { elaborationSchema, outputErrors } from './elaboration-schema.js'
-import { elaborate, freezeElaborationInput, inspectElaborationGaps, verifyElaborationDraftCache, projectElaborationFlowReadiness, sealPartitionedElaboration, partitionSealRepairContext } from './elaboration.js'
+import { elaborate, freezeElaborationInput, implementationFinding, inspectElaborationGaps, verifyElaborationDraftCache, projectElaborationFlowReadiness, sealPartitionedElaboration, partitionSealRepairContext } from './elaboration.js'
 import type { Contract, ContractFinding, Verification } from '@spexcode/spec-core/contracts'
 import { sameContractBusinessMeaning } from './contract-evolution.js'
 import { ELABORATION_BOUNDARIES, ELABORATION_GENERATION_GUIDANCE, READONLY_SPEC_REPAIR_RENDER_BASE, partitionedElaborationCoverageMatches, partitionedElaborationInputDigest } from './elaboration-types.js'
@@ -121,11 +121,11 @@ function readonlyRepairInput(input: ElaborationInput, repair: ReadonlySpecRepair
   return { ...input, implementationWritePaths: [], readonlySpecRepair: repair, targets: input.targets.map(target => { const source = sources.get(target.path)?.source ?? target.source; return { ...target, source, sourceDigest: source === null ? null : contentHash(source) } }), files: new Map([...input.files ?? [], ...repair.changes.map(change => [change.path, change.source] as const)]) }
 }
 
-export function partitionSealRepairOwners(plan: SyncPartitionPlan, aggregate: Pick<ElaborationResult, 'partitionSeal' | 'changes'>, locals: ReadonlyMap<string, Pick<ElaborationResult, 'changes' | 'partitionBinding'>>): Map<string, ContractFinding[]> {
+export function partitionSealRepairOwners(plan: SyncPartitionPlan, aggregate: Pick<ElaborationResult, 'partitionSeal' | 'changes'>, locals: ReadonlyMap<string, Pick<ElaborationResult, 'changes' | 'partitionBinding'>>, includeDeferredImplementation = false): Map<string, ContractFinding[]> {
   const changes = aggregate.partitionSeal!.changes, reviewed = [...locals.values()].flatMap(local => local.changes)
   if (changes.length !== reviewed.length || changes.length !== aggregate.changes.length || new Set(reviewed.map(change => change.path)).size !== reviewed.length || changes.some(change => !reviewed.some(local => local.nodeId === change.nodeId && local.path === change.path && withoutVerificationTables(local.source) === withoutVerificationTables(change.source)) || !aggregate.changes.some(local => local.nodeId === change.nodeId && local.path === change.path && local.beforeDigest === change.beforeDigest && local.source === change.source && local.contentDigest === contentHash(change.source)))) throw Object.assign(new Error('全局seal候选不是所绑定已审局部的真实并集'), { code: 'partition_final_seal_binding' })
   const routed = new Map<string, ContractFinding[]>()
-  for (const finding of aggregate.partitionSeal!.findings.filter(finding => finding.severity === 'error')) {
+  for (const finding of aggregate.partitionSeal!.findings.filter(finding => finding.severity === 'error' && (includeDeferredImplementation || !implementationFinding(finding)))) {
     const owners = [...locals].filter(([, local]) => local.changes.some(change => change.path === finding.path && change.nodeId === finding.nodeId && (!finding.itemId || parseContract(change).contract?.items.some(item => item.id === finding.itemId))))
     if (owners.length !== 1) throw Object.assign(new Error(`全局seal错误没有唯一可修owner: ${finding.code} ${finding.path} ${finding.itemId ?? ''}`), { code: 'partition_final_seal_unroutable' })
     const [ownerId, local] = owners[0], recipients = new Set([ownerId])

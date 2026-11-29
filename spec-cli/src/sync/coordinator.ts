@@ -306,6 +306,7 @@ type ReadonlyRepairProvenance = {
   wholeFileSourcePaths?: string[]
   renderBase?: ReadonlySpecRepair['renderBase']
 }
+type SealRepairProtocol = { sealRepairProtocol?: 'v1' }
 type ReadonlyRepairBinding = { readonlyOwnerRepair?: ReadonlyOwnerRepair; readonlyBaseRef?: BlobRef }
 /** pending可以结束，已审返修的原始因果仍由同attempt最近完整原件负责。 */
 function readonlyRepairBinding(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, checkpoints: SyncCheckpointStageView = readSyncCheckpointStageIndex(store, operation, attempt)): ReadonlyRepairBinding | null {
@@ -4198,7 +4199,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const current = store.readAttempt(attempt!.id)
           const provenance = stage<ReadonlyRepairProvenance>(store, operation, current, `${key}:readonly-repair-provenance`)
           if (source && local && round && draft && source.owners.has(binding.partitionId)
-            && stage<{ sealDraftMaterial?: true }>(store, operation, current, 'elaboration-draft-protocol')?.sealDraftMaterial === true
+            && stage<SealRepairProtocol>(store, operation, current, 'elaboration-draft-protocol')?.sealRepairProtocol === 'v1'
             && draft.schemaDigest === request.binding.schemaDigest && draft.ownerDigest === request.binding.ownerDigest && draft.path === request.binding.path
             && provenance?.fromAttemptId === source.attempt.id && (provenance.fromOperationId ?? operation.id) === source.attempt.operationId
             && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
@@ -4499,17 +4500,23 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             locals.set(member.partitionId, local)
           }
           if (result.analysisOnlyPartitions ? !authenticatedMixedElaborationCoverage(store, owner, prior, partitions, result) : locals.size !== partitions.partitions.length || partitions.partitions.some(partition => !locals.has(partition.id))) fail('partition_final_seal_binding', '全局seal诊断没有完整分区来源')
-          const owners = partitionSealRepairOwners(partitions, result, new Map([...locals].map(([id, local]) => [id, local.result])))
+          const localResults = new Map([...locals].map(([id, local]) => [id, local.result]))
+          const current = store.readAttempt(attempt!.id)
+          const includeDeferred = stage<SealRepairProtocol>(store, operation, current, 'elaboration-draft-protocol')?.sealRepairProtocol !== 'v1'
+          const owners = partitionSealRepairOwners(partitions, result, localResults, includeDeferred)
           if (!owners.size) fail('partition_final_seal_unroutable', '失败全局seal没有可反馈的真实error')
           for (const interruption of interrupted) {
             await yieldToControl()
             assertMaterialFence()
+            const originalIncludesDeferred = stage<SealRepairProtocol>(store, interruption.owner, interruption.prior, 'elaboration-draft-protocol', 'automatic', interruption.checkpoints)?.sealRepairProtocol !== 'v1'
+            const originalOwners = originalIncludesDeferred === includeDeferred ? owners
+              : partitionSealRepairOwners(partitions, result, localResults, originalIncludesDeferred)
             const anchors = new Map<string, BlobRef>()
             for (const entry of interruption.anchors) {
               const key = (entry.value as Stage).stage, partitionId = key.slice('partition:'.length, -suffix.length)
               const saved = stage<{ fromOperationId?: string; fromAttemptId: string; resultRef: BlobRef; generationRef: BlobRef }>(store, interruption.owner, interruption.prior, key, 'automatic', { ...interruption.checkpoints, json: [entry] })
               if (!saved || (saved.fromOperationId ?? interruption.owner.id) !== owner.id || saved.fromAttemptId !== prior.id || saved.generationRef.sha256 !== source.resultRef.sha256
-                || !owners.has(partitionId) || saved.resultRef.sha256 !== locals.get(partitionId)?.resultRef.sha256) fail('partition_final_seal_binding', '中断的全局seal返修缺少原候选和受影响owner的精确来源')
+                || !originalOwners.has(partitionId) || saved.resultRef.sha256 !== locals.get(partitionId)?.resultRef.sha256) fail('partition_final_seal_binding', '中断的全局seal返修缺少原候选和受影响owner的精确来源')
               anchors.set(partitionId, saved.resultRef)
             }
             for (const dispatch of interruption.prior.dispatchPlans) {
@@ -4520,7 +4527,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
                 ? settledSealRepairRequest(store, interruption.owner, interruption.prior, dispatch) : null
               if (!request || request.kind !== 'partition_seal' || canonical(request.owner) !== canonical(locals.get(partitionId)?.result.partitionBinding)
                 || request.generationRef.sha256 !== source.resultRef.sha256 || request.acceptedRef.sha256 !== bound?.sha256 || request.candidateDigest !== seal.candidateDigest
-                || canonical(request.findings) !== canonical(owners.get(partitionId))) fail('partition_final_seal_binding', '已派发的全局seal返修缺少精确Native请求及结算')
+                || canonical(request.findings) !== canonical(originalOwners.get(partitionId))) fail('partition_final_seal_binding', '已派发的全局seal返修缺少精确Native请求及结算')
             }
           }
           return { attempt: prior, ...source, locals, owners }
@@ -4951,7 +4958,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const aggregate = partitionStage<SavedElaboration>(store, owner, prior, 'elaboration', undefined, checkpoints)?.result
             if (aggregate?.failure?.code === 'partition_final_seal_failed' && aggregate.reviewPassed && aggregate.partitionSeal?.passed === false) {
               const locals = new Map((aggregate.partitionEvidence ?? []).map(member => [member.partitionId, JSON.parse(readEvidence(operation.input.source.commonDir, member.resultRef).toString()) as SavedElaboration]))
-              for (const id of partitionSealRepairOwners(plan.result, aggregate, locals).keys()) affected.add(id)
+              const includeDeferred = stage<SealRepairProtocol>(store, operation, store.readAttempt(attempt!.id), 'elaboration-draft-protocol')?.sealRepairProtocol !== 'v1'
+              for (const id of partitionSealRepairOwners(plan.result, aggregate, locals, includeDeferred).keys()) affected.add(id)
             }
             elaborationApprovalDiagnostics.set(prior.id, affected)
           }
@@ -5838,7 +5846,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (!elaboration) {
         store.renewLease(fence, leaseMs); await yieldToControl(); store.renewLease(fence, leaseMs)
         if (operation.phase === 'analyzing') store.startElaboration(fence)
-        let protocol = stage<{ version: 'elaboration-draft-v1'; sealDraftMaterial?: true } & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
+        let protocol = stage<{ version: 'elaboration-draft-v1' } & SealRepairProtocol & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
         if (!protocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('elaboration_'))) {
           const approved = reviewContinuation?.elaboration
           const propagateAuthoredParentScope = approved
@@ -5852,7 +5860,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             nativeContext = stage<Pick<ElaborationInput, 'nativeContext'>>(store, owner, prior, 'elaboration-draft-protocol')?.nativeContext
             break
           }
-          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealDraftMaterial: true, citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, parentInterfaceReview: 'scope-v2', ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
+          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealRepairProtocol: 'v1', citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, parentInterfaceReview: 'scope-v2', ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
           saveStage(store, fence, 'elaboration-draft-protocol', protocol)
         }
         if (protocol && Object.hasOwn(protocol, 'generationGuidance') && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V1 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V2 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V3 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V4 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE) fail('elaboration_generation_guidance_unsupported', '持久P1生成提示版本不受支持；仅字段缺席允许原提示')

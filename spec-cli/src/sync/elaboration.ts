@@ -246,7 +246,7 @@ export function elaborationMaterialContext(commonDir: string, previous: Pick<Ela
   return { diagnostics: diagnostics!, previousReadonlyOverlay, currentReadonlyOverlay }
 }
 // 未决事实保留为显式业务门禁；不能要求构建者编造事实来消除检查错误。
-const implementationFinding = (issue: ContractFinding): boolean => ['missing-implementation', 'missing-test-file', 'missing-test-case', 'implementation-review'].includes(issue.code)
+export const implementationFinding = (issue: ContractFinding): boolean => ['missing-implementation', 'missing-test-file', 'missing-test-case', 'implementation-review'].includes(issue.code)
 const readonlyTestFinding = (input: ElaborationInput, issue: Pick<ContractFinding, 'code' | 'message'>): boolean =>
   ['missing-test-file', 'missing-test-case'].includes(issue.code) && input.readonlyTestPaths?.some(path => issue.message.includes(path)) === true
 const contextCoverageFinding = new Set(['missing-source-file', 'missing-governed-file', 'missing-test-file', 'missing-test-case', 'missing-requirement-flow', 'missing-acceptance', 'acceptance-not-executed', 'missing-implementation', 'missing-event-disposition', 'step-event-disposition-missing', 'missing-initial-state', 'missing-object-event', 'unreachable-state', 'nonterminal-no-exit', 'empty-flow', 'missing-stateless-rationale', 'incomplete-stateless-step', 'missing-flow-terminal', 'flow-no-exit', 'unreachable-step'])
