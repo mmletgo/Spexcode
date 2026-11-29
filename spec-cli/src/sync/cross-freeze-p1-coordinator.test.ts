@@ -12,6 +12,7 @@ import { configuredSessionApplication } from '../session-application.js'
 import { readRecord, writeRecord } from '../session-record.js'
 import { StructuredSessionError, structuredExecutionPolicy } from '../session-structured-policy.js'
 import { sessionIdForCreateKey } from '../sessions.js'
+import { syncCheckpointArtifacts } from './checkpoint-evidence.js'
 import { readCodeBehaviorContext } from './code-behavior.js'
 import { prepareP1ReviewChallenge, prepareSyncAdmission, runSyncOperation } from './coordinator.js'
 import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-types.js'
@@ -33,7 +34,11 @@ const stopBeforeGeneration = 'fixture reached P1 whole before generation'
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1 复用与冷验 ' + mode, async t => {
+for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1 复用与冷验 ' + mode, async t => {
+  const identical = mode.startsWith('identical-visible-tree')
+  const parentInterface = mode === 'identical-visible-tree-parent'
+  const reviewRules = mode === 'identical-visible-tree-review-rules'
+  const missingOldReviewer = mode === 'identical-visible-tree-missing-old-reviewer'
   const oldApproved = mode !== 'old-unapproved', operatorChallenge = mode === 'operator-challenge'
   const formalImpactRetry = mode.startsWith('impact-format-formal-retry')
   const retryImpactFormat = mode === 'impact-format-retry' || formalImpactRetry
@@ -73,6 +78,30 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
       writeFileSync(join(root, to), source, 'utf8')
     }
   }
+  const parentPath = '.spec/export/spec.md', parentId = 'REQ-PARENT-EXPORT'
+  if (parentInterface) {
+    writeFileSync(join(root, parentPath), `---
+title: 导出接口
+contract-schema: sync-v1
+---
+
+## raw source
+
+任务完成后允许所有者下载首次发布的导出结果。
+
+## expanded spec
+
+### REQ
+
+| id | goal | source | constraints | success | depends-on |
+| --- | --- | --- | --- | --- | --- |
+| ${parentId} | 下载首次导出结果 | user:raw | 仅所有者可下载 | 返回首次发布结果 | - |
+`, 'utf8')
+    const leaf = readFileSync(join(root, targetPath), 'utf8')
+      .replace('| FLOW-EXPORT-01 | REQ-EXPORT-01 |', `| FLOW-EXPORT-01 | REQ-EXPORT-01,${parentId} |`)
+      .replace('| AC-EXPORT-03 | RULE-EXPORT-01 |', `| AC-EXPORT-03 | ${parentId},RULE-EXPORT-01 |`)
+    writeFileSync(join(root, targetPath), leaf, 'utf8')
+  }
   writeFileSync(join(root, '.spec/spexcode.json'), JSON.stringify({ mainBranch: 'main', harnesses: [] }), 'utf8')
   git(root, 'init', '-q', '-b', 'main')
   commit('old clean committed initial')
@@ -86,7 +115,8 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
     store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
   }
   const targets = [{ nodeId: 'export-contract', path: targetPath, decision: 'EXPORT-POLICY' },
-    ...(retryImpactFormat ? [{ nodeId: 'import-contract', path: siblingTarget, decision: 'IMPORT-POLICY' }] : [])]
+    ...(retryImpactFormat ? [{ nodeId: 'import-contract', path: siblingTarget, decision: 'IMPORT-POLICY' }] : []),
+    ...(parentInterface ? [{ nodeId: 'export', path: parentPath, decision: 'EXPORT-INTERFACE' }] : [])]
   const targetSources = new Map(targets.map(({ path }) => [path, readFileSync(join(root, path), 'utf8')]))
   const environment = { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
     memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } as const
@@ -139,8 +169,8 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as CrossFreezeImpactEvidence['binding']
             & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[]; approvalFile: string | null }
           impact = material.stage; owner = material.owner
-          assert.deepEqual(material.changes.map(change => change.path), sourcePaths)
-          assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 comment only/)
+          assert.deepEqual(material.changes.map(change => change.path), identical ? [] : sourcePaths)
+          if (!identical) assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 comment only/)
           assert.equal(material.previous.commit, oldInput.headCommit)
           assert.equal(material.current.commit, active.input.headCommit)
           if (impact === 'p1') {
@@ -174,7 +204,7 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
           const { task, pendingAnalysis } = readCodeBehaviorContext(request, commonDir)
           const paths = task.requiredChangedPaths as string[]
           owner = (task.partition as { id: string }).id
-          const rule = paths.includes(siblingSource) ? 'RULE-IMPORT-05' : 'RULE-EXPORT-05'
+          const rule = paths.includes(parentPath) ? parentId : paths.includes(siblingSource) ? 'RULE-IMPORT-05' : 'RULE-EXPORT-05'
           draft = pendingAnalysis ? {
             inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept',
             checkedPaths: paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id), findings: [],
@@ -192,7 +222,7 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
           owner = task.partitionBinding.partitionId
           const reviewedPath = task.targets[0].path
           assert.equal(readFileSync(join(workspace, reviewedPath), 'utf8'), targetSources.get(reviewedPath))
-          if (active.id !== old.id) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
+          if (active.id !== old.id && !identical) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
           if (operatorChallenge && active.id !== old.id && !challenge) {
             rejectedReviewSeed = { ...seed, mode: 'read' }
             output = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{
@@ -243,7 +273,15 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   const runUntilP1 = async () => {
     const checkpoint = store.checkpoint.bind(store)
     store.checkpoint = (fence, ref) => {
-      const { stage, resultRef } = read<{ stage?: string; resultRef: BlobRef }>(ref)
+      const wrapper = read<{ stage?: string; resultRef: BlobRef }>(ref)
+      const { stage, resultRef } = wrapper
+      if (reviewRules && active.id !== old.id && stage === 'elaboration-draft-protocol') {
+        const { reviewItemIdGuidance, ...changed } = read<Record<string, unknown>>(resultRef)
+        assert.equal(reviewItemIdGuidance, 'contract-item-ids-v1')
+        const replacement = writeEvidence(commonDir, changed)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(changed, replacement) })
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with frozen review guidance')
+      }
       if (retryImpactFormat && active.id !== old.id && stage === 'partition-budget' && store.readAttempt(fence.attemptId).number === 2) {
         store.assertWriteFence(fence)
         omittedBudgetHint = read(resultRef)
@@ -277,13 +315,85 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   assert.equal(store.readRetryEligibility(old.id).eligible, true)
   const oldDraft = readStageDraft(commonDir, oldRound.draft, oldRound.draft)
 
-  for (const path of sourcePaths) writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8') + '\n// H2 comment only\n', 'utf8')
-  commit('new clean committed initial')
+  if (identical) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
+  else {
+    for (const path of sourcePaths) writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8') + '\n// H2 comment only\n', 'utf8')
+    commit('new clean committed initial')
+  }
   const currentInput = await captureInputSnapshot(root, { committed: true })
   reopen()
   active = await admit(currentInput, 'p1-current-initial')
   const oldBefore = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }
   assert.equal(oldBefore.operation.phase, 'superseded')
+  if (identical) {
+    assert.notEqual(currentInput.headCommit, oldInput.headCommit)
+    assert.equal(currentInput.immutableTree, oldInput.immutableTree)
+    interruptAfter = localKey
+    if (reviewRules) {
+      const prepared = await runUntilP1()
+      assert.equal(prepared.status, 'recovery_required', JSON.stringify(prepared.failure))
+      assert.equal(stages(store.listAttempts(active.id)[0]).has(localKey), false)
+      reopen()
+    }
+    const interrupted = await runUntilP1()
+    assert.equal(interrupted.status, 'recovery_required', JSON.stringify(interrupted.failure))
+    const approvedRef = stages(store.listAttempts(active.id)[0]).get(localKey)
+    assert.ok(approvedRef)
+    const approved = read<ElaborationResult>(approvedRef), round = approved.rounds.at(-1)!
+    const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
+    const expectedCalls = reviewRules ? ['elaboration_review'] : []
+    assert.deepEqual(currentCalls(), expectedCalls)
+    assert.equal(store.readBudgetUsage(active.id).callsUsed, expectedCalls.length)
+    assert.notEqual(approved.inputDigest, original.inputDigest)
+    assert.deepEqual(round.draft, oldRound.draft)
+    if (reviewRules) {
+      assert.equal(round.inheritedReview, undefined)
+      assert.notEqual(round.traces[1].sessionId, oldRound.traces[1].sessionId)
+      assert.deepEqual(round.traces[0], oldRound.traces[0])
+      assert.equal(round.review?.inputDigest, approved.inputDigest)
+    } else {
+      assert.ok(round.inheritedReview)
+      assert.deepEqual(round.review, oldRound.review)
+      assert.deepEqual(round.traces, oldRound.traces)
+    }
+    assert.equal(round.crossFreezeAuthor?.oldOperationId, old.id)
+    assert.deepEqual(round.crossFreezeAuthor?.oldResultRef, oldRef)
+    interruptAfter = undefined
+    reopen()
+    if (missingOldReviewer) {
+      const path = realpathSync(sessionRecordPath(oldRound.traces[1].sessionId)), backup = join(parent, 'historical-reviewer.runtime.json')
+      assert.ok(path.startsWith(realpathSync(testHome) + sep))
+      assert.equal(readRecord(oldRound.traces[1].sessionId)?.structuredExecution?.state, 'completed')
+      renameSync(path, backup)
+      try {
+        const rejected = await runUntilP1()
+        assert.equal(rejected.failure?.code, 'cross_freeze_p1_approval_binding', JSON.stringify(rejected.failure))
+        assert.equal(stages(store.listAttempts(active.id)[0]).has('elaboration'), false)
+        assert.deepEqual(currentCalls(), expectedCalls)
+        assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), approvedRef)
+      } finally {
+        renameSync(backup, path)
+      }
+      return
+    }
+    const replay = await runUntilP1()
+    assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
+    assert.deepEqual(currentCalls(), expectedCalls)
+    assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), approvedRef)
+    if (parentInterface) {
+      const whole = read<ElaborationResult>(stages(store.listAttempts(active.id)[0]).get('elaboration')!)
+      assert.equal(whole.partitionSeal?.passed, true)
+      const locals = whole.partitionEvidence!.map(({ resultRef }) => read<ElaborationResult>(resultRef))
+      const parent = locals.find(result => result.phase === 'interface_seed')!
+      assert.ok(parent.rounds.at(-1)?.inheritedReview)
+      const parentSpec = parseContract({ nodeId: 'export', path: parentPath, source: parent.changes[0].source }).contract!
+      assert.ok(parentSpec.items.some(item => item.id === parentId && item.kind === 'REQ'))
+      assert.ok(locals.find(result => result.phase === undefined)?.rounds.at(-1)?.inheritedReview)
+    }
+    assert.deepEqual(read<ElaborationResult>(oldRef), original)
+    assert.deepEqual({ operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }, oldBefore)
+    return
+  }
   let p0Carrier: string | undefined
   if (mode === 'formal-retry-before-p1') {
     const originalCurrent = active
@@ -560,7 +670,8 @@ for (const mode of ['old-approved', 'old-unapproved', 'current-reviewer-absent',
   assert.equal(round.crossFreezeAuthor?.oldOperationId, old.id)
   assert.equal(round.crossFreezeAuthor?.oldAttemptId, oldAttempt.id)
   assert.deepEqual(round.crossFreezeAuthor?.oldResultRef, oldRef)
-  assert.deepEqual(round.crossFreezeAuthor?.impactReviewRef, impactRef)
+  assert.equal(round.crossFreezeAuthor?.version, 'elaboration-cross-freeze-author-v1')
+  assert.deepEqual(round.crossFreezeAuthor.impactReviewRef, impactRef)
   assert.deepEqual(round.draft, oldRound.draft)
   assert.deepEqual(round.output, oldRound.output)
   assert.deepEqual(round.traces[0], oldRound.traces[0])

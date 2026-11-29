@@ -12,7 +12,7 @@ import { elaborate, freezeElaborationInput, inspectElaborationGaps, verifyElabor
 import type { Contract, ContractFinding, Verification } from '@spexcode/spec-core/contracts'
 import { sameContractBusinessMeaning } from './contract-evolution.js'
 import { ELABORATION_BOUNDARIES, ELABORATION_GENERATION_GUIDANCE, READONLY_SPEC_REPAIR_RENDER_BASE, partitionedElaborationCoverageMatches, partitionedElaborationInputDigest } from './elaboration-types.js'
-import type { AnalysisOnlyPartitionEvidence, Applicability, ElaborationGapRepair, ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationCrossFreezeAuthor, ElaborationCrossFreezeAuthorProof, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationTrace, ElaborationSessionRequest, ElaborationChange, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, InheritedAuthoredParentScope, ReadonlySpecRepair, VerificationOwnershipProjection } from './elaboration-types.js'
+import type { AnalysisOnlyPartitionEvidence, Applicability, ElaborationGapRepair, ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationCrossFreezeAuthorProof, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationTrace, ElaborationSessionRequest, ElaborationChange, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, InheritedAuthoredParentScope, ReadonlySpecRepair, VerificationOwnershipProjection } from './elaboration-types.js'
 import { elaborationTargetBindings, projectVerificationTable, withoutVerificationTables, readonlyFactRepairPreservesTarget, targetHasCurrentChanges } from './elaboration-markdown.js'
 import { actualTreeDiff, isHostPrivatePath, verifyCandidate } from './candidate.js'
 import type { CandidateChanges } from './candidate.js'
@@ -45,7 +45,7 @@ export type PartitionCheckpoints = {
   continueAfterSettledGrokExit?(error: unknown): boolean
   auditP0Approvals?(plan: SyncPartitionPlan): P0ApprovalAudit | Promise<P0ApprovalAudit>
   authenticateAnalysisOnly?(plan: SyncPartitionPlan, evidence: CodeBehaviorEvidence, owners: readonly AnalysisOnlyPartitionEvidence[]): boolean
-  loadCrossFreezeElaborationAuthor?(key: string, plan: SyncPartitionPlan, partition: SyncPartition, input: ElaborationInput, inputDigest: string, existing?: ElaborationCrossFreezeAuthorProof): Promise<ElaborationCrossFreezeAuthor | null>
+  loadCrossFreezeElaborationAuthor?(key: string, plan: SyncPartitionPlan, partition: SyncPartition, input: ElaborationInput, inputDigest: string, existing?: ElaborationCrossFreezeAuthorProof, authorRequest?: () => ElaborationApprovalRequest): Promise<ElaborationCrossFreezeAuthor | null>
   authenticateCrossFreezeElaboration?(result: Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>): boolean
   loadAcceptedElaboration?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string): Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'> | null
   loadAcceptedInterfaceSeed?(key: string, binding: NonNullable<ElaborationInput['partitionBinding']>, inputDigest: string): Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'> | null
@@ -665,7 +665,7 @@ export async function elaborateSyncPartitions(input: ElaborationInput, plan: Syn
     const repairDiagnostics = checkpoints.loadElaborationRepairDiagnostics?.(key, partitionBinding, inputDigest) ?? undefined
     const result = await elaborate(localInput, {
       runner, seed, draft: cacheDraft, loadDraft,
-      loadCrossFreezeAuthor: digest => checkpoints.loadCrossFreezeElaborationAuthor?.(key, plan, partition, localInput, digest, repairDiagnostics?.round.crossFreezeAuthor) ?? null,
+      loadCrossFreezeAuthor: (digest, _binding, request) => checkpoints.loadCrossFreezeElaborationAuthor?.(key, plan, partition, localInput, digest, repairDiagnostics?.round.crossFreezeAuthor, request) ?? null,
       loadDraftMaterial: localInput.draftProtocol ? (schemaDigest, request) => checkpoints.loadElaborationDraftMaterial?.(key, partitionBinding, schemaDigest, request) ?? null : undefined,
       repairDiagnostics,
     })
