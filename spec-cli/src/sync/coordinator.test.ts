@@ -11261,12 +11261,13 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native', 'p2-author-formal-retry-nested-diagnostics'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
+for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native', 'p2-author-formal-retry-nested-diagnostics', 'p2-author-formal-retry-quota', 'p2-author-formal-retry-quota-foreign'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
   const closedRejection = mode === 'closed-rejection', routeChanged = mode.startsWith('route-'), foreignDraft = mode === 'route-foreign'
   const mismatchedFrozenInput = mode === 'route-frozen-input'
   const p2AuthorRetry = mode.startsWith('p2-author-formal-retry'), forbiddenRetry = mode === 'p2-author-formal-retry-forbidden'
   const foreignWriter = mode === 'p2-author-formal-retry-foreign-native'
   const nestedDiagnostics = mode === 'p2-author-formal-retry-nested-diagnostics'
+  const quotaRetry = mode.startsWith('p2-author-formal-retry-quota'), foreignCarrier = mode === 'p2-author-formal-retry-quota-foreign'
   const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
     .replace(routeChanged ? `code:\n  - ${importSource}#ExportService\n` : /$^/, '')
@@ -11307,6 +11308,11 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     if (p2 && !p2AuthorRetry) throw Object.assign(new Error('fixture在严格P1封口后停止'), { code: 'unsupported' })
     const operation = f.store.readOperation(active.id), attempt = f.store.readAttempt(operation.currentAttemptId!)
     if (retried) calls.push({ attempt: attempt.number, owner: 'retry', purpose: request.purpose })
+    if (quotaRetry && retried && p2) {
+      assert.equal(request.purpose, 'code_generate')
+      if (attempt.number === 1) throw new StructuredSessionError('provider_quota_exhausted', '夹具模拟已封口后的P2额度失败')
+      throw new StructuredSessionError('unsupported', '夹具在后续尝试通过同一P1封口后停止')
+    }
     const writing = request.worktree!.mode === 'edit'
     let output: unknown
     if (p2) {
@@ -11520,8 +11526,15 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     if (!forbiddenRetry) {
       const checkpoint = f.store.checkpoint.bind(f.store)
       f.store.checkpoint = (fence, ref) => {
+        const wrapper = JSON.parse(readEvidence(commonDir, ref).toString())
+        if (foreignCarrier && wrapper.stage === 'elaboration-provenance' && f.store.readAttempt(fence.attemptId).number === 1) {
+          const proof = JSON.parse(readEvidence(commonDir, wrapper.resultRef).toString())
+          const forged = { ...proof, fromAttemptId: initial.id }
+          const resultRef = writeEvidence(commonDir, forged)
+          return checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef }), artifacts: [...syncCheckpointArtifacts(forged, resultRef), { kind: 'json', ref: wrapper.baselineSelectionRef }] })
+        }
         const saved = checkpoint(fence, ref)
-        if (JSON.parse(readEvidence(commonDir, ref).toString()).stage === 'export-intent') throw new SyncStoreError('SYNC_FENCE_EXPIRED', '夹具在完整V2及原作者冷验后停止')
+        if (wrapper.stage === 'export-intent') throw new SyncStoreError('SYNC_FENCE_EXPIRED', '夹具在完整V2及原作者冷验后停止')
         return saved
       }
     }
@@ -11529,6 +11542,27 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     const retriedCalls = calls.filter(call => call.owner === 'retry').map(call => call.purpose)
     const current = f.store.readAttempt(resumedResult.operation.currentAttemptId!)
     t.diagnostic(JSON.stringify({ retriedCalls, failure: resumedResult.failure, stages: keys(current) }))
+    if (quotaRetry) {
+      const [carrier, next] = f.store.listAttempts(active.id)
+      assert.equal(carrier.failure?.code, 'provider_quota_exhausted')
+      assert.deepEqual(stageRef(carrier, 'elaboration'), stageRef(resumed, 'elaboration'))
+      assert.equal(next.number, 2)
+      const secondCalls = calls.filter(call => call.owner === 'retry' && call.attempt === 2).map(call => call.purpose)
+      if (foreignCarrier) {
+        assert.deepEqual(secondCalls, [])
+        assert.deepEqual(next.dispatchPlans, [])
+        assert.equal(resumedResult.failure?.code, 'sealed_writer_retry_binding')
+        assert.equal(keys(next).includes('elaboration'), false)
+      } else {
+        assert.ok(secondCalls.length > 0 && secondCalls.every(purpose => purpose === 'code_generate'), JSON.stringify(resumedResult.failure))
+        assert.deepEqual(next.dispatchPlans.map(dispatch => dispatch.purpose), secondCalls)
+        assert.equal(resumedResult.failure?.message, '夹具在后续尝试通过同一P1封口后停止')
+        assert.deepEqual(stageRef(next, 'partition-plan'), stageRef(resumed, 'partition-plan'))
+        assert.deepEqual(stageRef(next, 'analysis'), stageRef(resumed, 'analysis'))
+        assert.deepEqual(stageRef(next, 'elaboration'), stageRef(resumed, 'elaboration'))
+      }
+      return
+    }
     assert.deepEqual(retriedCalls.filter(purpose => purpose.startsWith('elaboration_') || purpose.startsWith('code_behavior_')), [])
     assert.ok(keys(current).includes('elaboration'), JSON.stringify(resumedResult.failure))
     assert.deepEqual(stageRef(current, 'analysis'), stageRef(resumed, 'analysis'))
