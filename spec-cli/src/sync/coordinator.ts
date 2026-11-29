@@ -4198,6 +4198,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const current = store.readAttempt(attempt!.id)
           const provenance = stage<ReadonlyRepairProvenance>(store, operation, current, `${key}:readonly-repair-provenance`)
           if (source && local && round && draft && source.owners.has(binding.partitionId)
+            && stage<{ sealDraftMaterial?: true }>(store, operation, current, 'elaboration-draft-protocol')?.sealDraftMaterial === true
             && draft.schemaDigest === request.binding.schemaDigest && draft.ownerDigest === request.binding.ownerDigest && draft.path === request.binding.path
             && provenance?.fromAttemptId === source.attempt.id && (provenance.fromOperationId ?? operation.id) === source.attempt.operationId
             && provenance.resultRef.sha256 === local.resultRef.sha256 && provenance.generationRef.sha256 === source.resultRef.sha256) {
@@ -5837,7 +5838,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (!elaboration) {
         store.renewLease(fence, leaseMs); await yieldToControl(); store.renewLease(fence, leaseMs)
         if (operation.phase === 'analyzing') store.startElaboration(fence)
-        let protocol = stage<{ version: 'elaboration-draft-v1' } & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
+        let protocol = stage<{ version: 'elaboration-draft-v1'; sealDraftMaterial?: true } & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
         if (!protocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('elaboration_'))) {
           const approved = reviewContinuation?.elaboration
           const propagateAuthoredParentScope = approved
@@ -5851,7 +5852,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             nativeContext = stage<Pick<ElaborationInput, 'nativeContext'>>(store, owner, prior, 'elaboration-draft-protocol')?.nativeContext
             break
           }
-          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, parentInterfaceReview: 'scope-v2', ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
+          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealDraftMaterial: true, citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, parentInterfaceReview: 'scope-v2', ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
           saveStage(store, fence, 'elaboration-draft-protocol', protocol)
         }
         if (protocol && Object.hasOwn(protocol, 'generationGuidance') && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V1 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V2 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V3 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V4 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE) fail('elaboration_generation_guidance_unsupported', '持久P1生成提示版本不受支持；仅字段缺席允许原提示')
