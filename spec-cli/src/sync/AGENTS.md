@@ -1,5 +1,6 @@
 # 持续同步编排
 
+- v2 P2 语义续修可沿 [[sync-partition-execution]] 的冻结直接引用或共同验收关系，将跨区独审发现交给原实际文件写者。旧 v1 原绑定保留，writer91 升降级沿 [[sync-migrations]]。
 - 已结算 P2 的精确源码语义返修沿 [[sync-partition-execution]] 保留已通过 V1 的实际 Git 候选及原作者，只派命中源码写者。writer90 升降级沿 [[sync-migrations]]。
 - 已结算 P2 纯治理映射失败沿 [[sync-partition-execution]] 从冻结真实候选定向续修，writer89 升降级沿 [[sync-migrations]]。
 - P2 按 [[sync-partition-execution]] 投影 P1 待实现诊断与仅 Spec 写者指导。新尝试在预算检查点分别冻结版本，writer88 升降级沿 [[sync-migrations]]。

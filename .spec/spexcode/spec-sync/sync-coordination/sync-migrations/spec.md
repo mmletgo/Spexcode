@@ -26,6 +26,8 @@ writer89 追加无 DDL 标记，保护 [[sync-coordinator]] 中从结构拒绝�
 
 writer90 追加无 DDL 标记，保护 [[sync-coordinator]] 的语义续修来源、真实独审认证及精确源码作者请求。writer89 原迁移与冻结记录保留。升级先停稳结算旧写入与资源，保存一致 writer89 的 SQLite online backup 与配套 enabled、Git、CAS。回滚先结算新版资源，再恢复整套一致备份和原检查点。
 
+writer91 追加无 DDL 标记，保护 [[sync-coordinator]] 的 v2 跨区语义续修来源判别。旧 v1 来源与 writer90 迁移保持。升级先停稳并结算资源，保存一致 writer90 的 SQLite online backup 与配套 enabled、Git、CAS。回滚先结算新版资源，再恢复整套一致备份和原检查点。
+
 writer84 追加无 DDL 标记，保护 [[sync-coordinator]] 从已结算正式重试祖先认证的跨冻结 P0 原作者证据。升级先停写并结算旧会话，保存一致 writer83 SQLite online backup 及配套 enabled 和 Git/CAS，沿原冻结检查点恢复。回滚先结算新版，再恢复升级前整套备份和原检查点。
 
 writer83 追加无 DDL 标记，保护 [[sync-elaboration]] 的精简原生请求协议与只读分析附件。升级先停写并结算旧会话，保存一致 writer82 SQLite online backup 及配套 enabled 和 Git/CAS。回滚先结算新版，再恢复原备份及检查点。

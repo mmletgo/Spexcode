@@ -148,7 +148,7 @@ export type CandidateMappingRepairSource = {
   generationRef: BlobRef
 }
 
-export type CandidateSemanticRepairSource = Omit<CandidateMappingRepairSource, 'version'> & { version: 'candidate-semantic-repair-v1' }
+export type CandidateSemanticRepairSource = Omit<CandidateMappingRepairSource, 'version'> & { version: 'candidate-semantic-repair-v1' | 'candidate-semantic-repair-v2' }
 export type RetainedCandidateRepairSource = CandidateMappingRepairSource | CandidateSemanticRepairSource
 
 export type GenerationBuilderMaterial = {

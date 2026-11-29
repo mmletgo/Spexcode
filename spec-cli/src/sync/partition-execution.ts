@@ -4,12 +4,12 @@ import { setImmediate as yieldToControl } from 'node:timers/promises'
 import { readStageDraft, stageWorktree, STAGE_READING_INSTRUCTIONS } from './stage-worktree.js'
 import { posix, sep } from 'node:path'
 import { configPath, parseCodeEntry } from '@spexcode/spec-core'
-import { contractReferences, parseContract, parseFrontmatter, parseParts } from '@spexcode/spec-core/contracts'
+import { buildContractGraph, contractReferences, parseContract, parseFrontmatter, parseParts } from '@spexcode/spec-core/contracts'
 import { analyzeCodeBehavior, CodeBehaviorCrossFreezeAuthorRejectedError, CodeBehaviorReviewRepairError, CodeBehaviorAuthorEvidenceError, compositionConflictPaths, deriveBehaviorAuthorization, partitionBehaviorChangedPaths, uncoveredCompositionConflicts, verifyBehaviorReadBasis } from './code-behavior.js'
 import type { CodeBehaviorApprovalBinding, CodeBehaviorApprovalInput, CodeBehaviorCheckpoints, CodeBehaviorInput, CodeBehaviorContinuation, CodeBehaviorMaterialRequest, CodeBehaviorReviewReference } from './code-behavior.js'
 import { elaborationSchema, outputErrors } from './elaboration-schema.js'
 import { elaborate, freezeElaborationInput, implementationFinding, inspectElaborationGaps, verifyElaborationDraftCache, projectElaborationFlowReadiness, sealPartitionedElaboration, partitionSealRepairContext } from './elaboration.js'
-import type { Contract, ContractFinding, Verification } from '@spexcode/spec-core/contracts'
+import type { Contract, ContractFinding, ContractItem, Verification } from '@spexcode/spec-core/contracts'
 import { sameContractBusinessMeaning } from './contract-evolution.js'
 import { ELABORATION_BOUNDARIES, ELABORATION_GENERATION_GUIDANCE, READONLY_SPEC_REPAIR_RENDER_BASE, partitionedElaborationCoverageMatches, partitionedElaborationInputDigest } from './elaboration-types.js'
 import type { AnalysisOnlyPartitionEvidence, Applicability, ElaborationGapRepair, ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationCrossFreezeAuthorProof, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationTrace, ElaborationSessionRequest, ElaborationSessionResult, ElaborationChange, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, InheritedAuthoredParentScope, ReadonlySpecRepair, VerificationOwnershipProjection } from './elaboration-types.js'
@@ -23,6 +23,7 @@ import type { BlobRef, CandidateRef, ComposedInputRef } from './operation-types.
 import { contentHash, readEvidence, readObject, readTree, validateRepositoryPath, verifySnapshot, writeEvidence } from './snapshot.js'
 import { isUtf8Text } from './composition.js'
 import { readFrozenContracts } from './frozen-contracts.js'
+import { validateFrozenAnchors } from './frozen-anchors.js'
 import { projectSyncPartition, rawOnlyInterfaceSeedEvidence } from './partitioning.js'
 import { historicalOwnerPaths, historicalRetiredIds, obligationPaths, projectPriorContext } from './prior-context.js'
 import type { RawOnlyInterfaceSeedDescendant, RawOnlyInterfaceSeedEvidence, SyncPartition, SyncPartitionPlan } from './partitioning.js'
@@ -850,7 +851,7 @@ export type RetainedCandidateRepairOwner = { partitionId: string; specPaths: str
 export type RetainedCandidateRepair = { source: RetainedCandidateRepairSource; candidate: CandidateRef; owners: RetainedCandidateRepairOwner[]; traces: ElaborationTrace[]; filePlan: FileWriterPlan }
 
 export function retainedCandidateRepairPaths(source: RetainedCandidateRepairSource, owner: RetainedCandidateRepairOwner): readonly string[] {
-  return source.version === 'candidate-semantic-repair-v1' ? owner.codePaths : owner.specPaths
+  return source.version === 'candidate-mapping-repair-v1' ? owner.specPaths : owner.codePaths
 }
 export const IMPLEMENTATION_PLAN_SCHEMA: Record<string, unknown> = { type: 'object', additionalProperties: false, required: ['version', 'paths'], properties: { version: { type: 'string', enum: ['sync-implementation-plan-v1'] }, paths: { type: 'array', items: { type: 'string', minLength: 1 } } } }
 export type ImplementationPlanBasis = {
@@ -898,12 +899,44 @@ export function mappingRepairOwners(commonDir: string, plan: SyncPartitionPlan, 
   return plan.partitions.flatMap(partition => owners.get(partition.id) ?? [])
 }
 
-export function semanticRepairOwners(commonDir: string, plan: SyncPartitionPlan, candidate: CandidateRef, reviews: NonNullable<GenerationResult['partitionEvidence']>, sourcePaths: readonly string[], oraclePaths: readonly string[]): RetainedCandidateRepairOwner[] | null {
+type SemanticRepairVerification = Pick<GenerationInput, 'mandatoryTests' | 'verifications'>
+
+function crossOwnerRepairBridge(edge: SyncPartitionPlan['dependencies'][number], source: { partition: SyncPartition; contract: Contract; rule: ContractItem },
+  target: { partition: SyncPartition; contract: Contract; affected: readonly ContractItem[] }, items: readonly ContractItem[], checked: readonly string[], verification: SemanticRepairVerification): boolean {
+  const crosses = (from: SyncPartition, to: SyncPartition, a: string, b: string) =>
+    edge.from === from.id && edge.to === to.id && edge.contractIds.includes(a) && edge.contractIds.includes(b)
+  const connected = (item: ContractItem) => item.kind !== 'VERIFY' &&
+    (crosses(source.partition, target.partition, source.rule.id, item.id) && contractReferences(source.rule).some(ref => ref.id === item.id && ref.kinds.includes(item.kind))
+     || crosses(target.partition, source.partition, item.id, source.rule.id) && contractReferences(item).some(ref => ref.id === source.rule.id && ref.kinds.includes(source.rule.kind)))
+  if (target.affected.length ? target.affected.every(connected) : target.contract.items.some(connected)) return true
+  return source.contract.items.some(a => {
+    if (a.kind !== 'AC' || !a.covers.includes(source.rule.id) || !checked.includes(a.id)) return false
+    const { path, anchor } = parseCodeEntry(a.test)
+    const definitions = items.filter((item): item is Verification => item.kind === 'VERIFY' && item.id === a.command)
+    if (!anchor || definitions.length !== 1 || !verification.mandatoryTests.some(test => test.verificationId === a.command && test.testPath === path && test.testId === anchor)) return false
+    const definition = definitions[0]
+    const registered = verification.verifications.filter(item => item.id === definition.id)
+    if (registered.length !== 1 || registered[0].cwd !== definition.cwd || registered[0].timeoutMs !== definition.timeoutMs || JSON.stringify(registered[0].command) !== JSON.stringify(definition.command)) return false
+    return target.contract.items.some(b => b.kind === 'AC' && b.test === a.test && b.command === a.command
+      && target.affected.every(item => item.id === b.id || b.covers.includes(item.id))
+      && (definition.path === source.contract.path && crosses(target.partition, source.partition, b.id, definition.id)
+       || definition.path === target.contract.path && crosses(source.partition, target.partition, a.id, definition.id)))
+  })
+}
+
+export async function semanticRepairOwners(commonDir: string, plan: SyncPartitionPlan, candidate: CandidateRef, reviews: NonNullable<GenerationResult['partitionEvidence']>, sourcePaths: readonly string[], oraclePaths: readonly string[], verification?: SemanticRepairVerification): Promise<RetainedCandidateRepairOwner[] | null> {
   const entries = new Map(verifyCandidate(commonDir, candidate).map(entry => [entry.path, entry]))
   const contracts = [...entries.values()].filter(entry => entry.path.startsWith('.spec/') && entry.path.endsWith('/spec.md') && entry.mode !== '120000')
     .flatMap(entry => parseContract({ path: entry.path, nodeId: entry.path.split('/').at(-2)!, source: readObject(commonDir, entry.oid).toString('utf8') }).contract ?? [])
   const items = contracts.flatMap(contract => contract.items)
   const protectedTests = [...oraclePaths, ...items.flatMap(item => item.kind === 'AC' ? [parseCodeEntry(item.test).path] : [])]
+  const covered = new Set([...candidate.coveredScope.contractIds, ...candidate.coveredScope.flowIds])
+  const owns = (partition: SyncPartition, location: { path: string; nodeId: string }) =>
+    partition.targets.some(target => target.path === location.path && target.nodeId === location.nodeId)
+  const ownerOf = (location: { path: string; nodeId: string }) => {
+    const matches = plan.partitions.filter(partition => owns(partition, location))
+    return matches.length === 1 ? matches[0] : undefined
+  }
   if (new Set(reviews.map(member => member.partitionId)).size !== reviews.length) return null
   const owners = new Map<string, RetainedCandidateRepairOwner>()
   for (const member of reviews) {
@@ -911,25 +944,58 @@ export function semanticRepairOwners(commonDir: string, plan: SyncPartitionPlan,
     if (member.candidateDigest !== candidate.digest || review.candidateDigest !== candidate.digest || review.inputId !== candidate.sourceInputId) return null
     if (review.verdict === 'accept' && !review.findings.length) continue
     const partition = plan.partitions.find(item => item.id === member.partitionId)
-    if (!partition || review.verdict !== 'repair' || !review.findings.length) return null
-    const owner: RetainedCandidateRepairOwner = { partitionId: partition.id, specPaths: [], codePaths: [], repairContext: { previousOutput: null, diagnostics: [] } }
+    const reviewEdges = verification ? plan.dependencies.filter(edge => `edge:${edge.from}:${edge.to}` === member.partitionId) : []
+    if (reviewEdges.length > 1) return null
+    const edgeReview = reviewEdges[0]
+    if (!partition && !edgeReview || review.verdict !== 'repair' || !review.findings.length) return null
     for (const finding of review.findings) {
       const rule = /^(?:contract:)?(\.spec\/[^#\r\n]+\/spec\.md)#([\w-]+)$/.exec(finding.ruleLocation)
       const position = /^([^:#\r\n]+):([1-9]\d*)(?::([1-9]\d*))?$/.exec(finding.codeLocation)
       if (finding.kind !== 'repair' || !rule || !position || !finding.affectedIds.includes(rule[2]) || new Set(finding.affectedIds).size !== finding.affectedIds.length) return null
       const [, path, line, column] = position, entry = entries.get(path)
       const contract = contracts.find(item => item.path === rule[1])
-      if (!contract?.code.some(anchor => parseCodeEntry(anchor).path === path) || !partition.targets.some(target => target.path === contract.path && target.nodeId === contract.nodeId)
-        || finding.affectedIds.some(id => { const matches = items.filter(item => item.id === id); return matches.length !== 1 || !partition.targets.some(target => target.path === matches[0].path && target.nodeId === matches[0].nodeId) || ![...candidate.coveredScope.contractIds, ...candidate.coveredScope.flowIds].includes(id) })
-        || !entry || entry.mode === '120000' || !candidate.coveredScope.paths.includes(path) || !within(path, partition.writePaths) || !within(path, sourcePaths)
-        || isHostPrivatePath(path) || path.startsWith('.spec/') || within(path, protectedTests) || plan.partitions.some(other => other !== partition && within(path, other.writePaths))) return null
+      const affected = items.filter(item => finding.affectedIds.includes(item.id))
+      if (!contract || finding.affectedIds.some(id => !covered.has(id) || affected.filter(item => item.id === id).length !== 1)
+        || !entry || entry.mode === '120000' || !candidate.coveredScope.paths.includes(path) || !within(path, sourcePaths)
+        || isHostPrivatePath(path) || path.startsWith('.spec/') || within(path, protectedTests)) return null
+      const writers = plan.partitions.filter(writer => within(path, writer.writePaths))
+      if (writers.length !== 1) return null
+      const writer = writers[0]
       const bytes = readObject(commonDir, entry.oid)
       const actual = isUtf8Text(bytes) ? bytes.toString('utf8').split(/\r?\n/)[Number(line) - 1] : undefined
       if (!actual?.trim() || column && Number(column) > actual.length) return null
+      if (!verification) {
+        if (writer !== partition || !owns(writer, contract) || !contract.code.some(anchor => parseCodeEntry(anchor).path === path) || affected.some(item => !owns(writer, item))) return null
+      } else {
+        const source = ownerOf(contract), ruleItem = contract.items.find(item => item.id === rule[2])
+        const endpoints = edgeReview && [edgeReview.from, edgeReview.to]
+        if (!source || !ruleItem || !review.checkedIds.includes(ruleItem.id)
+          || partition && source !== partition || endpoints && (!endpoints.includes(source.id) || !endpoints.includes(writer.id))) return null
+        if (source === writer) {
+          if (!contract.code.some(anchor => parseCodeEntry(anchor).path === path) || affected.some(item => !owns(writer, item) || !review.checkedIds.includes(item.id))) return null
+        } else {
+          const sourceItems = affected.filter(item => item.path === contract.path)
+          const targetItems = affected.filter(item => item.path !== contract.path)
+          const targetContracts = contracts.filter(item => item.code.some(anchor => parseCodeEntry(anchor).path === path))
+          const target = targetContracts[0]
+          if (targetContracts.length !== 1 || ownerOf(target) !== writer || !writer.writePaths.includes(path)
+            || !edgeReview && (!within(path, source.readPaths) || !within(target.path, source.readPaths))
+            || sourceItems.some(item => !review.checkedIds.includes(item.id)) || targetItems.some(item => item.path !== target.path)) return null
+          const bridges = (edgeReview ? [edgeReview] : plan.dependencies).filter(edge =>
+            edge.paths.includes(contract.path) && edge.paths.includes(target.path) && crossOwnerRepairBridge(edge,
+              { partition: source, contract, rule: ruleItem }, { partition: writer, contract: target, affected: targetItems }, items, review.checkedIds, verification))
+          if (bridges.length !== 1) return null
+          const anchors = target.code.filter(anchor => parseCodeEntry(anchor).path === path)
+          const evidence = await validateFrozenAnchors(buildContractGraph([{ ...target, code: anchors, related: [], items: [] }]), new Map([[path, bytes.toString('utf8')]]))
+          if (evidence.findings.some(finding => finding.severity === 'error')
+            || evidence.anchors.filter(anchor => anchor.unit && !anchor.unit.typeOnly && anchor.unit.start <= Number(line) && anchor.unit.end >= Number(line)).length !== 1) return null
+        }
+      }
+      const owner: RetainedCandidateRepairOwner = owners.get(writer.id) ?? { partitionId: writer.id, specPaths: [], codePaths: [], repairContext: { previousOutput: null, diagnostics: [] } }
       owner.codePaths = unique([...owner.codePaths, path])
       owner.repairContext.diagnostics = [...owner.repairContext.diagnostics, { code: finding.kind, message: JSON.stringify(finding) }]
+      owners.set(writer.id, owner)
     }
-    owners.set(partition.id, owner)
   }
   return owners.size ? plan.partitions.flatMap(partition => owners.get(partition.id) ?? []) : null
 }
@@ -950,7 +1016,7 @@ export function retainedCandidateRepairMatches(commonDir: string, repair: Pick<R
       const owner = repair.owners.find(owner => retainedCandidateRepairPaths(repair.source, owner).includes(change.path))
       const previous = before.get(change.path), written = after.get(change.path)
       if (!owner || !previous || !written || previous.mode !== written.mode || written.mode === '120000') return false
-      if (repair.source.version === 'candidate-semantic-repair-v1') return true
+      if (repair.source.version !== 'candidate-mapping-repair-v1') return true
       const original = readObject(commonDir, previous.oid).toString('utf8'), repaired = readObject(commonDir, written.oid).toString('utf8')
       const header = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(repaired)?.[0]
       if (!header || header.replace(/^code:[^\r\n]*(?:\r?\n[ \t]+-[ \t]+[^\r\n]*)*\r?\n/m, '') + repaired.slice(header.length) !== original) return false
@@ -1101,7 +1167,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   }
   if (retainedRepair) locals = locals.flatMap(local => {
     const owner = retainedRepair.owners.find(owner => owner.partitionId === local.partition.id)
-    const guidance = retainedRepair.source.version === 'candidate-semantic-repair-v1' ? { semanticRepairCandidate: retainedRepair.candidate.digest }
+    const guidance = retainedRepair.source.version !== 'candidate-mapping-repair-v1' ? { semanticRepairCandidate: retainedRepair.candidate.digest }
       : { specOnlyAuthorGuidance: 'spec-only-v1' as const, mappingRepairCandidate: retainedRepair.candidate.digest }
     return !owner ? [] : [{ ...local, input: { ...local.input,
       ...guidance, stageTree: retainedRepair.candidate.tree,
@@ -1156,7 +1222,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     if (publication && publication.tree !== candidate.baseTree) reject('原候选发布基树已改变，不能借续审覆盖新发布')
     checkpoints.save('partition:candidate', candidate)
   }
-  if (retainedRepair && (!retainedCandidateRepairMatches(commonDir, retainedRepair, candidate) || !options.reviewCandidate && prepared.length !== retainedRepair.owners.length)) reject(retainedRepair.source.version === 'candidate-semantic-repair-v1'
+  if (retainedRepair && (!retainedCandidateRepairMatches(commonDir, retainedRepair, candidate) || !options.reviewCandidate && prepared.length !== retainedRepair.owners.length)) reject(retainedRepair.source.version !== 'candidate-mapping-repair-v1'
     ? '候选语义返修必须只改变获授权的现存源码，并保持其它原 Git 对象' : '候选映射返修必须只补命中 Spec 的真实 code 治理映射，并保持其它原 Git 对象')
   if (retainedRepair) checkpoints.save('partition:candidate', candidate)
   if (specOnly && actualTreeDiff(verifySnapshot(input.snapshot), verifyCandidate(commonDir, candidate)).some(change => !input.elaboratedSpecs.some(spec => spec.path === change.path))) reject('代码提交方向只能替换本次已审Spec；组合基树改变其它真实source/tests或配置时先结算冲突，禁止反向写代码或测试')
@@ -1164,7 +1230,7 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   const builders = options.builderTraces ? [...options.builderTraces] : [...(retainedRepair?.traces.filter(trace => trace.purpose !== 'code_review') ?? planned.traces), ...prepared.flatMap(result => result.traces)]
   const inheritedBuilders = options.inheritedBuilders ?? prepared.flatMap((result, index) => result.inheritedBuilder
     ? [{ partitionId: locals[index].partition.id, resultRef: writeEvidence(commonDir, result) }] : [])
-  const repairEvidence = !retainedRepair ? {} : retainedRepair.source.version === 'candidate-semantic-repair-v1' ? { semanticRepair: retainedRepair.source } : { mappingRepair: retainedRepair.source }
+  const repairEvidence = !retainedRepair ? {} : retainedRepair.source.version === 'candidate-mapping-repair-v1' ? { mappingRepair: retainedRepair.source } : { semanticRepair: retainedRepair.source }
   const base: GenerationResult = { ...(inheritedBuilders.length ? { inheritedBuilders } : {}), ...repairEvidence,
     fileWriterPlanRef: writeEvidence(commonDir, planned), status: 'repair', inputId: input.snapshot.id, inputDigest: contentHash(JSON.stringify({ partitionPlanDigest: plan.digest, candidateDigest: candidate.digest })), candidate, candidateFiles: null, output: { version: 'sync-files-v1', changes }, reviewOutput: null, review: null, validationFindings, traces: builders, candidateValidated: false, reviewPassed: false, runtimeVerification: 'not_run', delivery: 'not_applied', failure: null }
   if (validationFindings.some(finding => finding.severity === 'error')) return base
