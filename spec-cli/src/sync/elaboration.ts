@@ -63,7 +63,7 @@ export function elaborationApprovalRequestDigest(
     || digest(task.analysis) !== digest({ ref: analysis.ref, path: analysisPath, sha256 })) return null
   const normalizeAuthorization = (changes?: readonly AuthorizedContractChange[]) => changes?.map(change =>
     'analysisRef' in change && change.analysisRef?.sha256 === analysis.ref.sha256 ? { ...change, analysisRef: 'local-analysis' } : change)
-  const { analysisRef: _wholeRef, ...partition } = partitionBinding
+  const { analysisRef: _wholeRef, planDigest: _wholePlan, ...partition } = partitionBinding
   const entries = readTree(commonDir, worktree.tree)
   const analysisEntry = entries.find(entry => entry.path === analysisPath)
   if (analysisEntry?.mode !== '100644' || !readObject(commonDir, analysisEntry.oid).equals(Buffer.from(analysisBytes))) return null

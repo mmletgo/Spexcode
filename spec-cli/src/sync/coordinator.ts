@@ -2117,11 +2117,14 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
     const originBasis = withCheckpointStageBasis(originalOwner, wrapper.readSetDigest, selection)
     const continuation = partitionStage<CodeBehaviorContinuation>(store, originBasis, origin, `${key}:continuation`, selection, indexFor(origin))?.result
     const inherited = local.result.crossFreezeAuthor
-    if (inherited?.version === 'code-behavior-identical-author-v1' && local.result.inheritedReview) {
+    if (inherited?.version === 'code-behavior-identical-author-v1') {
       const locked = findLockedCrossFreezeSource(store, originalOwner, inherited.bindingRef)
       const previous = locked && historicalBehaviorAuthor(store, locked.selected.source, partitionId, changedPaths, history)
-      if (!previous || !previous.reviewRequestRef || canonical(previous.authorTrace) !== canonical(local.result.traces[0]) || canonical(previous.reviewTrace) !== canonical(local.result.traces[1])) return null
-      const found = { ...previous, owner: originalOwner, origin, analysisRef: local.resultRef, analysis: local.result }
+      const reviewTrace = local.result.traces[1]
+      const reviewRequestRef = local.result.inheritedReview ? previous?.reviewRequestRef : continuation?.reviewResult?.requestRef
+      if (!previous || !reviewRequestRef || canonical(previous.authorTrace) !== canonical(local.result.traces[0])
+        || local.result.inheritedReview && canonical(previous.reviewTrace) !== canonical(reviewTrace)) return null
+      const found = { ...previous, owner: originalOwner, origin, analysisRef: local.resultRef, analysis: local.result, reviewTrace, reviewRequestRef }
       history.set(historyKey, found)
       return found
     }
@@ -2348,7 +2351,8 @@ function identicalCrossFreezeP0Author(
   if (!authorRules || !reviewRules) return null
   const proof: CodeBehaviorIdenticalAuthorProof = { version: 'code-behavior-identical-author-v1', oldOperationId: author.owner.id,
     oldAttemptId: author.origin.id, oldPartitionId: partitionId, oldResultRef: author.analysisRef, oldInputId: author.draft.sourceInputId,
-    oldInputDigest: author.authorTrace.inputDigest, bindingRef, inputs }
+    oldInputDigest: author.authorTrace.inputDigest, bindingRef, inputs,
+    ...(author.authorTrace.inputDigest === author.reviewTrace.inputDigest ? {} : { oldReviewInputDigest: author.reviewTrace.inputDigest }) }
   return { draft: author.draft, trace: author.authorTrace, proof, independentOf: [author.reviewTrace], approvalComparison: {
     candidate: behaviorApprovalCandidateDigest(author.analysis), review: author.reviewTrace, authorRules, reviewRules,
   } }
@@ -2520,10 +2524,15 @@ function identicalCrossFreezeP1Author(
   const round = old.rounds.at(-1)!, reviewer = author.reviewer
   const currentBaseline = store.readBusinessBaselineSelection(operation.id), oldBaseline = store.readBusinessBaselineSelection(author.old.id)
   if (!binding || !reviewer || !round.review || round.review.verdict !== 'accept' || !round.candidate || old.rounds.length !== 1
-    || old.readonlySpecRepair || old.gapRepair || old.repairDiagnostics || !composedTree || oldBinding.planDigest !== plan.digest
+    || old.readonlySpecRepair || old.gapRepair || old.repairDiagnostics || !composedTree
     || sourceTree !== author.old.input.immutableTree || composedTree !== author.attempt.composedInput?.tree
-    || operation.policyDigest !== author.old.policyDigest || attempt.composedInput?.previousBaselinePairId !== author.attempt.composedInput?.previousBaselinePairId
+    || attempt.composedInput?.previousBaselinePairId !== author.attempt.composedInput?.previousBaselinePairId
     || canonical(currentBaseline) !== canonical(oldBaseline)) return null
+  const partition = (source: SyncPartitionPlan) => ({
+    owner: source.partitions.find(item => item.id === binding.partitionId),
+    dependencies: source.dependencies.filter(edge => edge.from === binding.partitionId || edge.to === binding.partitionId),
+  })
+  if (canonical(partition(plan)) !== canonical(partition(author.plan))) return null
   const { generation } = author
   const commonDir = operation.input.source.commonDir
   readStageDraft(commonDir, author.draft, author.draft)
@@ -4736,7 +4745,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP0Author(operation, current, author, partition.id, selected.bindingRef, binding.identicalInputs)
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
         }
-        if (!selected.source.legacyImpactEligible || author.analysis.inheritedReview) return null
+        if (!selected.source.legacyImpactEligible || author.analysis.crossFreezeAuthor) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
           crossFreezeP0ImpactInput(owner, prior.id, selected.source, partition.id, author,
@@ -5263,7 +5272,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const minimumCalls = partitions.partitions.length * ((hasPriorWork ? 0 : (behaviorOrigin ? 2 : 0) + 2) + (plan.direction === 'code_to_spec' ? 1 : 2)) + partitions.dependencies.length
           const remainingCalls = budget ? budget.maxCalls - store.readBudgetUsage(operation.id).callsUsed : null
           partitionCheckpoints.save('partition-budget', { minimumCalls, remainingCalls, partitionCount: partitions.partitions.length, dependencyCount: partitions.dependencies.length, direction: plan.direction })
-          if (remainingCalls !== null && remainingCalls < minimumCalls) fail('partition_budget_insufficient', `完整分区执行至少需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原预算，需明确调整后新接入`, [writeEvidence(operation.input.source.commonDir, { partitionPlan: partitions, minimumCalls, remainingCalls })])
+          if (!crossFreezeSource && remainingCalls !== null && remainingCalls < minimumCalls) fail('partition_budget_insufficient', `完整分区执行至少需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原预算，需明确调整后新接入`, [writeEvidence(operation.input.source.commonDir, { partitionPlan: partitions, minimumCalls, remainingCalls })])
         }
       }
       const postGateReview: CodeBehaviorPostGateReview[] = []
@@ -5766,7 +5775,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const mustRetry = new Set(reviewContinuation?.failedReviewKeys.map(key => `${generationInput.requestKey}:final:${key.slice('partition:'.length, -':candidate-review'.length)}:code_review`))
           const minimumCalls = requiredKeys.filter(key => (!reviewContinuation || mustRetry.has(key)) && !dispatched.has(key)).length, remainingCalls = budget ? budget.maxCalls - store.readBudgetUsage(operation.id).callsUsed : null
           partitionCheckpoints.save('partition-generation-budget', { minimumCalls, remainingCalls, implementationPlanningPartitions: planningIds, requiredKeys })
-          if (remainingCalls !== null && minimumCalls > remainingCalls) fail('partition_budget_insufficient', `最终分区及精确文件规划至少还需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原共享预算`, [writeEvidence(operation.input.source.commonDir, { minimumCalls, remainingCalls, requiredKeys })])
+          if (!crossFreezeSource && remainingCalls !== null && minimumCalls > remainingCalls) fail('partition_budget_insufficient', `最终分区及精确文件规划至少还需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原共享预算`, [writeEvidence(operation.input.source.commonDir, { minimumCalls, remainingCalls, requiredKeys })])
         }
         const generationOptions: import('./generation-types.js').GenerationOptions = { runner, protectedReadPaths: view.readPaths, ...(reviewContinuation ? { reviewCandidate: reviewContinuation.generation.candidate!, builderTraces: reviewContinuation.generation.traces.filter(trace => trace.purpose !== 'code_review') } : {}), ...(partitions ? { implementationPolicy: { writePaths: options.plan.writePaths, sourcePaths: options.plan.sourcePaths ?? [] }, beforePartitionGeneration: async (paths: readonly string[], evidenceRef: BlobRef) => {
           if (paths.some(path => !within(path, options.plan.writePaths) || options.plan.mandatoryTests.some(test => overlap(path, test.testPath)))) fail('implementation_plan_scope', '明确实现文件计划越过冻结授权或独立oracle')

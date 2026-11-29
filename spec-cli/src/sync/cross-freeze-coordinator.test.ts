@@ -12,6 +12,7 @@ import { readRecord, writeRecord } from '../session-record.js'
 import { StructuredSessionError, structuredExecutionPolicy } from '../session-structured-policy.js'
 import { sessionIdForCreateKey } from '../sessions.js'
 import { p0ReviewDiagnosticEvidence } from './behavior-review-challenge.js'
+import { syncCheckpointArtifacts } from './checkpoint-evidence.js'
 import { readCodeBehaviorContext, type CodeBehaviorContinuation } from './code-behavior.js'
 import { prepareP0ReviewChallenge, prepareSyncAdmission, readCurrentSyncAnalysis, runSyncOperation } from './coordinator.js'
 import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-types.js'
@@ -48,6 +49,7 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, hideCurrentReview: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true, scopedOracle: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, newReviewRule: true },
 ] as const
 
 for (const scenario of scenarios) test(
@@ -56,6 +58,7 @@ for (const scenario of scenarios) test(
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
     : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
     : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
+    : 'newReviewRule' in scenario ? '三次冻结沿用原作者与中间更新规则后完成的独审'
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
   async t => {
@@ -68,6 +71,7 @@ for (const scenario of scenarios) test(
   const unchangedTree = 'unchangedTree' in scenario
   const sameCommitPolicy = 'sameCommitPolicy' in scenario
   const scopedOracle = 'scopedOracle' in scenario
+  const newReviewRule = 'newReviewRule' in scenario
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -227,9 +231,19 @@ for (const scenario of scenarios) test(
   const impactWrites: string[] = []
   const runUntilP0 = async () => {
     const checkpoint = store.checkpoint.bind(store)
+    let restartForReviewProtocol = false
     store.checkpoint = (fence, ref) => {
+      const wrapper = read<{ stage?: string; resultRef: BlobRef }>(ref)
+      if (newReviewRule && active.id !== old.id && wrapper.stage === 'behavior-draft-protocol') {
+        const { reviewDuplicatePreflight, ...differentReviewRules } = read<Record<string, unknown>>(wrapper.resultRef)
+        assert.equal(reviewDuplicatePreflight, true)
+        const replacement = writeEvidence(commonDir, differentReviewRules)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(differentReviewRules, replacement) })
+        restartForReviewProtocol = true
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with frozen P0 review rules')
+      }
       const saved = checkpoint(fence, ref)
-      const stage = read<{ stage?: string }>(ref).stage
+      const stage = wrapper.stage
       if (failBeforeImpact && stage === 'behavior-draft-protocol') {
         throw new StructuredSessionError('unsupported', 'fixture stopped after the source was locked and before first dispatch')
       }
@@ -245,8 +259,13 @@ for (const scenario of scenarios) test(
       if (stage && stage === interruptAfterImpact) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture process stops after impact checkpoint')
       return saved
     }
-    try { return await runSyncOperation(store, active.id, options) }
-    finally { store.checkpoint = checkpoint }
+    const result = await runSyncOperation(store, active.id, options).finally(() => { store.checkpoint = checkpoint })
+    if (restartForReviewProtocol) {
+      assert.equal(result.status, 'recovery_required')
+      reopen()
+      return runUntilP0()
+    }
+    return result
   }
   const first = await runUntilP0()
   assert.equal(first.failure?.message, boundary, JSON.stringify(first.failure))
@@ -385,15 +404,17 @@ for (const scenario of scenarios) test(
       original.changes.map(({ id: _id, ...change }) => change))
     assert.deepEqual(read<CodeBehaviorAnalysis>(oldStages.get(analysisKey)!.resultRef), original)
 
-    assert.deepEqual(currentCalls.filter(call => call.owner === unaffected).map(call => call.purpose), [],
-      '完整可见树不变的已批准分区应零派发直接承接原批准')
-    assert.deepEqual(currentAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)), [])
+    assert.deepEqual(currentCalls.filter(call => call.owner === unaffected).map(call => call.purpose), newReviewRule ? ['code_behavior_review'] : [],
+      '局部 Git 输入不变时只核已变化的审查规则')
+    assert.deepEqual(currentAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)).map(dispatch => dispatch.purpose), newReviewRule ? ['code_behavior_review'] : [])
     assert.equal(currentStages.has(impactKey), false)
-    assert.deepEqual(accepted.analysis.traces, original.traces)
-    assert.equal(accepted.analysis.inheritedReview, true)
+    assert.deepEqual(accepted.analysis.traces[0], original.traces[0])
+    if (newReviewRule) assert.notEqual(accepted.analysis.traces[1].sessionId, original.traces[1].sessionId)
+    else assert.deepEqual(accepted.analysis.traces[1], original.traces[1])
+    assert.equal(accepted.analysis.inheritedReview, newReviewRule ? undefined : true)
     assert.equal(accepted.analysis.crossFreezeAuthor?.version, 'code-behavior-identical-author-v1')
     assert.deepEqual(accepted.analysis.crossFreezeAuthor?.oldResultRef, oldStages.get(analysisKey)!.resultRef)
-    assert.deepEqual(currentCalls.map(({ owner, purpose }) => ({ owner, purpose })), scopedOracle ? [
+    assert.deepEqual(currentCalls.map(({ owner, purpose }) => ({ owner, purpose })), newReviewRule ? [affected, unaffected].sort().map(owner => ({ owner, purpose: 'code_behavior_review' })) : scopedOracle ? [
       { owner: affected, purpose: 'code_behavior_analyze' }, { owner: affected, purpose: 'code_behavior_review' },
     ] : [])
   } else if (canonicalCheckout) {
@@ -572,7 +593,8 @@ for (const scenario of scenarios) test(
     const [latest] = store.listAttempts(active.id)
     const carried = read<CodeBehaviorAnalysis>(stages(latest).get(analysisKey)!.resultRef)
     assert.equal(carried.inheritedReview, true)
-    assert.deepEqual(carried.traces, original.traces)
+    const earlier = read<CodeBehaviorAnalysis>(currentStages.get(analysisKey)!.resultRef)
+    assert.deepEqual(carried.traces, earlier.traces)
     assert.equal(carried.crossFreezeAuthor?.oldOperationId, previous.id)
     assert.deepEqual(carried.crossFreezeAuthor?.oldResultRef, currentStages.get(analysisKey)!.resultRef)
   }

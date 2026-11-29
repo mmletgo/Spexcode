@@ -36,9 +36,10 @@ const stopAfterCandidateReview = 'fixture reached P2 whole after independent rev
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes', 'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-p2', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
+for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes', 'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-p2', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
   const candidateReview = mode === 'identical-visible-tree-p2'
+  const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
   const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview
   const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
   const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
@@ -127,7 +128,7 @@ contract-schema: sync-v1
   const verifications = targets.flatMap(({ nodeId, path }) => parseContract({ nodeId, path, source: targetSources.get(path)! }).contract!.items
     .filter(item => item.kind === 'VERIFY').map(({ id, command, cwd, timeoutMs }) => ({ definition: { id, command, cwd, timeoutMs }, environment })))
   const sourcePaths = retryImpactFormat ? [sourcePath, siblingSource] : [sourcePath]
-  const plan: SyncCoordinatorPlan = {
+  let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
     version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
     targets: targets.map(({ nodeId, path }) => ({ nodeId, path })),
@@ -139,7 +140,7 @@ contract-schema: sync-v1
     const selected = operatorChallenge || retryImpactFormat ? store.readBaselineSelection(input.source, executionScope.paths.map(path => ({ kind: 'path' as const, path }))) : undefined
     if (selected && !('selection' in selected)) assert.fail(selected.failure.message)
     const next = store.admitAndEnqueue(await prepareSyncAdmission(input, plan, {
-      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
+      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
       managedRoot, model: 'claude:default', ...(selected ? { baselineSelection: selected.selection, executionScope } : {}),
     }))
     assert.equal(next.retryOf, undefined)
@@ -328,7 +329,10 @@ contract-schema: sync-v1
   assert.equal(store.readRetryEligibility(old.id).eligible, true)
   const oldDraft = readStageDraft(commonDir, oldRound.draft, oldRound.draft)
 
-  if (identical) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
+  if (changedParallel) {
+    plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
+    options.plan = plan
+  } else if (identical) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
   else {
     for (const path of sourcePaths) writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8') + '\n// H2 comment only\n', 'utf8')
     commit('new clean committed initial')
@@ -349,6 +353,7 @@ contract-schema: sync-v1
     assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
     assert.deepEqual(currentCalls(), [], '等价候选的实际局部与依赖边均不重派')
     assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+    assert.ok(read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!).minimumCalls > active.budget.maxCalls)
     const carried = read<GenerationResult>(currentStages.get('generation')!)
     assert.ok(carried.reviewPassed && carried.candidateValidated)
     assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
@@ -381,7 +386,7 @@ contract-schema: sync-v1
     return
   }
   if (identical) {
-    assert.notEqual(currentInput.headCommit, oldInput.headCommit)
+    assert.equal(currentInput.headCommit === oldInput.headCommit, changedParallel)
     assert.equal(currentInput.immutableTree, oldInput.immutableTree)
     interruptAfter = localKey
     if (reviewRules) {

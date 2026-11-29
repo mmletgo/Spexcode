@@ -31,7 +31,7 @@ type CodeBehaviorPriorAuthor = {
 }
 export type CodeBehaviorApprovalInputs = { sourceTree: string; composedTree: string; taskDigest: string; analysisSchemaDigest: string }
 export type CodeBehaviorIdenticalAuthorProof = CodeBehaviorPriorAuthor & {
-  version: 'code-behavior-identical-author-v1'; inputs: CodeBehaviorApprovalInputs
+  version: 'code-behavior-identical-author-v1'; inputs: CodeBehaviorApprovalInputs; oldReviewInputDigest?: string
 }
 export type CodeBehaviorCrossFreezeAuthorProof = CodeBehaviorIdenticalAuthorProof | (CodeBehaviorPriorAuthor & {
   version: 'code-behavior-cross-freeze-author-v1'; impactReviewRef: BlobRef
