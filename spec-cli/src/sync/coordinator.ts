@@ -3640,26 +3640,97 @@ export async function recoverSyncOperationResources(store: SyncStore, operationI
   } finally { mutex.release() }
 }
 
+type VerifiedDeliveryProvenance = { version: 'verified-delivery-retry-v1'; fromOperationId: string; fromAttemptId: string; verificationRef: BlobRef }
+type VerificationRetrySource = { operation: SyncOperation; attempt: SyncAttempt; generation: SavedGeneration; elaboration: SavedElaboration; analysis: CodeBehaviorEvidence; partitions: SyncPartitionPlan; delivery?: { provenance: VerifiedDeliveryProvenance; report: VerificationResultBlob } }
+
+function candidateVerificationLayers(candidate: CandidateRef, generation: SavedGeneration, partitions: SyncPartitionPlan | null): [unknown, unknown] {
+  return [{ candidateDigest: candidate.digest, findings: generation.validationFindings, candidateValidated: generation.candidateValidated },
+    { candidateDigest: candidate.digest, review: generation.review, traces: generation.traces, ...(generation.partitionEvidence ? {
+      partitionEvidence: generation.partitionEvidence, fileWriterPlanRef: generation.fileWriterPlanRef, partitionPlanDigest: partitions?.digest,
+      partitionCoverage: generation.partitionEvidence.filter(item => !item.partitionId.startsWith('edge:')).map(item => item.partitionId),
+      dependencyCoverage: partitions?.dependencies.filter(edge => generation.partitionEvidence?.some(item => item.partitionId === `edge:${edge.from}:${edge.to}`)),
+    } : {}) }]
+}
+
+function candidateVerificationBindings(operation: SyncOperation, attempt: SyncAttempt, candidate: CandidateRef, view: InputView, runs: ReturnType<typeof acceptanceRuns>, elaboration: BlobRef, analysisRef: BlobRef | undefined, hasDecision: boolean) {
+  return { inputId: operation.input.id, candidateDigest: candidate.digest, policyDigest: operation.policyDigest, readSetDigest: operation.readSetDigest,
+    ...(operation.baselineSelection ? { baselineSelectionDigest: operation.baselineSelection.digest } : {}),
+    environmentDigest: contentHash(canonical(runs.map(run => run.policy))),
+    contextDigest: contentHash(canonical({ readSetDigest: view.readSetDigest, baselineSelection: operation.baselineSelection ?? null,
+      publicationBase: attempt.publicationBase ?? null, elaboration, composed: view.composed, analysisRef: analysisRef ?? null, decisionRef: hasDecision ? operation.requestBlob : null })),
+  }
+}
+
+function privateDeliveryPreflightFailed(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt): boolean {
+  const issue = attempt.failure, commonDir = operation.input.source.commonDir
+  if (issue?.code !== 'SYNC_DELIVERY_UNSUPPORTED' || issue.kind !== 'unsupported' || !attempt.verification?.passed
+    || operation.delivery || store.listJournals(operation.id).length || existsSync(operation.deliveryPlan.canonicalRoot)
+    || store.listAttempts(operation.id).some(item => store.listResources(item.id).some(resource => resource.phase !== 'removed'))
+    || objectGit(commonDir, ['for-each-ref', '--format=%(refname)', operation.deliveryPlan.branch]).toString().trim().split('\n').includes(operation.deliveryPlan.branch)) return false
+  const originalRefs = new Set(attempt.checkpointRefs.map(ref => ref.sha256))
+  const records = readSyncCheckpoints(store, operation, attempt).json.filter(row => originalRefs.has(row.ref.sha256))
+    .map(row => row.value as { kind?: string })
+  const prepare = records.filter(record => record.kind?.startsWith('private-delivery-') && record.kind !== 'private-delivery-failure')
+  const plan = { ...operation.deliveryPlan, ...(attempt.publicationBase ? { baseCommit: attempt.publicationBase.parentCommit } : {}) }
+  if (prepare.length !== 1 || canonical(prepare[0]) !== canonical({ version: 1, kind: 'private-delivery-create', operationId: operation.id, attemptId: attempt.id, inputId: operation.input.id, plan })) return false
+  return issue.evidenceRefs.length === 1 && canonical(JSON.parse(readEvidence(commonDir, issue.evidenceRefs[0]).toString())) === canonical({
+    version: 1, kind: 'private-delivery-failure', operationId: operation.id, attemptId: attempt.id, journalId: null, message: issue.message,
+  })
+}
+
+function verifiedDeliveryReport(operation: SyncOperation, attempt: SyncAttempt, candidate: CandidateRef, view: InputView, runs: ReturnType<typeof acceptanceRuns>,
+  verification: { elaboration: SavedElaboration; analysis: CodeBehaviorEvidence; generation: SavedGeneration; partitions: SyncPartitionPlan; policy: SyncCoordinatorPlan; unexecuted?: string[] },
+  v3Refs: BlobRef[]): VerificationResultBlob {
+  const { elaboration, analysis, generation, partitions, policy, unexecuted } = verification
+  const commonDir = operation.input.source.commonDir, recorded = attempt.verification!
+  const reject = (): never => fail('candidate_retry_binding', '原交付前的四层聚合、V1–V3原件或V4冻结当前性失配', [recorded.resultBlob])
+  const result = JSON.parse(readEvidence(commonDir, recorded.resultBlob).toString()) as VerificationResultBlob
+  if (!Array.isArray(result.layers) || result.layers.length !== 4 || result.layers[3]?.layer !== 'V4' || result.layers[3].evidenceRefs?.length !== 1) return reject()
+  const v4Ref = result.layers[3].evidenceRefs[0], v4 = JSON.parse(readEvidence(commonDir, v4Ref).toString()) as { checkedAtMs: number }
+  if (!Number.isSafeInteger(v4.checkedAtMs) || v4.checkedAtMs <= 0 || canonical(v4) !== canonical({
+    version: 1, layer: 'V4', inputId: operation.input.id, source: operation.input.source, policyDigest: operation.policyDigest,
+    readSetDigest: view.readSetDigest, ...(operation.recordUnverifiedCoverage ? { recordUnverifiedCoverage: true } : {}), checkedAtMs: v4.checkedAtMs,
+  })) return reject()
+  const ref = (value: unknown): BlobRef => ({ sha256: contentHash(JSON.stringify(value)) })
+  const p1Ref = ref(elaboration), [v1, v2] = candidateVerificationLayers(candidate, generation, partitions), v1Ref = ref(v1), v2Ref = ref(v2)
+  const hasDecision = operation.origin === 'decision'
+  const bindings = candidateVerificationBindings(operation, attempt, candidate, view, runs, p1Ref, analysis.ref, hasDecision)
+  const expected: VerificationResultBlob = { schemaVersion: 1, coveredScope: candidate.coveredScope, retiredIds: unique(elaboration.retiredIds),
+    restoredIds: (policy.authorizedChanges ?? []).filter(change => change.action === 'restore').map(change => change.id).sort(),
+    decisionRefs: [...policy.decisionRefs ?? [], ...(hasDecision && operation.requestBlob ? [operation.requestBlob] : [])], ...bindings,
+    ...(unexecuted ? { unexecutedContractIds: unexecuted } : {}),
+    layers: [{ layer: 'V1', verdict: 'pass', evidenceRefs: [v1Ref] }, { layer: 'V2', verdict: 'pass', evidenceRefs: [v2Ref] },
+      { layer: 'V3', verdict: 'pass', evidenceRefs: v3Refs }, { layer: 'V4', verdict: 'pass', evidenceRefs: [v4Ref] }],
+  }
+  if (canonical(result) !== canonical(expected) || canonical(recorded) !== canonical({
+    ...bindings, passed: true, coveredScope: candidate.coveredScope, evidenceRefs: [p1Ref, v1Ref, v2Ref, ...v3Refs, v4Ref], resultBlob: recorded.resultBlob,
+  })) return reject()
+  for (const evidence of recorded.evidenceRefs) readEvidence(commonDir, evidence)
+  return result
+}
+
 /** 正式重试只沿原失败链冷验已冻结候选；缺证据必须报错，不能退回模型重做。 */
-async function verificationRetrySource(store: SyncStore, operation: SyncOperation, view: InputView, codeToSpec: boolean, renew: () => Promise<void>): Promise<{ operation: SyncOperation; attempt: SyncAttempt; generation: SavedGeneration; elaboration: SavedElaboration; analysis: CodeBehaviorEvidence; partitions: SyncPartitionPlan } | null> {
+async function verificationRetrySource(store: SyncStore, operation: SyncOperation, view: InputView, codeToSpec: boolean, renew: () => Promise<void>): Promise<VerificationRetrySource | null> {
   if (!operation.retryOf) return null
   let owner = store.readOperation(operation.retryOf)
   if (syncModel(owner) !== syncModel(operation) || owner.recordUnverifiedCoverage !== operation.recordUnverifiedCoverage) return null
   let ancestor = owner, first = ancestor.currentAttemptId ? store.readAttempt(ancestor.currentAttemptId) : null
   const searched = new Set<string>()
   while (ancestor.retryOf && (!first?.candidate || ancestor.callsUsed === 0 && first.dispatchPlans.length === 0)) {
-    if (!first?.candidate && first?.failure?.code === 'verification_unsupported') fail('candidate_retry_binding', '原验证失败缺少冻结候选，不能作为续验或重新生成')
+    if (!first?.candidate && ['verification_unsupported', 'SYNC_DELIVERY_UNSUPPORTED'].includes(first?.failure?.code ?? '')) fail('candidate_retry_binding', '原失败缺少冻结候选，不能续验、续交付或重新生成')
     if (searched.has(ancestor.id)) fail('candidate_retry_binding', '正式续验来源链存在循环')
     searched.add(ancestor.id)
     ancestor = store.readOperation(ancestor.retryOf)
     first = ancestor.currentAttemptId ? store.readAttempt(ancestor.currentAttemptId) : null
   }
   if (syncModel(ancestor) !== syncModel(operation) || ancestor.recordUnverifiedCoverage !== operation.recordUnverifiedCoverage) return null
-  if (first?.failure?.code !== 'verification_unsupported' && !(codeToSpec && first?.failure?.code === 'verification_failed')) return null
+  const retryDelivery = first?.failure?.code === 'SYNC_DELIVERY_UNSUPPORTED'
+  if (!retryDelivery && first?.failure?.code !== 'verification_unsupported' && !(codeToSpec && first?.failure?.code === 'verification_failed')) return null
   function reject(message: string): never { return fail('candidate_retry_binding', message) }
-  const candidate = first.candidate
+  const candidate = first!.candidate
   if (!candidate) reject('原验证失败缺少冻结候选，不能作为续验或重新生成')
-  const seen = new Set<string>(), verificationSources: { operation: SyncOperation; attempt: SyncAttempt; executedFailure: boolean }[] = []
+  const seen = new Set<string>(), verificationSources: { operation: SyncOperation; attempt: SyncAttempt; executedFailure: boolean; passedDelivery?: true }[] = []
+  const deliveryContinuations: { operation: SyncOperation; attempt: SyncAttempt; provenance: VerifiedDeliveryProvenance }[] = []
   for (;;) {
     if (seen.has(owner.id)) reject('正式续验来源链存在循环')
     seen.add(owner.id)
@@ -3669,7 +3740,9 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     const superseded = seen.size > 1 && owner.phase === 'superseded' && prior?.status === 'superseded'
     if (!eligibility.eligible && !(superseded && eligibility.reason!.code === 'SYNC_RETRY_PHASE')) reject(`原操作不能续验：${eligibility.reason!.code}：${eligibility.reason!.message}`)
     if (superseded && (store.sourceContinuityState(owner.input.source.commonDir).leasedOperationIds.includes(owner.id) || store.listRecoverableResources().some(item => item.operation.id === owner.id))) reject('原已superseded祖先仍有活租约或未结算资源')
-    if (!superseded && (owner.phase !== 'failed' || prior?.status !== 'failed') || !prior || prior.operationId !== owner.id || !prior.failure || prior.verification || store.listJournals(owner.id).length || prior.candidate && canonical(prior.candidate) !== canonical(candidate)) reject('原验证失败、执行写权、资源或journal尚未完整结算')
+    if (!superseded && (owner.phase !== 'failed' || prior?.status !== 'failed') || !prior || prior.operationId !== owner.id || !prior.failure
+      || !retryDelivery && prior.verification || owner.delivery || store.listJournals(owner.id).length || prior.candidate && canonical(prior.candidate) !== canonical(candidate))
+      reject('原验证失败、执行写权、资源或journal尚未完整结算')
     if (canonical(owner.input) !== canonical(operation.input) || syncModel(owner) !== syncModel(operation) || owner.origin !== operation.origin || (owner.requestBlob?.sha256 ?? null) !== (operation.requestBlob?.sha256 ?? null) || owner.policyDigest !== operation.policyDigest || owner.planBlob?.sha256 !== operation.planBlob?.sha256 || owner.impactDigest !== operation.impactDigest || owner.readSetDigest !== operation.readSetDigest || canonical(owner.scope) !== canonical(operation.scope) || canonical(store.readBusinessBaselineSelection(owner.id)) !== canonical(store.readBusinessBaselineSelection(operation.id)) || (owner.previousBaselinePair?.id ?? null) !== (operation.previousBaselinePair?.id ?? null) || owner.deliveryPlan.baseCommit !== operation.deliveryPlan.baseCommit || canonical(prior.composedInput) !== canonical(view.composed)) reject('续验的来源、输入、原意、模型、政策、读集、scope或组合树已变化')
     if (canonical(owner.readyScope) !== canonical(candidate!.coveredScope) || owner.blockedScope.paths.length || owner.blockedScope.contractIds.length || owner.blockedScope.flowIds.length || owner.blockedReason || canonical(owner.readyScope) !== canonical(owner.scope)) reject('部分就绪或受阻候选不能取得完整续验资格')
     if (!prior.candidate) {
@@ -3678,6 +3751,19 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
       owner = store.readOperation(owner.retryOf); continue
     }
     const generation = stage<SavedGeneration>(store, owner, prior, 'generation')
+    if (retryDelivery) {
+      if (!privateDeliveryPreflightFailed(store, owner, prior)) reject('原严格交付未证明停在无 Git 写入的可信工具前置检查')
+      const provenance = stage<VerifiedDeliveryProvenance>(store, owner, prior, 'verified-delivery-retry')
+      if (generation) {
+        if (provenance) reject('原完整候选含冲突的验证续交付来源')
+        verificationSources.push({ operation: owner, attempt: prior, executedFailure: false, passedDelivery: true })
+      } else {
+        if (!provenance || !owner.retryOf || owner.callsUsed !== 0 || prior.dispatchPlans.length || prior.currentSession !== null || store.listResources(prior.id).length)
+          reject('已验证后继缺少只读可核的原证据来源，或曾派发模型和验证资源')
+        deliveryContinuations.push({ operation: owner, attempt: prior, provenance })
+        owner = store.readOperation(owner.retryOf); continue
+      }
+    }
     const executedFailure = codeToSpec && prior.failure.code === 'verification_failed'
     if (executedFailure && prior.failure.kind !== 'repairable') reject('原V3失败分类与已执行测试不匹配')
     if (!generation) {
@@ -3689,7 +3775,7 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
       }
     }
     if (executedFailure) verificationSources.push({ operation: owner, attempt: prior, executedFailure })
-    else {
+    else if (!retryDelivery) {
       if (prior.failure.code !== 'verification_unsupported' || prior.failure.kind !== 'unsupported') reject('原冻结候选没有V3前置unsupported失败，不能取得续验资格')
       const unsupported = readSyncCheckpoints(store, owner, prior).json.map(({ value }) => value as Stage).filter(value => value.version === 'sync-stage-v1' && value.stage?.startsWith('v3:') && value.operationId === owner.id && value.attemptId === prior.id && value.inputId === owner.input.id && value.policyDigest === owner.policyDigest && stageSelectionMatches(store, owner, value))
       if (unsupported.length !== 1 || !prior.failure.evidenceRefs.some(ref => ref.sha256 === unsupported[0].resultRef.sha256) || stage<VerificationResult>(store, owner, prior, unsupported[0].stage)?.status !== 'unsupported' || store.findResource(prior.id, `verification:${contentHash(`${prior.id}:${unsupported[0].stage.slice(3)}`)}`) || !generation && store.listResources(prior.id).length) reject('续验缺少原V3前置unsupported原件，或原验证已经登记资源')
@@ -3774,20 +3860,25 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     const budget = partitionStage<{ requiredKeys: string[] }>(store, owner, prior, 'partition-generation-budget')?.result
     if (!budget || !Array.isArray(budget.requiredKeys) || canonical(budget.requiredKeys.filter(key => key.endsWith(':code_review')).sort()) !== canonical(dispatch.requiredKeys.filter(key => key.endsWith(':code_review')).sort()) || canonical(unique(p2.partitionEvidence!.map(member => member.partitionId))) !== canonical(unique(dispatch.reviews.map(review => review.id)))) reject('最终独审集合未精确覆盖原冻结派发计划的全部就绪local与依赖edge')
     if (new Set(p2.partitionEvidence!.map(item => item.partitionId)).size !== p2.partitionEvidence!.length || [...owner.readyScope.contractIds, ...owner.readyScope.flowIds].some(id => !checked.has(id)) || canonical(p2.traces.filter(trace => trace.purpose === 'code_review')) !== canonical(traces)) reject('最终独审缺少真实完整覆盖或身份并集')
-    verifyCandidate(owner.input.source.commonDir, candidate!)
+    const candidateEntries = verifyCandidate(owner.input.source.commonDir, candidate!)
+    let delivery: VerificationRetrySource['delivery']
     if (verificationSources.length) {
       const historical = new Set([...(owner.previousBaselinePair?.retiredIds ?? []), ...(owner.baselineSelection ? selectedRetiredIds(store.readBusinessBaselineSelection(owner.id)!) : [])])
       const before = await readFrozenContracts(owner.input.source.canonicalRoot, priorDeliveryFiles({ ...owner, baselineSelection: store.readBusinessBaselineSelection(owner.id) }, view, [...policy.readPaths, ...owner.scope.paths], policy))
       const frozen = await candidateContext(store, owner, candidate, p1)
-      const runs = acceptanceRuns(frozen, owner.readyScope, policy, { before, ids: p1.retiredIds.filter(id => !historical.has(id)) }, unexecutedCandidateIds(owner, frozen, owner.readyScope))
+      const unexecuted = unexecutedCandidateIds(owner, frozen, owner.readyScope)
+      const runs = acceptanceRuns(frozen, owner.readyScope, policy, { before, ids: p1.retiredIds.filter(id => !historical.has(id)) }, unexecuted)
       for (const carrier of verificationSources) {
         await renew()
-        const { operation: source, attempt, executedFailure } = carrier, commonDir = source.input.source.commonDir
-        const exported = stage<{ path: string; digest: string }>(store, source, attempt, 'export')
+        const { operation: source, attempt, executedFailure, passedDelivery } = carrier, commonDir = source.input.source.commonDir
+        const exported = stage<{ path: string; digest: string; exclusionBlob?: BlobRef }>(store, source, attempt, 'export')
         const intent = stage<{ path: string; tree: string; candidateDigest: string }>(store, source, attempt, 'export-intent')
         const resources = store.listResources(attempt.id).filter(resource => source.id !== owner.id || resource.plan.kind === 'verification')
         if (!resources.length || !exported || !intent || intent.path !== exported.path || intent.tree !== candidate.tree || intent.candidateDigest !== candidate.digest || exported.digest !== await verificationExportDigest(exported.path)) reject('候选续验后继缺少原冻结导出或真实已结算验收资源')
-        const runOutcomes = new Map<string, VerificationResult['status']>()
+        if (passedDelivery && (!exported.exclusionBlob || canonical(JSON.parse(readEvidence(commonDir, exported.exclusionBlob).toString())) !== canonical({
+          version: 1, candidateDigest: candidate.digest, excludedEntries: candidateEntries.filter(entry => isHostPrivatePath(entry.path)), reason: 'host-credentials-or-runtime',
+        }))) reject('交付续跑的原 V3 导出缺少同候选的排除清单')
+        const runOutcomes = new Map<string, VerificationResult['status']>(), resultRefs = new Map<string, BlobRef>()
         for (const resource of resources) {
           const run = runs.find(run => resource.plan.key === `verification:${contentHash(`${attempt.id}:${run.verificationId}`)}`)
           if (!run || resource.plan.kind !== 'verification' || resource.phase !== 'removed' || resource.operationId !== source.id || resource.attemptId !== attempt.id || resource.generation !== attempt.generation || resource.plan.inputId !== source.input.id || resource.plan.candidateDigest !== candidate.digest) reject('候选续验后继存在未知、未结算或绑定失配的验证资源')
@@ -3800,9 +3891,11 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
           const report = parseVerificationReport(evidence.stdout, run.policy.expectedTestIds)
           const reportPassed = report.reportComplete && !report.unmatchedTestIds.length && report.tests.every(test => test.status === 'passed')
           if (!failedRun && !reportPassed || report.reportTruncated || canonical(report.tests) !== canonical(evidence.tests) || canonical(report.unmatchedTestIds) !== canonical(evidence.unmatchedTestIds) || evidence.reportComplete !== report.reportComplete) reject('原业务测试报告与真实执行不一致')
-          if (executedFailure) {
+          if (executedFailure || passedDelivery) {
             const originalStage = partitionStage<VerificationResult>(store, source, attempt, `v3:${run.verificationId}`)
             if (!originalStage || canonical(originalStage.result) !== canonical(recovered.result) || failedRun && !attempt.failure!.evidenceRefs.some(ref => ref.sha256 === originalStage.resultRef.sha256)) reject('原V3阶段或正式失败没有绑定真实已结算报告')
+            if (resultRefs.has(run.verificationId)) reject('原V3阶段为同一命令保留了多份资源')
+            resultRefs.set(run.verificationId, originalStage.resultRef)
           }
           runOutcomes.set(run.verificationId, status)
           const terminal = resource.checkpoints.filter(item => item.phase === 'terminal').map(item => JSON.parse(readEvidence(commonDir, item.checkpointRef).toString()) as NonNullable<typeof checkpoint>)
@@ -3818,9 +3911,22 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
           const failedIndex = runs.findIndex(run => runOutcomes.get(run.verificationId) === 'failed')
           if (failedIndex < 0 || runOutcomes.size !== failedIndex + 1 || runs.slice(0, failedIndex).some(run => runOutcomes.get(run.verificationId) !== 'passed')) reject('原V3未保留完整通过前序及唯一失败命令')
         }
+        if (passedDelivery) {
+          if (resultRefs.size !== runs.length || runs.some(run => runOutcomes.get(run.verificationId) !== 'passed'))
+            reject('交付续跑需要全部原验收命令的真实通过证明')
+          const v3Refs = runs.map(run => resultRefs.get(run.verificationId)!)
+          const provenance: VerifiedDeliveryProvenance = { version: 'verified-delivery-retry-v1', fromOperationId: source.id, fromAttemptId: attempt.id, verificationRef: attempt.verification!.resultBlob }
+          const verification = { elaboration: p1, analysis: analysis!, generation: p2, partitions: plan, policy, unexecuted }
+          const report = verifiedDeliveryReport(source, attempt, candidate, view, runs, verification, v3Refs)
+          for (const continuation of deliveryContinuations) {
+            if (canonical(continuation.provenance) !== canonical(provenance)) reject('续交付后继没有冻结同一份原候选验证')
+            verifiedDeliveryReport(continuation.operation, continuation.attempt, candidate, view, runs, verification, v3Refs)
+          }
+          delivery = { provenance, report }
+        }
       }
     }
-    return { operation: owner, attempt: prior, generation: p2, elaboration: p1, analysis: analysis!, partitions: plan }
+    return { operation: owner, attempt: prior, generation: p2, elaboration: p1, analysis: analysis!, partitions: plan, ...(delivery ? { delivery } : {}) }
   }
 }
 
@@ -3902,7 +4008,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       }
     }
   }
-  const verifyAndDeliver = async (activeAttempt: SyncAttempt, generated: SavedGeneration, elaboration: SavedElaboration, ready: SyncScope, retirementBefore: FrozenContracts, retiredIds: string[], view: InputView, partitions: SyncPartitionPlan | null, analysis: CodeBehaviorEvidence | undefined, restorations: readonly { id: string }[], hasDecision: boolean, reviewSource?: { operation: SyncOperation; attempt: SyncAttempt }): Promise<SyncCoordinatorResult | undefined> => {
+  const verifyAndDeliver = async (activeAttempt: SyncAttempt, generated: SavedGeneration, elaboration: SavedElaboration, ready: SyncScope, retirementBefore: FrozenContracts, retiredIds: string[], view: InputView, partitions: SyncPartitionPlan | null, analysis: CodeBehaviorEvidence | undefined, restorations: readonly { id: string }[], hasDecision: boolean, reviewSource?: VerificationRetrySource): Promise<SyncCoordinatorResult | undefined> => {
     const p1Evidence = writeEvidence(operation.input.source.commonDir, elaboration)
     const candidate = generated.candidate!
     const attempt = store.readAttempt(activeAttempt.id)
@@ -3944,43 +4050,52 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
     const frozenCandidate = await candidateContext(store, operation, candidate, elaboration)
     const unexecutedContractIds = unexecutedCandidateIds(operation, frozenCandidate, ready)
     const runs = acceptanceRuns(frozenCandidate, ready, options.plan, { before: retirementBefore, ids: retiredIds }, unexecutedContractIds)
-    const candidateExportPath = join(options.artifactRoot, `export-${attempt.id}`), scratch = join(options.artifactRoot, `scratch-${attempt.id}`)
-    let exported = stage<{ path: string; digest: string; exclusionBlob: BlobRef }>(store, operation, store.readAttempt(attempt.id), 'export')
-    if (!exported) {
-      saveStage(store, fence!, 'export-intent', { path: candidateExportPath, tree: candidate.tree, candidateDigest: candidate.digest })
-      if (existsSync(candidateExportPath)) fail('export_recovery', 'export存在但没有完整证明，保留现场等待恢复')
-      const exportResult = exportCandidate(operation.input.source.commonDir, candidate, candidateExportPath)
-      exported = { path: exportResult.root, digest: await verificationExportDigest(exportResult.root), exclusionBlob: exportResult.exclusionBlob }
-      saveStage(store, fence!, 'export', exported)
-    }
-    if (exported.path !== candidateExportPath || exported.digest !== await verificationExportDigest(candidateExportPath)) fail('export_changed', '候选readonly export已改变')
-    mkdirSync(scratch, { recursive: true, mode: 0o700 }); safeArtifactRoot(scratch, operation)
-    const v3Results: VerificationResult[] = []
-    for (const run of runs) {
-      const name = `v3:${run.verificationId}`
-      let result = stage<VerificationResult>(store, operation, store.readAttempt(attempt.id), name)
-      if (!result || result.status === 'recovery_required') {
-        const verified = await runAttemptVerification(store, fence!, { runId: contentHash(`${attempt.id}:${run.verificationId}`), inputDigest: operation.input.id, candidateDigest: candidate.digest, candidateExportDigest: exported.digest, candidateExportPath, privateScratchRoot: scratch, policy: run.policy, signal }, { driver: options.verificationDriver, transport: options.verificationTransport })
-        result = verified.result
-        if (store.readOperation(operationId).control === 'run' && store.readOperation(operationId).currentAttemptId === attempt.id && !signal.aborted) saveStage(store, fence!, name, result)
+    const bindings = candidateVerificationBindings(operation, attempt, candidate, view, runs, p1Evidence, analysis?.ref, hasDecision)
+    let v3Refs: BlobRef[]
+    const reuse = reviewSource?.delivery
+    const pinned = stage<VerifiedDeliveryProvenance>(store, operation, attempt, 'verified-delivery-retry')
+    if (pinned && canonical(pinned) !== canonical(reuse?.provenance)) fail('candidate_retry_binding', '续交付后继的冻结验证来源不同')
+    if (reuse) {
+      if (bindings.environmentDigest !== reuse.report.environmentDigest || canonical(unexecutedContractIds) !== canonical(reuse.report.unexecutedContractIds)
+        || store.listResources(attempt.id).length) fail('candidate_retry_binding', '续交付的验收范围、环境或资源已变化')
+      if (!pinned) saveStage(store, fence!, 'verified-delivery-retry', reuse.provenance)
+      v3Refs = reuse.report.layers[2].evidenceRefs
+    } else {
+      const candidateExportPath = join(options.artifactRoot, `export-${attempt.id}`), scratch = join(options.artifactRoot, `scratch-${attempt.id}`)
+      let exported = stage<{ path: string; digest: string; exclusionBlob: BlobRef }>(store, operation, store.readAttempt(attempt.id), 'export')
+      if (!exported) {
+        saveStage(store, fence!, 'export-intent', { path: candidateExportPath, tree: candidate.tree, candidateDigest: candidate.digest })
+        if (existsSync(candidateExportPath)) fail('export_recovery', 'export存在但没有完整证明，保留现场等待恢复')
+        const exportResult = exportCandidate(operation.input.source.commonDir, candidate, candidateExportPath)
+        exported = { path: exportResult.root, digest: await verificationExportDigest(exportResult.root), exclusionBlob: exportResult.exclusionBlob }
+        saveStage(store, fence!, 'export', exported)
       }
-      v3Results.push(result)
-      if (result.status !== 'passed') break
+      if (exported.path !== candidateExportPath || exported.digest !== await verificationExportDigest(candidateExportPath)) fail('export_changed', '候选readonly export已改变')
+      mkdirSync(scratch, { recursive: true, mode: 0o700 }); safeArtifactRoot(scratch, operation)
+      v3Refs = []
+      for (const run of runs) {
+        const name = `v3:${run.verificationId}`
+        let result = stage<VerificationResult>(store, operation, store.readAttempt(attempt.id), name)
+        if (!result || result.status === 'recovery_required') {
+          const verified = await runAttemptVerification(store, fence!, { runId: contentHash(`${attempt.id}:${run.verificationId}`), inputDigest: operation.input.id, candidateDigest: candidate.digest, candidateExportDigest: exported.digest, candidateExportPath, privateScratchRoot: scratch, policy: run.policy, signal }, { driver: options.verificationDriver, transport: options.verificationTransport })
+          result = verified.result
+          if (store.readOperation(operationId).control === 'run' && store.readOperation(operationId).currentAttemptId === attempt.id && !signal.aborted) saveStage(store, fence!, name, result)
+        }
+        if (result.status === 'passed') { v3Refs.push(writeEvidence(operation.input.source.commonDir, result)); continue }
+        if (result.status === 'recovery_required') return current('recovery_required')
+        const ref = writeEvidence(operation.input.source.commonDir, result)
+        if (signal.aborted || result.status === 'cancelled') fail('cancelled', result.reason ?? '隔离运行已停止', [ref])
+        const kind: SyncFailure['kind'] = result.status === 'unsupported' ? 'unsupported' : 'repairable'
+        const issue = failure(`verification_${result.status}`, result.reason ?? '真实隔离验收未通过', kind, [ref])
+        store.recordFailure(fence!, issue)
+        if (kind === 'unsupported') return current('unsupported', issue)
+        if (options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec') return current(undefined, issue)
+        repairContext = { previousOutput: generated.output, diagnostics: [{ code: issue.code, message: `${issue.message}\n${canonical(result.evidence ?? {})}` }] }; return undefined
+      }
     }
-    const failedV3 = v3Results.find(result => result.status !== 'passed')
-    if (failedV3) {
-      if (failedV3.status === 'recovery_required') return current('recovery_required')
-      const ref = writeEvidence(operation.input.source.commonDir, failedV3)
-      if (signal.aborted || failedV3.status === 'cancelled') fail('cancelled', failedV3.reason ?? '隔离运行已停止', [ref])
-      const kind: SyncFailure['kind'] = failedV3.status === 'unsupported' ? 'unsupported' : 'repairable'
-      const issue = failure(`verification_${failedV3.status}`, failedV3.reason ?? '真实隔离验收未通过', kind, [ref])
-      store.recordFailure(fence!, issue)
-      if (kind === 'unsupported') return current('unsupported', issue)
-      if (options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec') return current(undefined, issue)
-      repairContext = { previousOutput: generated.output, diagnostics: [{ code: issue.code, message: `${issue.message}\n${canonical(failedV3.evidence ?? {})}` }] }; return undefined
-    }
-    const v4Ref = await v4(), v1Ref = writeEvidence(operation.input.source.commonDir, { candidateDigest: candidate.digest, findings: generated.validationFindings, candidateValidated: generated.candidateValidated }), v2Ref = writeEvidence(operation.input.source.commonDir, { candidateDigest: candidate.digest, review: generated.review, traces: generated.traces, ...(generated.partitionEvidence ? { partitionEvidence: generated.partitionEvidence, fileWriterPlanRef: generated.fileWriterPlanRef, partitionPlanDigest: partitions?.digest, partitionCoverage: generated.partitionEvidence.filter(item => !item.partitionId.startsWith('edge:')).map(item => item.partitionId), dependencyCoverage: partitions?.dependencies.filter(edge => generated.partitionEvidence?.some(item => item.partitionId === `edge:${edge.from}:${edge.to}`)) } : {}) }), v3Refs = v3Results.map(result => writeEvidence(operation.input.source.commonDir, result))
-    const bindings = { inputId: operation.input.id, candidateDigest: candidate.digest, policyDigest: operation.policyDigest, readSetDigest: operation.readSetDigest, ...(operation.baselineSelection ? { baselineSelectionDigest: operation.baselineSelection.digest } : {}), environmentDigest: contentHash(canonical(runs.map(run => run.policy))), contextDigest: contentHash(canonical({ readSetDigest: view.readSetDigest, baselineSelection: operation.baselineSelection ?? null, publicationBase: attempt.publicationBase ?? null, elaboration: p1Evidence, composed: view.composed, analysisRef: analysis?.ref ?? null, decisionRef: hasDecision ? operation.requestBlob : null })) }
+    const v4Ref = await v4()
+    const [v1Ref, v2Ref] = reuse ? [reuse.report.layers[0].evidenceRefs[0], reuse.report.layers[1].evidenceRefs[0]]
+      : candidateVerificationLayers(candidate, generated, partitions).map(value => writeEvidence(operation.input.source.commonDir, value))
     const result: VerificationResultBlob = { schemaVersion: 1, coveredScope: ready, retiredIds: unique(elaboration.retiredIds), restoredIds: restorations.map(change => change.id).sort(), decisionRefs: [...options.plan.decisionRefs ?? [], ...(hasDecision && operation.requestBlob ? [operation.requestBlob] : [])], ...bindings, ...(unexecutedContractIds ? { unexecutedContractIds } : {}), layers: [{ layer: 'V1', verdict: 'pass', evidenceRefs: [v1Ref] }, { layer: 'V2', verdict: 'pass', evidenceRefs: [v2Ref] }, { layer: 'V3', verdict: 'pass', evidenceRefs: v3Refs }, { layer: 'V4', verdict: 'pass', evidenceRefs: [v4Ref] }] }
     store.recordVerification(fence!, { ...bindings, passed: true, coveredScope: ready, evidenceRefs: [p1Evidence, v1Ref, v2Ref, ...v3Refs, v4Ref], resultBlob: writeEvidence(operation.input.source.commonDir, result) })
     const delivered = await deliver(fence!)
@@ -4009,6 +4124,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         if (!await recoverResources(store, operation, options, true)) return current('recovery_required')
       } else {
         if (attempt.status === 'verified') timer = setInterval(() => { try { store.renewLease(fence!, leaseMs) } catch (error) { heartbeatFailure = failure('lease_heartbeat', error instanceof Error ? error.message : String(error), 'environment'); controller.abort() } }, heartbeatMs)
+        const pinned = attempt.status === 'verified' && stage<VerifiedDeliveryProvenance>(store, operation, attempt, 'verified-delivery-retry')
+        if (pinned) {
+          const view = await readInput(operation.input, options.plan, operation.previousBaselinePair, operation.requestBlob, store.readBusinessBaselineSelection(operation.id), operation.scope.paths)
+          const source = await verificationRetrySource(store, operation, view, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec', async () => { store.renewLease(fence!, leaseMs); await yieldToControl() })
+          const report = JSON.parse(readEvidence(operation.input.source.commonDir, attempt.verification!.resultBlob).toString()) as VerificationResultBlob
+          if (!source?.delivery || canonical(source.delivery.provenance) !== canonical(pinned) || canonical(attempt.candidate) !== canonical(source.generation.candidate)
+            || canonical(report.layers.slice(0, 3)) !== canonical(source.delivery.report.layers.slice(0, 3))) fail('candidate_retry_binding', '已续验的交付后继缺少相同原候选或原验证层')
+          await v4()
+        }
         const delivered = await deliver(fence)
         return { status: delivered.operation.phase, ...delivered }
       }

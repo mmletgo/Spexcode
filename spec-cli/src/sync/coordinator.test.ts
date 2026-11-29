@@ -30,7 +30,7 @@ import { p1ReviewDiagnosticEvidence } from './elaboration-review-challenge.js'
 import * as continuationCoordinator from './coordinator.js'
 import { acceptedCandidateReviewSource, isSyncInputCurrent, prepareP1ReviewChallenge, prepareSyncAdmission, readCurrentSyncAnalysis, readonlySpecRepairStalled, recoverSyncOperationResources, runSyncOperation, syncPlanDigest } from './coordinator.js'
 import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-types.js'
-import type { BlobRef, SyncAttempt, SyncOperation } from './operation-types.js'
+import type { BlobRef, SyncAttempt, SyncOperation, VerificationResultBlob } from './operation-types.js'
 import { migrateSyncStore, SYNC_COMPONENT, SYNC_MIGRATIONS, syncCoordinatorAddress } from './migrations.js'
 import { dockerVerificationDriver, verificationExportDigest } from './verification-executor.js'
 import type { VerificationCheckpoint, VerificationCommandResult, VerificationDriver, VerificationRequest } from './verification-executor-types.js'
@@ -10235,11 +10235,17 @@ test('Coordinator Native Spec→Code scratch构建后6→1→1沿原builder来�
   assert.equal(f.store.listJournals(f.operation.id).length, 0); assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index)
 })
 
-for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale-v8', 'stale-v8-carrier', 'recording-continuation', 'recording-continuation-failed', 'recording-continuation-resource', 'failed-continuation', 'failed-continuation-drift', 'deferred-implementation', 'deferred-native-mismatch', 'metadata-parent', 'edge', 'edge-valid', 'review-budget', 'review-budget-keys', 'model', 'source', 'oracle', 'configuration', 'request', 'policy', 'impact', 'readset', 'scope', 'partial', 'candidate', 'generation', 'analysis', 'elaboration', 'review', 'v3', 'publication'] as const) test(`正式retryOf在V3失败后${defect.startsWith('stale-v8') ? '核对旧指导资格' : '零模型调用续验真实冻结候选'} defect=${defect}`, { timeout: 180000 }, async t => {
+for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'delivery-hooks', 'delivery-hooks-chain', 'delivery-hooks-missing-v3',
+  'delivery-hooks-proof', 'delivery-hooks-ref', 'delivery-hooks-oracle', 'delivery-hooks-source', 'delivery-hooks-policy', 'stale-v8', 'stale-v8-carrier',
+  'recording-continuation', 'recording-continuation-failed', 'recording-continuation-resource', 'failed-continuation', 'failed-continuation-drift',
+  'deferred-implementation', 'deferred-native-mismatch', 'metadata-parent', 'edge', 'edge-valid', 'review-budget', 'review-budget-keys',
+  'model', 'source', 'oracle', 'configuration', 'request', 'policy', 'impact', 'readset', 'scope', 'partial', 'candidate', 'generation', 'analysis', 'elaboration', 'review', 'v3', 'publication'] as const) test(
+  `${defect.startsWith('delivery-hooks') ? '正式retryOf在严格交付前置失败后承接原验证' : `正式retryOf在V3失败后${defect.startsWith('stale-v8') ? '核对旧指导资格' : '零模型调用续验真实冻结候选'}`} defect=${defect}`, { timeout: 180000 }, async t => {
   const executedV3 = defect === 'executed-v3' || defect === 'executed-v3-missing-stage'
+  const deliveryRetry = defect.startsWith('delivery-hooks')
   const staleV8 = defect === 'stale-v8' || defect === 'stale-v8-carrier'
   const recording = defect.startsWith('recording-continuation') || defect === 'stale-v8-carrier'
-  const multiple = ['edge', 'edge-valid', 'review-budget-keys'].includes(defect)
+  const multiple = ['edge', 'edge-valid', 'review-budget-keys', 'delivery-hooks'].includes(defect)
   const importedPath = '.spec/project/import/import-contract/spec.md'
   const imported = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', 'src/import/import.js').replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY').replace(/(\| REQ-IMPORT-01 \|[^\n]+)\| - \|/, '$1| REQ-EXPORT-01 |')
   const definitions = [{ nodeId: 'export-contract', path: contractPath, sourcePath: 'src/export.js', source: original }, ...multiple ? [{ nodeId: 'import-contract', path: importedPath, sourcePath: 'src/import/import.js', source: imported }] : []]
@@ -10255,9 +10261,11 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale
   }
   const extras: Readonly<Record<string, string>> = multiple ? { [importedPath]: imported, 'src/import/import.js': readFileSync(new URL('src/export.js', fixturePath), 'utf8'), 'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('src/export.js', 'src/import/import.js') } : {}
   const f = await fixture(t, { mode: 'unlimited' }, false, original, 'project', original, { version: 'sync-coordinator-v2', agentWorkflow: 'native-worktree-v1', direction: executedV3 ? 'code_to_spec' : 'spec_to_code', targets: definitions.map(({ nodeId, path }) => ({ nodeId, path })), sourcePaths: ['src'], executionScope, ...(multiple ? { verifications: syncSettings.verifications } : {}), partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524288, maxParallel: 1 }, commitTrigger: { before: null, paths: definitions.map(item => item.path) } }, undefined, executedV3 ? 'code' : 'spec', 'claude:default', true, extras, true, syncSettings, defect === 'metadata-parent')
-  await f.realTools()
+  const runtime = await f.realTools()
+  const hookPath = join(f.root, '.git/hooks/pre-commit')
+  if (deliveryRetry) rmSync(hookPath)
   let currentStore = f.store
-  let active = f.operation, preflightFails = !executedV3, testFails = executedV3, containerExists = false, containerState = 'created'
+  let active = f.operation, preflightFails = !executedV3 && !deliveryRetry, testFails = executedV3, containerExists = false, containerState = 'created'
   const calls: string[] = [], versionCalls: string[] = []
   const ok = (stdout = ''): VerificationCommandResult => ({ exitCode: 0, stdout, stderr: '', truncated: false })
   f.options.verificationDriver = async argv => {
@@ -10274,6 +10282,7 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale
   }
   f.options.runner = async request => {
     calls.push(request.purpose)
+    if (deliveryRetry && active.id !== f.operation.id) throw new StructuredSessionError('unsupported', '续交付不应重新派发模型')
     if (executedV3 && active.id !== f.operation.id) throw new StructuredSessionError('unsupported', '同候选的V3续验不应重新派发模型')
     if (defect === 'model' || defect === 'stale-v8') assert.equal(request.model, active.model, '正规重算沿操作冻结的模型')
     else assert.equal(active.id, f.operation.id, '同model续验不能重新派发P0/P1/builder/独审')
@@ -10303,9 +10312,14 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale
   }
   const produce = staleV8 ? await historicalBehaviorCoordinator(f.parent, 'v8') : runSyncOperation
   const failed = await produce(f.store, active.id, f.options)
-  assert.equal(failed.failure?.code, executedV3 ? 'verification_failed' : 'verification_unsupported', JSON.stringify({ failure: failed.failure, calls }))
+  assert.equal(failed.failure?.code, deliveryRetry ? 'SYNC_DELIVERY_UNSUPPORTED' : executedV3 ? 'verification_failed' : 'verification_unsupported', JSON.stringify({ failure: failed.failure, calls }))
   const parent = failed.operation, origin = currentStore.readAttempt(parent.currentAttemptId!)
-  assert.ok(origin.candidate); assert.equal(origin.verification, null)
+  assert.ok(origin.candidate)
+  if (deliveryRetry) {
+    assert.equal(origin.verification?.passed, true)
+    assert.equal(parent.delivery, null)
+    assert.equal(existsSync(parent.deliveryPlan.canonicalRoot), false)
+  } else assert.equal(origin.verification, null)
   assert.equal(currentStore.listRecoverableResources().length, 0); assert.equal(currentStore.listJournals(parent.id).length, 0)
   const originalCalls = calls.length
   if (!multiple) assert.deepEqual(calls, ['code_behavior_analyze', 'code_behavior_review', 'elaboration_generate', 'elaboration_review', ...(executedV3 ? [] : ['code_generate']), 'code_review'])
@@ -10333,12 +10347,81 @@ for (const defect of ['none', 'executed-v3', 'executed-v3-missing-stage', 'stale
   f.closeForRestart()
   const protocol = openProtocol(join(f.parent, 'sync.sqlite')); t.after(() => protocol.close())
   const applicationRuntime = join(f.parent, 'retry-application')
-  const application = await SyncApplication.create(f.root, { protocol, runtimeDirectory: applicationRuntime, tools: f.options.tools })
+  const application = await SyncApplication.create(f.root, { protocol, runtimeDirectory: applicationRuntime, tools: f.options.tools, runner: f.options.runner })
   application.start = () => {}
   await application.enable()
   const store = application.store; f.useStore(store); currentStore = store
   f.options.managedRoot = join(applicationRuntime, 'managed'); f.options.artifactRoot = join(applicationRuntime, 'artifacts')
   const originalRefs = origin.checkpointRefs.map(ref => ({ ref, stage: (JSON.parse(readEvidence(f.input.source.commonDir, ref).toString()) as { stage?: string }).stage }))
+  if (deliveryRetry) {
+    const originalVersionCalls = f.plan.verifications.map(() => parent.id)
+    const submit = async (retryOf: string, requestId: string) => {
+      active = (await application.submit({ nodeId: 'export-contract', requestId, retryOf })).operation!
+      active = store.ackDispatch(f.input.source.repositoryId, active.dispatchMessageId); f.useOperation(active)
+    }
+    let retryOf = parent.id
+    if (defect === 'delivery-hooks-chain') {
+      await submit(parent.id, 'verified-delivery-hooks-still-missing')
+      const retry = await runSyncOperation(store, active.id, f.options)
+      assert.equal(retry.failure?.code, 'SYNC_DELIVERY_UNSUPPORTED', JSON.stringify(retry.failure))
+      assert.equal(store.readAttempt(retry.operation.currentAttemptId!).verification?.passed, true)
+      assert.equal(retry.operation.callsUsed, 0)
+      assert.deepEqual(versionCalls, originalVersionCalls)
+      retryOf = active.id
+    }
+    copyFileSync(join(runtime.canonicalHooksDir, 'pre-commit'), hookPath); chmodSync(hookPath, 0o755)
+    if (defect === 'delivery-hooks-oracle' || defect === 'delivery-hooks-source') {
+      const changedPath = defect === 'delivery-hooks-oracle' ? 'tests/export.test.mjs' : 'src/export.js'
+      const physical = join(f.root, changedPath)
+      writeFileSync(physical, readFileSync(physical, 'utf8') + '\n// second frozen input\n')
+      f.git('add', changedPath); f.git('commit', '-m', 'frozen input changed after validation')
+      await assert.rejects(submit(retryOf, 'verified-delivery-stale-input'), { code: 'sync_retry_stale' })
+      assert.equal(calls.length, originalCalls); assert.deepEqual(versionCalls, originalVersionCalls)
+      return
+    }
+    await submit(retryOf, 'verified-private-delivery-retry')
+    const beforeRead = store.readAttempt.bind(store), beforeOperation = store.readOperation.bind(store)
+    if (defect === 'delivery-hooks-missing-v3' || defect === 'delivery-hooks-proof') store.readAttempt = id => {
+      const previous = beforeRead(id)
+      if (id !== origin.id) return previous
+      if (defect === 'delivery-hooks-proof') return { ...previous, failure: { ...previous.failure!, evidenceRefs: [] } }
+      const missing = originalRefs.find(item => item.stage === `v3:${verification.id}`)!.ref
+      return { ...previous, checkpointRefs: previous.checkpointRefs.filter(ref => ref.sha256 !== missing.sha256) }
+    }
+    if (defect === 'delivery-hooks-ref') f.git('branch', parent.deliveryPlan.branch.slice('refs/heads/'.length), f.input.headCommit)
+    if (defect === 'delivery-hooks-policy') store.readOperation = id => {
+      const previous = beforeOperation(id)
+      return id === parent.id ? { ...previous, policyDigest: contentHash('new policy after validation') } : previous
+    }
+    const continued = await runSyncOperation(store, active.id, f.options)
+    store.readAttempt = beforeRead; store.readOperation = beforeOperation
+    if (!['delivery-hooks', 'delivery-hooks-chain'].includes(defect)) {
+      assert.equal(continued.failure?.code, defect === 'delivery-hooks-policy' ? 'retry_provenance_binding' : 'candidate_retry_binding', JSON.stringify(continued.failure))
+      assert.equal(continued.operation.callsUsed, 0)
+      assert.equal(store.listJournals(active.id).length, 0)
+      assert.equal(calls.length, originalCalls); assert.deepEqual(versionCalls, originalVersionCalls)
+      return
+    }
+    assert.equal(continued.operation.phase, 'workspace_synced', JSON.stringify({ failure: continued.failure, calls, versionCalls }))
+    assert.ok(continued.receipt)
+    assert.equal(continued.receipt.actualTree, origin.candidate.tree)
+    const retry = store.readAttempt(continued.operation.currentAttemptId!)
+    assert.equal(continued.operation.callsUsed, 0)
+    assert.deepEqual(retry.dispatchPlans, [])
+    assert.deepEqual(versionCalls, originalVersionCalls)
+    assert.deepEqual(retry.candidate, origin.candidate)
+    const output = (ref: BlobRef) => JSON.parse(readEvidence(f.input.source.commonDir, ref).toString()) as VerificationResultBlob
+    assert.deepEqual(output(retry.verification!.resultBlob).layers.slice(0, 3), output(origin.verification!.resultBlob).layers.slice(0, 3))
+    assert.notDeepEqual(output(retry.verification!.resultBlob).layers[3], output(origin.verification!.resultBlob).layers[3])
+    assert.deepEqual({ ...store.readAttempt(origin.id), status: origin.status }, origin)
+    assert.equal(store.listJournals(parent.id).length, 0)
+    assert.equal(f.git('rev-parse', 'HEAD'), f.input.headCommit)
+    assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index)
+    const adopted = await application.adopt(active.id)
+    assert.equal(f.git('rev-parse', 'HEAD'), continued.receipt.actualCommit)
+    assert.equal(adopted.sourceSynced, true)
+    return
+  }
   if (executedV3) {
     const failure = originalRefs.find(item => item.stage === `v3:${verification.id}`)!.ref
     const resource = store.findResource(origin.id, `verification:${contentHash(`${origin.id}:${verification.id}`)}`)!
