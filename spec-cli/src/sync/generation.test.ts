@@ -56,6 +56,24 @@ function runner(input: GenerationInput, generation: (request: ElaborationSession
 }
 const valid = async (): Promise<ContractFinding[]> => []
 
+test('定向修复的新独审核对非法输入的可观察副作用且保持同一只读候选', async t => {
+  const source = await input(t)
+  source.nativeWorktree = true
+  const candidate = freezeCandidate(source.snapshot, changes(source), source.allowedScope)
+  const legacy = generationReviewRequest(source, candidate).request
+  const guided = { ...source, boundaryReviewGuidance: 'rejected-input-effects-v1' } as const
+  const selected = generationReviewRequest(guided, candidate).request
+  assert.doesNotMatch(legacy.prompt, /执行调用方定义的代码/)
+  assert.match(selected.prompt, /执行调用方定义的代码/)
+  assert.match(selected.prompt, /改变可观察状态或抛出另一类异常/)
+  assert.match(selected.prompt, /保持本轮只读/)
+  assert.notEqual(selected.inputDigest, legacy.inputDigest)
+  assert.deepEqual(selected.worktree, legacy.worktree)
+  assert.equal(selected.worktree?.mode, 'read')
+  assert.deepEqual(selected.schema, legacy.schema)
+  assert.deepEqual(generationReviewRequest(restoreGenerationInput(JSON.parse(JSON.stringify(freezeGenerationInput(guided).inputEvidence))), candidate).request, selected)
+})
+
 test('空候选项输出面也不与共享schema复用可变属性', () => {
   const schema = candidateReviewSchema({ inputId: 'input', candidateDigest: 'candidate', requiredIds: [], actualIds: [], priorIds: [] })
   const items = (schema.properties as { checkedIds: { items: Record<string, unknown> } }).checkedIds.items
