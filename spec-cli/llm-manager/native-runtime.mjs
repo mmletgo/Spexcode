@@ -1368,8 +1368,9 @@ function interpretClaudeStreamEvent(event, options) {
   }
 }
 function connectClaudeStructuredStream({ stdin, stdout }, options, callbacks) {
-  let hasInit = false, ordinal = 0, work = Promise.resolve();
+  let matchedEcho = false, matchedTerminal = false, ordinal = 0, work = Promise.resolve();
   const policy = { ...options, allowedTools: options.worktree ? void 0 : CLAUDE_FROZEN_TOOLS };
+  let initObservation;
   let interruptId;
   const lines = createInterface({ input: stdout });
   lines.on("line", (line) => {
@@ -1380,11 +1381,20 @@ function connectClaudeStructuredStream({ stdin, stdout }, options, callbacks) {
       const event = readClaudeStreamEvent(line);
       const observation = claudeProtocolObservation(event, observed);
       if (observation) callbacks.onObservation(observation);
-      const projection = interpretClaudeStreamEvent(event, { ...policy, hasInit, interruptId });
+      const rootEvent = event.parent_tool_use_id === void 0 || event.parent_tool_use_id === null;
+      if (matchedTerminal && rootEvent && initObservation?.toolsDigest && observation?.kind === "init" && observation.uuid && observation.sessionId === initObservation.sessionId && observation.modelDigest === initObservation.modelDigest && observation.toolsDigest === initObservation.toolsDigest) return;
+      const projection = interpretClaudeStreamEvent(event, { ...policy, hasInit: initObservation !== void 0, interruptId });
       if (!projection) return;
-      if (projection.kind === "init") hasInit = true;
+      if (projection.kind === "init") initObservation = observation;
+      if (projection.kind === "user-echo") {
+        matchedEcho = !!initObservation && (!initObservation.parentToolUseIdOwn || initObservation.parentToolUseId === null) && rootEvent && projection.echo.session_id === options.sessionId;
+      }
       await callbacks.onEvent(projection);
-      if (projection.kind === "result") stdin.end();
+      if (projection.kind === "result") {
+        const terminal = claudeWorktreeTerminal(projection.result);
+        matchedTerminal = options.worktree && rootEvent && matchedEcho && terminal.isSuccess && terminal.output !== void 0 && claudeTerminalMatchesIdentity(projection.result, options);
+        stdin.end();
+      }
     }).catch((error) => callbacks.onError(error, observed));
   });
   return {
