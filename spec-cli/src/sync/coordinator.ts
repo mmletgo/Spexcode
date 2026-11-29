@@ -2518,6 +2518,39 @@ function crossFreezeApprovedScopeExpansion(store: SyncStore, operation: SyncOper
     && canonical(resourceKeys) === canonical(selection.bindings.map(baselineResourceKey).sort())
 }
 
+function sealedWriterRetrySource(store: SyncStore, operation: SyncOperation, origin: SyncAttempt, composed: ComposedInputRef, checkpoints: SyncCheckpointStageView = readStageCheckpoints(store, store.readOperation(origin.operationId), origin, true)) {
+  if (operation.retryOf !== origin.operationId || origin.failure?.code !== 'partition_binding' || origin.status !== 'failed'
+    || origin.candidate || !origin.dispatchPlans.some(dispatch => dispatch.purpose === 'code_generate') || canonical(origin.composedInput) !== canonical(composed)) return null
+  const parent = store.readOperation(origin.operationId)
+  const selection = store.readBusinessBaselineSelection(operation.id), previous = store.readBusinessBaselineSelection(parent.id)
+  if (!settledApprovalSource(store, parent) || parent.readSetDigest !== operation.readSetDigest || canonical(parent.scope) !== canonical(operation.scope)
+    || canonical(parent.input) !== canonical(operation.input) || parent.policyDigest !== operation.policyDigest || parent.planBlob?.sha256 !== operation.planBlob?.sha256
+    || !parent.planBlob || parent.planBlob.sha256 !== parent.policyDigest || parent.origin !== operation.origin || parent.impactDigest !== operation.impactDigest
+    || syncModel(parent) !== syncModel(operation) || parent.requestBlob?.sha256 !== operation.requestBlob?.sha256
+    || parent.recordUnverifiedCoverage !== operation.recordUnverifiedCoverage || canonical(selection) !== canonical(previous)) return null
+  const policy = JSON.parse(readEvidence(parent.input.source.commonDir, parent.planBlob).toString('utf8')) as SyncCoordinatorPlan
+  if (policy.version !== 'sync-coordinator-v2' || policy.direction === 'code_to_spec' || !policy.agentWorkflow || !policy.executionScope
+    || stage<SavedGeneration>(store, parent, origin, 'generation', 'evidence', checkpoints)) return null
+  const plan = stage<SyncPartitionPlan>(store, parent, origin, 'partition-plan', 'automatic', checkpoints)
+  const approved = stage<SavedElaboration>(store, parent, origin, 'elaboration', 'automatic', checkpoints)
+  const analysis = stage<CodeBehaviorAnalysis>(store, parent, origin, 'analysis', 'automatic', checkpoints)
+  if (!plan || !approved || !analysis?.reviewPassed || analysis.composedDigest !== composed.contentDigest) return null
+  const commonDir = parent.input.source.commonDir, resultRef = { sha256: contentHash(JSON.stringify(approved)) }
+  const basis = analysisStageBinding(store, parent, analysis)
+  const wrapper = checkpoints.json.map(({ value }) => value as Stage).find(saved => saved.stage === 'elaboration' && saved.resultRef?.sha256 === resultRef.sha256)
+  const originalPlanRef = contentHash(JSON.stringify(plan))
+  const originalPlan = checkpoints.json.map(({ value }) => value as Stage).find(saved => saved.stage === 'partition-plan' && saved.resultRef?.sha256 === originalPlanRef)
+  const composition = elaborationComposedBinding(store, parent, origin, approved, composed, checkpoints)
+  if (!basis?.readSetDigest || !basis.baselineSelectionRef || !wrapper || !composition || originalPlan?.readSetDigest !== basis.readSetDigest
+    || wrapper.readSetDigest !== basis.readSetDigest || wrapper.baselineSelectionRef?.sha256 !== basis.baselineSelectionRef.sha256
+    || originalPlan.baselineSelectionRef?.sha256 !== basis.baselineSelectionRef.sha256) return null
+  const before = JSON.parse(readEvidence(commonDir, basis.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection
+  const initial = { ...parent, scope: policy.executionScope, readSetDigest: basis.readSetDigest }
+  const p1 = parent.contractScopeExpansions?.find(expansion => expansion.evidenceRef.sha256 === resultRef.sha256)
+  if (!p1 || !crossFreezeApprovedScopeExpansion(store, parent, initial, previous, before)) return null
+  return { parent, origin, plan, approved, resultRef, analysis, basis, before, initialScope: initial.scope }
+}
+
 function* crossFreezeRetryOwners(store: SyncStore, operation: SyncOperation, scopeBasis?: 'approved-expansion'): Generator<SyncOperation> {
   yield operation
   if (!operation.retryOf) return
@@ -2989,12 +3022,15 @@ function* approvedBehaviorPartitionAuthentication(store: SyncStore, operation: S
   const inline = options?.inlineV1Repair === true
   if (inline && p0.operationId !== operation.id) return reject('原inline P0 whole生产者必须属于同operation')
   if (p0.number > attempt.number || p0.composedInput?.contentDigest !== whole.composedDigest) return reject('原P0实际attempt不是同组合输入的更早来源')
-  const inherited = stage<{ fromOperationId?: string; fromAttemptId: string; analysisRef: BlobRef }>(store, operation, p0, 'analysis-provenance', 'evidence', readIndex(p0))
+  const inherited = stage<{ fromOperationId?: string; fromAttemptId: string; analysisRef: BlobRef; sealedWriterRetry?: true }>(store, operation, p0, 'analysis-provenance', 'evidence', readIndex(p0))
   if (inline && inherited && ((inherited.fromOperationId ?? operation.id) !== operation.id || store.readAttempt(inherited.fromAttemptId).operationId !== operation.id))
     return reject('原inline P0 whole provenance必须属于同operation')
   if (inherited?.fromOperationId && inherited.fromOperationId !== operation.id) {
-    const parent = reviewHandoffParent(store, operation), previous = store.readAttempt(inherited.fromAttemptId)
+    const previous = store.readAttempt(inherited.fromAttemptId)
+    const sealed = inherited.sealedWriterRetry && p0.composedInput && sealedWriterRetrySource(store, operation, previous, p0.composedInput, readIndex(previous))
+    const parent = inherited.sealedWriterRetry ? sealed ? sealed.parent : null : reviewHandoffParent(store, operation)
     if (parent?.id !== inherited.fromOperationId || previous.operationId !== parent.id || inherited.analysisRef.sha256 !== evidence.ref.sha256
+      || inherited.sealedWriterRetry && (!sealed || canonical(sealed.plan) !== canonical(plan) || sealed.basis.resultRef.sha256 !== evidence.ref.sha256)
       || !['failed', 'superseded', 'settled'].includes(previous.status) || previous.composedInput?.contentDigest !== whole.composedDigest) return reject('原P0全图引用缺少精确直接父候选来源')
     return yield* approvedBehaviorPartitionAuthentication(store, parent, previous, plan, evidence, owners, { ...options, readIndex })
   }
@@ -3980,6 +4016,39 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       }
       if (locationFailureAttempt && reviewContinuation?.attempt.id !== locationFailureAttempt) fail('review_source_binding', '原独审引用错误缺少相同候选与真实已结算审查原件')
       if (handoffParent && !reviewContinuation && !store.listAttempts(operation.id).some(prior => stage<SavedGeneration>(store, operation, prior, 'generation')?.candidate)) fail('review_handoff_binding', '显式交接未认证原候选的可续审分区，不能重做P0/P1')
+      let sealedWriterRetry: ReturnType<typeof sealedWriterRetrySource> = null
+      const sealedWriterLocals = new Map<string, SavedElaboration>()
+      if (!reviewContinuation && !readonlyOwnerRepair && !refinement && readonlyBase && readonlyBase.operationId === operation.retryOf
+        && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_') || dispatch.purpose.startsWith('elaboration_'))) {
+        const origin = store.readAttempt(readonlyBase.attemptId), parent = store.readOperation(origin.operationId)
+        sealedWriterRetry = sealedWriterRetrySource(store, operation, origin, view.composed, historyCheckpoints(parent, origin))
+        if (sealedWriterRetry) {
+          const { plan, analysis, basis, before, initialScope } = sealedWriterRetry
+          const originalView = await readInput(operation.input, options.plan, parent.previousBaselinePair, parent.requestBlob, before, initialScope.paths)
+          if (originalView.readSetDigest !== basis.readSetDigest || !composedBeforeNullExpansionMatches(originalView.composed, view.composed, before.digest)
+            || analysis.partitionCoverage?.planDigest !== plan.digest || canonical(analysis.partitionEvidence?.map(owner => owner.partitionId)) !== canonical(plan.partitions.map(owner => owner.id)))
+            fail('sealed_writer_retry_binding', '原P0/P1没有精确的冻结组合、读集或分区覆盖')
+          const owners = analysis.partitionEvidence!.map(owner => ({ ...owner, wholeAnalysisRef: basis.resultRef }))
+          const proof = approvedBehaviorPartitionAuthentication(store, parent, origin, plan, { ref: basis.resultRef, analysis }, owners)
+          for (let step = proof.next(); ; step = proof.next()) {
+            if (step.done) {
+              if (!step.value) fail('sealed_writer_retry_binding', '原P0缺少各owner的实际Native分析和独审')
+              break
+            }
+            await renewReadonlyRecovery()
+          }
+          const history = readonlyElaborationHistory(store, parent, prior => historyCheckpoints(parent, prior))
+          for (const member of sealedWriterRetry.approved.partitionEvidence ?? []) {
+            await renewReadonlyRecovery()
+            const key = `partition:${member.partitionId}:elaboration`
+            const source = reviewedReadonlyLocalSource(store, parent, origin, key, member.resultRef, sealedWriterRetry.resultRef, 0, history)
+            if (source.result.partitionBinding?.planDigest !== plan.digest || source.result.partitionBinding.partitionId !== member.partitionId
+              || !authenticatedApprovedElaboration(store, source.owner, source.approvalAttempt, source.result, { allowDeferredImplementation: true }))
+              fail('sealed_writer_retry_binding', '原已审P1缺少该owner的Native生成和独审', [member.resultRef])
+            sealedWriterLocals.set(key, source.result)
+          }
+        }
+      }
       const runner = options.runner ? injectedRunner(store, fence, options.runner) : createAttemptRunner(store, fence, { retireSettledWorktrees: true, ...options.nativeExecution })
       if (options.plan.version === 'sync-coordinator-v2' && options.plan.agentWorkflow === 'native-worktree-v1'
           && isCommittedApprovalOrigin(operation.origin) && !operation.retryOf && !operation.requestBlob && operation.input.captureKind === 'commit'
@@ -4004,6 +4073,16 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         return readonlySourceHistory
       }
       const readonlyAccepted = (key: string, binding: NonNullable<ElaborationResult['partitionBinding']>, inputDigest: string): SavedElaboration | null => {
+        if (sealedWriterRetry) {
+          const { parent, origin, approved, resultRef } = sealedWriterRetry
+          const member = approved.partitionEvidence?.find(item => item.partitionId === binding.partitionId)
+          const local = sealedWriterLocals.get(key)
+          if (!member || !local || canonical(local.partitionBinding) !== canonical(binding) || (local.readonlySpecRepair?.baseInputDigest ?? local.inputDigest) !== inputDigest)
+            fail('sealed_writer_retry_binding', '当前P1 owner与原全树封口的完整局部输入不同', [resultRef])
+          saveStage(store, fence!, `${key}:provenance`, { fromOperationId: parent.id, fromAttemptId: origin.id, resultRef: member.resultRef })
+          partitionCheckpoints.save(key, local)
+          return local
+        }
         const base = reviewContinuation?.elaboration ?? readonlyBase
         if (!base || readonlyActiveOwners.some(owner => owner.key === key)) return null
         if (base.operationId !== operation.id && reviewContinuation?.operation.id !== base.operationId) return null
@@ -5552,6 +5631,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           return { prior, priorInput, wholeFileSourcePaths, repair: { ...(kind ? { kind, reviewEvidence: readonlyOwnerRepair!.reviewEvidence } : findings.every(issue => issue.citation) ? { applicability: round.candidate!.applicability } : {}), ...(renderBase ? { renderBase } : {}), baseInputDigest: inputDigest, candidateDigest: readonlyOwnerRepair!.candidateDigest, generationRef: readonlyOwnerRepair!.generationRef, acceptedRef: owner.resultRef, changes: prior.changes, output: round.output, review: round.review, findings } }
         },
         loadPartitionSealRepair: async (key, binding, inputDigest, input) => {
+          if (sealedWriterRetry) return null
           const source = await loadSealRepairSource()
           assertMaterialFence()
           const local = source?.locals.get(binding.partitionId), findings = source?.owners.get(binding.partitionId)
@@ -5637,6 +5717,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (options.plan.version === 'sync-coordinator-v2') {
         const plan = options.plan
         partitions = partitionCheckpoints.load<SyncPartitionPlan>('partition-plan')
+        if (sealedWriterRetry) {
+          if (partitions && canonical(partitions) !== canonical(sealedWriterRetry.plan)) fail('sealed_writer_retry_binding', '正式重试的P1计划与原封口计划不同')
+          if (!partitions) { partitions = sealedWriterRetry.plan; partitionCheckpoints.save('partition-plan', partitions) }
+        }
         if (reviewContinuation && !partitions) {
           partitions = reviewContinuation.plan
           partitionCheckpoints.save('partition-plan', partitions)
@@ -5751,6 +5835,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         let approved = stage<CodeBehaviorAnalysis>(store, operation, attempt, 'analysis')
         if (approved && challenged(approved)) approved = null
         if (approved) requireChallengedWholeApproval(store, operation, attempt, approved, p0ReviewChallenges)
+        if (sealedWriterRetry) {
+          const { parent, origin, analysis, basis } = sealedWriterRetry
+          if (challenged(analysis) || approved && canonical(approved) !== canonical(analysis)) fail('sealed_writer_retry_binding', '原冻结P0不满足本次正式复审或已有分析原件')
+          if (!approved) {
+            approved = analysis
+            saveStage(store, fence, 'analysis-provenance', { fromOperationId: parent.id, fromAttemptId: origin.id, analysisRef: basis.resultRef, baselineSelectionRef: basis.baselineSelectionRef, sealedWriterRetry: true })
+            saveStage(store, fence, 'analysis', approved, basis)
+          }
+        }
         if (!approved && reviewContinuation && reviewContinuation.operation.id !== operation.id) {
           const parent = reviewContinuation.operation, prior = reviewContinuation.attempt
           const original = stage<CodeBehaviorAnalysis>(store, parent, prior, 'analysis', 'evidence')
@@ -6035,6 +6128,11 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           continue
         }
         const { contracts: _contracts, graph: _graph, coverage: _coverage, ...compact } = result
+        if (sealedWriterRetry) {
+          const { parent, origin, approved, resultRef } = sealedWriterRetry
+          if (canonical(compact) !== canonical(approved)) fail('sealed_writer_retry_binding', '当前P1重新封口与原已审全图不同', [resultRef])
+          saveStage(store, fence, 'elaboration-provenance', { operationId: operation.id, inputId: operation.input.id, policyDigest: operation.policyDigest, fromOperationId: parent.id, fromAttemptId: origin.id, evidenceRef: resultRef, candidateDigest: approved.candidateDigest })
+        }
         elaboration = compact; saveStage(store, fence, 'elaboration', compact, !operation.baselineSelection ? { readSetDigest: operation.readSetDigest } : undefined, { composedTree: view.composed.tree, composedContentDigest: view.composed.contentDigest })
       }
       if (!elaboration.structurePassed || !elaboration.reviewPassed) {

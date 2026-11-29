@@ -11261,9 +11261,10 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
+for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
   const closedRejection = mode === 'closed-rejection', routeChanged = mode.startsWith('route-'), foreignDraft = mode === 'route-foreign'
   const mismatchedFrozenInput = mode === 'route-frozen-input'
+  const p2AuthorRetry = mode === 'p2-author-formal-retry'
   const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
     .replace(routeChanged ? `code:\n  - ${importSource}#ExportService\n` : /$^/, '')
@@ -11293,17 +11294,25 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
   const load = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString()) as ElaborationResult
   let failedSeal: ElaborationResult | undefined, sealRef: BlobRef | undefined, affectedDraft: ElaborationDraft | undefined, initialReviewer: string | undefined
   let legacyDraft: ElaborationDraft | undefined
-  if (routeChanged) f.options.nativeExecution = { runtime: {
+  let active = f.operation, retried = false, firstWriterPath: string | undefined
+  if (routeChanged || p2AuthorRetry) f.options.nativeExecution = { runtime: {
     readRecord: id => records.get(id) ?? null,
     run: async () => assert.fail('夹具禁止真实 Native 派发'),
     cancel: async () => assert.fail('夹具禁止真实 Native 停止'),
   } }
   f.options.runner = async request => {
-    if (!request.purpose.startsWith('elaboration_') && !request.purpose.startsWith('code_behavior_')) throw Object.assign(new Error('fixture在严格P1封口后停止'), { code: 'unsupported' })
-    const operation = f.store.readOperation(f.operation.id), attempt = f.store.readAttempt(operation.currentAttemptId!)
+    const p2 = !request.purpose.startsWith('elaboration_') && !request.purpose.startsWith('code_behavior_')
+    if (p2 && !p2AuthorRetry) throw Object.assign(new Error('fixture在严格P1封口后停止'), { code: 'unsupported' })
+    const operation = f.store.readOperation(active.id), attempt = f.store.readAttempt(operation.currentAttemptId!)
+    if (retried) calls.push({ attempt: attempt.number, owner: 'retry', purpose: request.purpose })
     const writing = request.worktree!.mode === 'edit'
     let output: unknown
-    if (request.purpose.startsWith('code_behavior_')) {
+    if (p2) {
+      const task = nativeTask(request, commonDir)
+      if (request.purpose === 'implementation_plan') output = { version: 'sync-implementation-plan-v1', paths: [(task.approvedSpecs as string[]).includes(importPath) ? importSource : 'src/export.js'] }
+      else if (request.purpose === 'code_generate') output = { summary: '已从真实工作树提交本区实现' }
+      else assert.fail('越权构建不得到达独审')
+    } else if (request.purpose.startsWith('code_behavior_')) {
       const { task, pendingAnalysis } = readCodeBehaviorContext(request, commonDir), paths = task.requiredChangedPaths as string[]
       output = pendingAnalysis ? { inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept', checkedPaths: paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id), findings: [] }
         : { changes: paths.map(path => ({ kind: 'allowed_change', paths: [path], affectedIds: [], ruleIds: [], originalIntent: '保留独立模块原意', previousBehavior: '已冻结原实现', sourceBehavior: '模块行为不变', deliveryBehavior: '保留现有业务', evidence: path, counterexample: '不能弱化原验收' })), facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
@@ -11334,9 +11343,20 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
         : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
     }
     const workspace = join(f.parent, `seal-deferred-${++nativeSequence}`)
-    if (!writing) f.git('worktree', 'add', '--detach', workspace, request.worktree!.baseCommit)
-    const worktree = writing ? committedDraftFixture(f, request, output, workspace) : nativeWorktreeResult(workspace, request.worktree!)
-    const receipt = writing ? { summary: '已正常提交真实 Git 草稿' } : output
+    if (!writing || p2) f.git('worktree', 'add', '--detach', workspace, request.worktree!.baseCommit)
+    if (p2 && writing) {
+      const ownPaths = (nativeTask(request, commonDir).allowedScope as SyncOperation['scope']).paths
+      const ownSource = ownPaths.find(path => [importSource, 'src/export.js'].includes(path))!
+      assert.ok(ownSource)
+      const path = firstWriterPath ?? ownSource
+      if (firstWriterPath) assert.equal(ownPaths.includes(path), false)
+      firstWriterPath ??= ownSource
+      writeFileSync(join(workspace, path), readFileSync(join(workspace, path), 'utf8') + '\n// actual writer changes\n')
+      execFileSync('/usr/bin/git', ['-C', workspace, 'add', '--', path], { stdio: 'pipe' })
+      execFileSync('/usr/bin/git', ['-C', workspace, 'commit', '-m', 'controlled writer change'], { stdio: 'pipe' })
+    }
+    const worktree = writing && !p2 ? committedDraftFixture(f, request, output, workspace) : nativeWorktreeResult(workspace, request.worktree!)
+    const receipt = writing && !p2 ? { summary: '已正常提交真实 Git 草稿' } : output
     const fence = { operationId: operation.id, attemptId: attempt.id, generation: attempt.generation, leaseToken: attempt.leaseToken, sourceFingerprint: operation.input.source.physicalFingerprint }
     return createAttemptRunner(f.store, fence, { pollMs: 2, runtime: {
       readRecord: id => records.get(id) ?? null, cancel: async () => { throw new Error('fixture不得控制真实进程') },
@@ -11449,11 +11469,40 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
   assert.equal(hasApprovedElaborationReview(prior), true)
   const retry = closedRejection || routeChanged ? 3 : 2
   assert.deepEqual(calls.filter(call => call.attempt >= (routeChanged ? 3 : 2)), [{ attempt: retry, owner: 'import-contract', purpose: 'elaboration_generate' }, { attempt: retry, owner: 'import-contract', purpose: 'elaboration_review' }], JSON.stringify(resumed.failure))
-  assert.equal(result.failure?.message, 'fixture在严格P1封口后停止', JSON.stringify(result.failure))
+  if (p2AuthorRetry) assert.equal(result.failure?.code, 'partition_binding', JSON.stringify(result.failure))
+  else assert.equal(result.failure?.message, 'fixture在严格P1封口后停止', JSON.stringify(result.failure))
   const final = load(stageRef(resumed, 'elaboration'))
   assert.equal(final.partitionSeal?.passed, true)
   assert.deepEqual(final.partitionEvidence!.find(item => item.partitionId === sibling.partitionId)!.resultRef, sibling.resultRef)
   assert.notDeepEqual(final.partitionEvidence!.find(item => item.partitionId === affected.partitionId)!.resultRef, affected.resultRef)
+  if (p2AuthorRetry) {
+    const old = result.operation
+    const keys = (attempt: SyncAttempt) => attempt.checkpointRefs.map(ref => JSON.parse(readEvidence(commonDir, ref).toString()).stage as string)
+    assert.equal(f.store.readRetryEligibility(old.id).eligible, true)
+    assert.equal(keys(resumed).includes('generation'), false)
+    assert.equal(keys(resumed).filter(key => key.endsWith(':generation')).length, 1)
+    assert.ok(resumed.dispatchPlans.every(dispatch => f.store.findResource(resumed.id, dispatch.key)?.phase === 'removed'))
+    assert.notEqual(old.readSetDigest, JSON.parse(readEvidence(commonDir, stageRef(resumed, 'analysis')).toString()).readSetDigest)
+    const oldResources = f.store.listResources(resumed.id)
+    f.closeForRestart()
+    const protocol = openProtocol(join(f.parent, 'sync.sqlite'))
+    t.after(() => protocol.close())
+    f.store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) }); f.useStore(f.store)
+    active = f.store.admitAndEnqueue(await prepareSyncAdmission(f.input, f.plan, { ingressKey: 'retry-after-rejected-writer', rootCauseId: 'retry-after-rejected-writer', retryOf: old.id, model: old.model, origin: old.origin, budget: old.budget, managedRoot: f.managedRoot, baselineSelection: f.store.readBusinessBaselineSelection(old.id), executionScope: old.scope, impactDigest: old.impactDigest }))
+    active = f.store.ackDispatch(f.input.source.repositoryId, active.dispatchMessageId); f.useOperation(active)
+    retried = true; firstWriterPath = undefined
+    const resumedResult = await runSyncOperation(f.store, active.id, f.options)
+    const retriedCalls = calls.filter(call => call.owner === 'retry').map(call => call.purpose)
+    const current = f.store.readAttempt(resumedResult.operation.currentAttemptId!)
+    t.diagnostic(JSON.stringify({ retriedCalls, failure: resumedResult.failure, stages: keys(current) }))
+    assert.deepEqual(retriedCalls.filter(purpose => purpose.startsWith('elaboration_') || purpose.startsWith('code_behavior_')), [])
+    assert.ok(keys(current).includes('elaboration'), JSON.stringify(resumedResult.failure))
+    assert.deepEqual(stageRef(current, 'analysis'), stageRef(resumed, 'analysis'))
+    assert.deepEqual(stageRef(current, 'elaboration'), stageRef(resumed, 'elaboration'))
+    assert.equal(resumedResult.failure?.code, 'partition_binding')
+    assert.deepEqual(f.store.readAttempt(resumed.id), resumed)
+    assert.deepEqual(f.store.listResources(resumed.id), oldResources)
+  }
   if (routeChanged) {
     const stage = `partition:${affected.partitionId}:elaboration:seal-routed-draft-provenance`
     if (foreignDraft) assert.equal(resumed.checkpointRefs.some(ref => JSON.parse(readEvidence(commonDir, ref).toString()).stage === stage), false)
