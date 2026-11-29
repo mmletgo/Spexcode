@@ -45,11 +45,12 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryBeforeImpact: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', challengeApproval: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, hideCurrentReview: true },
 ] as const
 
 for (const scenario of scenarios) test(
   '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
-    : 'hideCurrentReview' in scenario ? 'whole 冷恢复缺少当前独审原件'
+    : 'hideCurrentReview' in scenario ? ('unchangedTree' in scenario ? 'whole 冷恢复缺少承接的原独审' : 'whole 冷恢复缺少当前独审原件')
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
@@ -372,6 +373,10 @@ for (const scenario of scenarios) test(
     assert.deepEqual(currentAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)), [])
     assert.equal(currentStages.has(impactKey), false)
     assert.deepEqual(accepted.analysis.traces, original.traces)
+    assert.equal(accepted.analysis.inheritedReview, true)
+    assert.equal(accepted.analysis.crossFreezeAuthor?.version, 'code-behavior-identical-author-v1')
+    assert.deepEqual(accepted.analysis.crossFreezeAuthor?.oldResultRef, oldStages.get(analysisKey)!.resultRef)
+    assert.deepEqual(currentCalls, [])
   } else if (canonicalCheckout) {
     const reusedCalls = currentCalls.filter(call => call.owner === unaffected)
     assert.deepEqual(reusedCalls.map(call => call.purpose), [
@@ -398,7 +403,8 @@ for (const scenario of scenarios) test(
     assert.equal(newImpact.binding.current.operationId, active.id)
     assert.equal(reused.crossFreezeAuthor?.oldAttemptId, oldAttempt.id)
     assert.equal(reused.crossFreezeAuthor?.oldInputDigest, original.inputDigest)
-    assert.deepEqual(reused.crossFreezeAuthor?.impactReviewRef, impactStage.resultRef)
+    assert.ok(reused.crossFreezeAuthor?.version === 'code-behavior-cross-freeze-author-v1')
+    assert.deepEqual(reused.crossFreezeAuthor.impactReviewRef, impactStage.resultRef)
     assert.deepEqual(impactWrites.filter(stage => stage === impactKey), [impactKey], '冷重启必须直接读取已认证的影响复核')
     assert.equal(impactStage.readSetDigest, second.operation.readSetDigest)
     assert.equal(newImpact.verdict, 'reuse')
@@ -442,26 +448,27 @@ for (const scenario of scenarios) test(
     assert.equal(local.reviewPassed, true)
     assert.notEqual(local.traces[0].sessionId, original.traces[0].sessionId)
   }
-  assert.equal(read<CodeBehaviorAnalysis>(currentStages.get('partition:' + affected + ':analysis')!.resultRef).crossFreezeAuthor, undefined)
+  if (!unchangedTree) assert.equal(read<CodeBehaviorAnalysis>(currentStages.get('partition:' + affected + ':analysis')!.resultRef).crossFreezeAuthor, undefined)
   if (hideCurrentReview) {
     const whole = currentStages.get('analysis')!
     const local = read<CodeBehaviorAnalysis>(currentStages.get('partition:' + unaffected + ':analysis')!.resultRef)
-    const currentReview = currentAttempt.dispatchPlans.find(dispatch => dispatch.purpose === 'code_behavior_review' && dispatch.session?.sessionId === local.traces[1].sessionId)
+    const reviewAttempt = unchangedTree ? oldAttempt : currentAttempt
+    const currentReview = reviewAttempt.dispatchPlans.find(dispatch => dispatch.purpose === 'code_behavior_review' && dispatch.session?.sessionId === local.traces[1].sessionId)
     assert.ok(currentReview)
-    const resource = store.findResource(currentAttempt.id, currentReview.key)
+    const resource = store.findResource(reviewAttempt.id, currentReview.key)
     assert.equal(resource?.phase, 'removed')
     reopen()
     const findResource = store.findResource.bind(store)
     const reserveDispatch = store.reserveDispatch.bind(store)
     const attempted: string[] = []
-    store.findResource = (attemptId, key) => attemptId === currentAttempt.id && key === currentReview.key ? null : findResource(attemptId, key)
+    store.findResource = (attemptId, key) => attemptId === reviewAttempt.id && key === currentReview.key ? null : findResource(attemptId, key)
     store.reserveDispatch = (_fence, dispatch) => {
       attempted.push(dispatch.purpose)
       throw new SyncStoreError('SYNC_FENCE_EXPIRED', '测试在试图新增 Native 派发处停止')
     }
     try {
       const cold = await runSyncOperation(store, active.id, options)
-      assert.deepEqual(attempted, [], '当前独审原件缺席时，冷恢复不能进入 P1 或重派 P0')
+      assert.deepEqual(attempted, [], '独审原件缺席时，冷恢复不能进入 P1 或重派 P0')
       assert.equal(cold.failure?.code, 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
       assert.equal(cold.operation.callsUsed, second.operation.callsUsed)
       const recovered = store.readAttempt(currentAttempt.id)
@@ -472,7 +479,7 @@ for (const scenario of scenarios) test(
       store.findResource = findResource
       store.reserveDispatch = reserveDispatch
     }
-    assert.deepEqual(store.findResource(currentAttempt.id, currentReview.key), resource)
+    assert.deepEqual(store.findResource(reviewAttempt.id, currentReview.key), resource)
   }
   if (challengeApproval) {
     const paused = second.operation

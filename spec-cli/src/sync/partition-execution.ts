@@ -385,7 +385,7 @@ export async function analyzeSyncPartitions(input: CodeBehaviorInput, plan: Sync
   independentTraces(analyses.flatMap(analysis => analysis.traces))
   const first = analyses[0]
   if (!first) reject('分区计划为空')
-  const { reviewDiagnosticRef: _localDiagnostic, crossFreezeAuthor: _localAuthor, ...wholeBasis } = first
+  const { reviewDiagnosticRef: _localDiagnostic, crossFreezeAuthor: _localAuthor, inheritedReview: _localReview, ...wholeBasis } = first
   const merged: CodeBehaviorAnalysis = { ...wholeBasis,
     inputDigest: contentHash(JSON.stringify({ partitionPlanDigest: plan.digest, inputs: analyses.map(item => item.inputDigest) })),
     authorChanges: distinct(analyses.flatMap(item => item.authorChanges ?? []), item => item.path, 'author'),
@@ -499,7 +499,7 @@ export function analysisOnlyPartitionEvidence(commonDir: string, plan: SyncParti
       || local.baselineSelectionDigest !== analysis.baselineSelectionDigest || local.policyDigest !== analysis.policyDigest || local.readSetDigest !== analysis.readSetDigest || local.composedDigest !== analysis.composedDigest
       || local.traces.length !== 2 || local.traces[0].purpose !== 'code_behavior_analyze' || local.traces[1].purpose !== 'code_behavior_review'
       || local.traces.some((trace, index) => !trace.sessionId || !trace.threadId || !trace.turnId || !trace.resultDigest
-        || trace.inputDigest !== (index === 0 && local.crossFreezeAuthor ? local.crossFreezeAuthor.oldInputDigest : local.inputDigest))
+        || trace.inputDigest !== (local.crossFreezeAuthor && (index === 0 || local.inheritedReview) ? local.crossFreezeAuthor.oldInputDigest : local.inputDigest))
       || owner.changedPaths.length !== partition.changedPaths.length || JSON.stringify(unique(owner.changedPaths)) !== JSON.stringify(unique(partition.changedPaths))
       || owner.changedPaths.some(path => !coverage.changedPaths.includes(path))
       || JSON.stringify(unique(local.changes.flatMap(change => change.paths))) !== JSON.stringify(unique(partition.changedPaths))
