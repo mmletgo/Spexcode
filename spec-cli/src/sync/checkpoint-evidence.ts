@@ -57,6 +57,14 @@ export function settledApprovalSource(store: SyncStore, source: SyncOperation): 
   return store.isSupersededOperationSettled(source.id)
 }
 
+export function settledPartitionWriterFailure(store: SyncStore, source: SyncOperation, attempt: SyncAttempt): boolean {
+  if (attempt.operationId !== source.id || attempt.failure?.code !== 'partition_binding' || attempt.candidate || attempt.verification
+    || !attempt.dispatchPlans.some(dispatch => dispatch.purpose === 'code_generate')) return false
+  if (attempt.status !== 'failed' && !(attempt.status === 'superseded' && source.phase === 'superseded' && source.currentAttemptId === attempt.id
+    && !source.delivery && !store.hasVerificationOrJournal(source.id))) return false
+  return settledApprovalSource(store, source)
+}
+
 /** 显式候选交接仅承接已结算的直接父操作及其原冻结授权。 */
 export function findReviewHandoffParent(store: SyncStore, operation: SyncOperation): SyncOperation | null {
   if (!operation.inheritRetryBudget) return null
@@ -453,8 +461,7 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
         if (sealed.fromOperationId !== previousOwner.id || sealed.fromAttemptId !== previous.id || sealed.analysisRef?.sha256 !== saved.partitionBinding?.analysisRef?.sha256
           || !sealed.analysisRef || !stageResult(owner, source, 'analysis', sealed.analysisRef.sha256, null)
           || previous.operationId !== origin.operationId || origin.number >= previous.number || !['failed', 'superseded', 'settled'].includes(origin.status)
-          || previous.status !== 'failed' || previous.failure?.code !== 'partition_binding' || previous.candidate || !previous.dispatchPlans.some(dispatch => dispatch.purpose === 'code_generate')
-          || !settledApprovalSource(store, previousOwner) || syncModel(owner) !== syncModel(previousOwner)
+          || !settledPartitionWriterFailure(store, previousOwner, previous) || syncModel(owner) !== syncModel(previousOwner)
           || !isDeepStrictEqual(store.readBusinessBaselineSelection(owner.id), store.readBusinessBaselineSelection(previousOwner.id)) || !hasApprovedElaborationReview(saved))
           fail('跨重试raw诊断缺少有效的原已审封口来源')
         const originalBasis = sealedDiagnosticBasis(previousOwner, previous, key, saved, digest)

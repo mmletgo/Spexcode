@@ -34,6 +34,8 @@ receipt 使用真实最终 InputSnapshot，要求 tree/manifest 完全等于冻�
 
 已结算的完整 receipt 可由 [[sync-source-adoption]] 在当前授权及干净原树上明确采纳；该入口沿用此处原实际 commit/plan/验证证明，不能借采纳重新生成或补造结算证据。
 
+首次可信 hook 预检失败可以保留私有准备所有权。另一个正式重试的重新认证由 [[sync-coordinator]] 处理，必须得到新的当前验证引用和交付写权，沿既有严格 hook、全量 Git 树、journal 和 receipt 结算。原私有准备与失败原件继续归原尝试。
+
 候选 tree 与既有 parent tree 完全相同则登记明确 unchanged intent，复用实际 parent commit，不制造空提交；验证与receipt仍不可省略。publish 的 prepared 已成功后 Git 后续 AUTO_MERGE 清理可返回非零，即使退出128也必须先核实际结果；只有 tree、单parent、分支及 effectKey 都匹配才补结算。
 
 新建 apply journal 前，若冻结候选 tree 等于实际绑定 parent tree，必须先确认私有工作树 HEAD、工作文件 tree 和 index tree 都等于冻结 parent，再通过私有根的已绑定 compiled runtime 执行完整 `spec lint --pending <parent>`；命令启动错误或非零结果均 fail-closed，且不创建 journal 或 receipt。每次 no-op lint 都以 typed checkpoint 保存 parent/tree、退出码、signal、原始 stdout/stderr 与启动错误。已有 journal 的恢复沿原结算流程；非同树候选仍由真实 strict publish hook 完成提交前完整检查。
