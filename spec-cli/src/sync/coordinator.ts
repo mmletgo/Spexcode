@@ -2213,7 +2213,7 @@ function readLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation)
   const selected = lockCrossFreezeSource(store, operation, {
     load: () => operation.crossFreezeBinding!.ref,
     save: () => fail('cross_freeze_binding', '冷验不得重新选择跨冻结来源'),
-  })
+  }, { allowEquivalenceOnly: true })
   if (!selected.source || !selected.binding || !selected.bindingRef
     || operation.crossFreezeBinding.provenanceRef?.sha256 !== selected.binding.provenanceRef.sha256) return null
   return selected
@@ -2252,7 +2252,7 @@ function pendingCrossFreezeImpactSource(store: SyncStore, operation: SyncOperati
       const retry = partitionStage<CrossFreezeImpactRetry>(store, owner, prior, `${key}:cross-freeze-impact-retry`)?.result
       if (retry?.version !== 'cross-freeze-impact-retry-v1' || retry.currentInputDigest !== inputDigest) continue
       const locked = findLockedCrossFreezeSource(store, owner, retry.sourceRef)
-      if (!locked) fail('cross_freeze_native_binding', '跨冻结影响续审缺少原正式来源绑定')
+      if (!locked?.selected.source.legacyImpactEligible) fail('cross_freeze_native_binding', '跨冻结影响续审缺少原正式来源绑定')
       return locked
     }
   }
@@ -2397,6 +2397,7 @@ function authenticateCrossFreezeP0Author(
     return local.inheritedReview ? canonical(reviewer) === canonical(author.reviewTrace)
       : reviewer.sessionId !== author.reviewTrace.sessionId && reviewer.threadId !== author.reviewTrace.threadId && reviewer.turnId !== author.reviewTrace.turnId
   }
+  if (!locked.selected.source.legacyImpactEligible) return false
   for (const { owner: source, prior } of crossFreezeImpactHistory(store, operation, owner, locked.owner)) {
     const impact = readCrossFreezeP0Impact(store, source, prior, key, local.inputDigest, locked.selected, author)
     if (impact?.resultRef.sha256 !== marker.impactReviewRef.sha256 || canonical(impact.proof) !== canonical(marker)) continue
@@ -2584,6 +2585,7 @@ function authenticateCrossFreezeP1Generation(
       && original.approval!.reviewDigest === elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, operation.input, result.partitionBinding!, localP0, author.draft)
       ? author.generation : null
   }
+  if (!locked.selected.source.legacyImpactEligible) return null
   const key = `partition:${marker.oldPartitionId}:elaboration`
   for (const { owner: source, prior } of crossFreezeImpactHistory(store, operation, owner, locked.owner)) {
     const review = readCrossFreezeP1Impact(store, source, prior, key, result.inputDigest, locked.selected, author)
@@ -3593,7 +3595,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const binding = lockCrossFreezeSource(store, operation, {
           load: () => store.readOperation(operation.id).crossFreezeBinding?.ref ?? null,
           save: ref => store.lockCrossFreezeBinding(fence!, ref),
-        })
+        }, { allowEquivalenceOnly: true })
         if (!binding.binding) fail('cross_freeze_binding', `无法固定跨冻结来源（${binding.reason}）`)
         operation = store.readOperation(operation.id)
       }
@@ -4677,7 +4679,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP0Author(operation, current, author, partition.id, selected.bindingRef, binding.identicalInputs)
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
         }
-        if (author.analysis.inheritedReview) return null
+        if (!selected.source.legacyImpactEligible || author.analysis.inheritedReview) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
           crossFreezeP0ImpactInput(owner, prior.id, selected.source, partition.id, author,
@@ -4735,7 +4737,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest())
           if (identical) return identical
         }
-        if (input.phase) return null
+        if (!selected.source.legacyImpactEligible || input.phase) return null
         const commonDir = operation.input.source.commonDir, { tree } = input.worktree
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>

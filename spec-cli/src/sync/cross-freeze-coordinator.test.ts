@@ -46,12 +46,14 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', challengeApproval: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, hideCurrentReview: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true },
 ] as const
 
 for (const scenario of scenarios) test(
   '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
     : 'hideCurrentReview' in scenario ? ('unchangedTree' in scenario ? 'whole 冷恢复缺少承接的原独审' : 'whole 冷恢复缺少当前独审原件')
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
+    : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
   async t => {
@@ -62,6 +64,7 @@ for (const scenario of scenarios) test(
   const retryBeforeImpact = 'retryBeforeImpact' in scenario
   const challengeApproval = 'challengeApproval' in scenario
   const unchangedTree = 'unchangedTree' in scenario
+  const sameCommitPolicy = 'sameCommitPolicy' in scenario
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -110,7 +113,7 @@ for (const scenario of scenarios) test(
     protocol = openProtocol(join(parent, 'sync.sqlite'))
     store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
   }
-  const plan: SyncCoordinatorPlan = {
+  let plan: SyncCoordinatorPlan = {
     version: 'sync-coordinator-v2', direction: 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths: ['src'], readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
     targets: [{ nodeId: 'export-contract', path: exportSpec }, { nodeId: 'import-contract', path: importSpec }],
@@ -271,7 +274,10 @@ for (const scenario of scenarios) test(
     assert.equal(ancestry.fromOperationId, old.id)
     assert.equal(ancestry.fromAttemptId, oldAttempt.id)
   }
-  if (unchangedTree) {
+  if (sameCommitPolicy) {
+    plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy!, maxParallel: 2 } }
+    options.plan = plan
+  } else if (unchangedTree) {
     git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
   } else {
     write(importSource, 'export class ImportService {} // H2 import dependency\n')
@@ -281,9 +287,9 @@ for (const scenario of scenarios) test(
   const currentInput = await captureInputSnapshot(root, { committed: true })
   reopen()
   active = await admit(currentInput, 'new-initial')
-  assert.notEqual(active.input.headCommit, old.input.headCommit)
+  assert.equal(active.input.headCommit === old.input.headCommit, sameCommitPolicy)
   assert.equal(active.input.source.branch, `refs/heads/${checkout}`)
-  assert.equal(active.policyDigest, first.operation.policyDigest)
+  assert.equal(active.policyDigest === first.operation.policyDigest, !sameCommitPolicy)
   assert.equal(active.retryOf, undefined)
   const before = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id) }
   assert.equal(before.operation.phase, 'superseded')
@@ -340,12 +346,18 @@ for (const scenario of scenarios) test(
   const currentAttempt = attempts.at(-1)!, currentStages = stages(currentAttempt)
   const currentCalls = calls.filter(call => [originalCurrent.id, active.id].includes(call.freeze))
   if (unchangedTree) {
-    assert.notEqual(active.input.id, old.input.id)
+    assert.equal(active.input.id === old.input.id, sameCommitPolicy)
     assert.equal(currentInput.immutableTree, oldInput.immutableTree)
     assert.ok(currentAttempt.composedInput && oldAttempt.composedInput)
     assert.equal(currentAttempt.composedInput.tree, oldAttempt.composedInput.tree)
-    assert.deepEqual(active.planBlob, old.planBlob)
-    assert.deepEqual(currentStages.get('partition-plan')?.resultRef, oldStages.get('partition-plan')?.resultRef)
+    if (sameCommitPolicy) {
+      const locked = read<{ equivalenceOnly?: true; oldOperationId: string }>(store.readOperation(active.id).crossFreezeBinding!.ref)
+      assert.equal(locked.equivalenceOnly, true)
+      assert.equal(locked.oldOperationId, old.id)
+    } else {
+      assert.deepEqual(active.planBlob, old.planBlob)
+      assert.deepEqual(currentStages.get('partition-plan')?.resultRef, oldStages.get('partition-plan')?.resultRef)
+    }
 
     const analysisKey = 'partition:' + unaffected + ':analysis'
     const whole = read<CodeBehaviorAnalysis>(currentStages.get('analysis')!.resultRef)
@@ -539,7 +551,7 @@ for (const scenario of scenarios) test(
   }
   assert.equal(git(root, 'rev-parse', 'HEAD'), currentInput.headCommit)
   assert.equal(git(root, 'status', '--porcelain'), '')
-  if (unchangedTree && !hideCurrentReview) {
+  if (unchangedTree && !hideCurrentReview && !sameCommitPolicy) {
     const previous = active
     git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical visible Git tree')
     const finalInput = await captureInputSnapshot(root, { committed: true })

@@ -972,8 +972,9 @@ SPEX_P0_REVIEW_PATHS`
     const { draft, proof, trace } = crossFreezeAuthor
     const comparison = crossFreezeAuthor.approvalComparison
     if (comparison && comparison.authorRules !== await dispatch('code_behavior_analyze', analysisPrompt, analysisSchema, undefined, previousInstructions, true)) reject('原P0作者规则已改变')
-    if (draft.sourceInputId !== proof.oldInputId || draft.sourceInputId === input.snapshot.id || draft.errors.length
-      || trace.purpose !== 'code_behavior_analyze' || trace.inputDigest !== proof.oldInputDigest || trace.inputDigest === inputDigest
+    const sameFreeze = draft.sourceInputId === input.snapshot.id || trace.inputDigest === inputDigest
+    if (draft.sourceInputId !== proof.oldInputId || sameFreeze && proof.version !== 'code-behavior-identical-author-v1' || draft.errors.length
+      || trace.purpose !== 'code_behavior_analyze' || trace.inputDigest !== proof.oldInputDigest
       || !trace.sessionId || !trace.threadId || !trace.turnId) reject('跨冻结分析缺少原Git草稿及真实作者trace')
     const authorBinding = stageDraftBinding('code_behavior_analyze', draft.schemaDigest, proof.oldInputId, proof.oldPartitionId)
     const source = readStageDraft(commonDir, draft, authorBinding)

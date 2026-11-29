@@ -107,7 +107,7 @@ function readCrossFreezeElaborationDraft(input: ElaborationInput, binding: Stage
   const { draft, trace, receipt, proof } = author
   if (!input.worktree || !input.historyInput || input.draftProtocol !== 'elaboration-draft-v1' || !input.partitionBinding
     || proof.oldPartitionId !== input.partitionBinding.partitionId
-    || input.historyInput.id === proof.oldInputId || draft.sourceInputId !== proof.oldInputId
+    || input.historyInput.id === proof.oldInputId && proof.version !== 'elaboration-identical-author-v1' || draft.sourceInputId !== proof.oldInputId
     || trace.purpose !== 'elaboration_generate' || trace.inputDigest !== proof.oldAuthorRequestDigest
     || !trace.sessionId || !trace.threadId || !trace.turnId || !author.independentOf.length
     || outputErrors(receipt, DRAFT_RECEIPT_SCHEMA).length || trace.resultDigest !== digest(receipt)) {

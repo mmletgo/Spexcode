@@ -469,7 +469,7 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
         const marker = round.crossFreezeAuthor
         if (round.inheritedReview && marker?.version !== 'elaboration-identical-author-v1') fail('继承P1批准缺少等价作者证明')
         if (marker?.version === 'elaboration-identical-author-v1') {
-          if (marker.oldPartitionId !== saved.partitionBinding?.partitionId || marker.oldInputId === owner.input.id
+          if (marker.oldPartitionId !== saved.partitionBinding?.partitionId || marker.oldOperationId === owner.id
             || !isDeepStrictEqual(round.draft?.sourceInputId, marker.oldInputId) || round.traces[0]?.inputDigest !== marker.oldAuthorRequestDigest) fail('P1等价证明必须绑定精确旧作者和当前owner')
           const verifyRequest = (ref: BlobRef, purpose: string, mode: 'read' | 'edit') => {
             const request = read<ElaborationApprovalRequest>(ref)
