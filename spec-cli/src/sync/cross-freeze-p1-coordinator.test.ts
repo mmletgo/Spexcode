@@ -39,7 +39,7 @@ const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes',
   'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
   'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
-  'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
+  'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only', 'identical-visible-tree-p2-builder-three-freezes',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -47,6 +47,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const identical = mode.startsWith('identical-visible-tree')
   const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
   const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
+  const builderThreeFreezes = mode === 'identical-visible-tree-p2-builder-three-freezes'
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
@@ -329,7 +330,7 @@ contract-schema: sync-v1
       const saved = checkpoint(fence, ref)
       if (failAfterP0 && stage === 'analysis') throw new StructuredSessionError('unsupported', 'fixture stopped after P0 and before P1 dispatch')
       if (stage && stage === interruptAfter) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture exits after saving ' + stage)
-      if (candidateReview && stage === 'generation' && active.id === old.id) throw new StructuredSessionError('unsupported', stopAfterCandidateReview)
+      if (candidateReview && stage === 'generation' && (active.id === old.id || builderThreeFreezes)) throw new StructuredSessionError('unsupported', stopAfterCandidateReview)
       if (!candidateReview && stage === 'elaboration') throw new StructuredSessionError('unsupported', stopBeforeGeneration)
       return saved
     }
@@ -374,7 +375,7 @@ contract-schema: sync-v1
     const previous = read<GenerationResult>(oldStages.get('generation')!), oldEvidence = previous.partitionEvidence!
     assert.ok(previous.reviewPassed && previous.candidateValidated)
     assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, 1, '必须确有依赖边进入独审')
-    interruptAfter = 'generation'
+    if (!builderThreeFreezes) interruptAfter = 'generation'
     const oldEdge = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!
     const edgeRecord = builderReviewOnly ? realpathSync(sessionRecordPath(oldEdge.traces[0].sessionId)) : undefined
     const hiddenEdge = join(parent, 'previous-edge-reviewer.runtime.json')
@@ -387,7 +388,8 @@ contract-schema: sync-v1
     finally { if (edgeRecord) renameSync(hiddenEdge, edgeRecord) }
     const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
     const current = store.listAttempts(active.id)[0], currentStages = stages(current)
-    assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
+    if (builderThreeFreezes) assert.equal(result.failure?.message, stopAfterCandidateReview, JSON.stringify(result.failure))
+    else assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
     const expectedCalls = builderReviewOnly ? ['code_review'] : []
     assert.deepEqual(currentCalls(), expectedCalls, '保留等价实际构建，独审只派缺失分区')
     if (!reuseBuilder) {
@@ -432,6 +434,25 @@ contract-schema: sync-v1
       assert.equal(member.inheritedReview?.fromAttemptId, oldAttempt.id)
       assert.deepEqual(member.traces, original.traces)
       assert.deepEqual(member.review, original.review)
+    }
+    if (builderThreeFreezes) {
+      const middle = active
+      git(root, 'commit', '--allow-empty', '-qm', 'third committed initial with identical Git tree')
+      reopen()
+      active = await admit(await captureInputSnapshot(root, { committed: true }), 'p2-third-initial')
+      const third = await runUntilP1()
+      assert.equal(third.failure?.message, stopAfterCandidateReview, JSON.stringify(third.failure))
+      assert.deepEqual(currentCalls(), [])
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const lastStages = stages(store.listAttempts(active.id)[0]), last = read<GenerationResult>(lastStages.get('generation')!)
+      assert.equal(last.candidate?.tree, previous.candidate?.tree)
+      assert.deepEqual(last.traces, previous.traces)
+      assert.equal(last.inheritedBuilders?.length, 1)
+      const builder = read<GenerationResult>(last.inheritedBuilders![0].resultRef)
+      assert.equal(builder.inheritedBuilder?.fromOperationId, middle.id)
+      assert.deepEqual(builder.inheritedBuilder?.resultRef, carried.inheritedBuilders![0].resultRef)
+      assert.deepEqual(last.partitionEvidence?.map(item => item.inheritedReview?.fromOperationId), oldEvidence.map(() => middle.id))
+      return
     }
     if (builderReviewOnly) {
       interruptAfter = 'export-intent'

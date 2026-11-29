@@ -1162,7 +1162,7 @@ async function inheritedGenerationBuilder(
       || canonical(localPlan(oldPlan)) !== canonical(localPlan(plan))) continue
     const { result } = oldBuilder, trace = result.traces[0]
     if (result.status !== 'prepared' || result.failure || !result.preparedChanges || trace?.purpose !== 'code_generate'
-      || result.traces.length !== 1 || result.inheritedBuilder || aggregate.traces.filter(item => canonical(item) === canonical(trace)).length !== 1) return null
+      || result.traces.length !== 1 || aggregate.traces.filter(item => canonical(item) === canonical(trace)).length !== 1) return null
     const oldReview = restoreGenerationInput(oldReviewInput), { reviewRepair: _reviewRepair, ...builder } = oldReview
     const builderInput = { ...builder, requestKey: `sync:${prior.id}:generation:partition:${partitionId}` }
     if (canonical(oldReview.snapshot) !== canonical(old.input) || canonical(oldReview.composed) !== canonical(prior.composedInput)
@@ -1170,8 +1170,14 @@ async function inheritedGenerationBuilder(
       || !completedCandidateReviewSource(store, old, prior, reviewKey, aggregate.candidate, oldPlan, oldReview, undefined, false, undefined, readRecord)) return null
     let native: ElaborationSessionResult | null = null, original: ElaborationSessionRequest | undefined
     const replay = await runGeneration(builderInput, {
+      ...(result.inheritedBuilder ? { loadBuilder: async (frozen, request) => {
+        if (generationBuilderApprovalDigest(frozen, request) !== projection) return null
+        const inherited = await inheritedGenerationBuilder(store, old, key, oldPlan, frozen, request, result.inheritedBuilder)
+        if (inherited) { native = inherited.native; original = inherited.request }
+        return inherited
+      } } : {}),
       prepareOnly: true, validateCandidate: async () => [], runner: async request => {
-        if (!store.findResource(prior.id, request.requestKey)
+        if (result.inheritedBuilder || !store.findResource(prior.id, request.requestKey)
           || !matchesAttemptNativeModel(old, prior, request)
           || generationBuilderApprovalDigest(builderInput, request) !== projection)
           throw new Error('旧构建请求和当前等价任务不匹配')
@@ -1181,7 +1187,7 @@ async function inheritedGenerationBuilder(
         return native
       } })
     if (!native || !original || replay.status !== 'prepared' || replay.inputDigest !== result.inputDigest
-      || canonical(replay.preparedChanges) !== canonical(result.preparedChanges)
+      || canonical(replay.inheritedBuilder) !== canonical(result.inheritedBuilder) || canonical(replay.preparedChanges) !== canonical(result.preparedChanges)
       || !generationBuilderChangesMatch(aggregate.candidate, commonDir, result.preparedChanges)) return null
     const proof: GenerationBuilderInheritance = { version: 'generation-builder-inheritance-v1', bindingRef: locked.bindingRef,
       fromOperationId: old.id, fromAttemptId: prior.id, resultRef: oldBuilder.resultRef, projectionDigest: projection }
