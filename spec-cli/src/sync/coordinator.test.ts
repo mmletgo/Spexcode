@@ -11261,11 +11261,12 @@ for (const parentSeed of [false, true]) for (const defect of parentSeed ? ['none
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index); assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
+for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreign', 'route-frozen-input', 'p2-author-formal-retry', 'p2-author-formal-retry-forbidden', 'p2-author-formal-retry-foreign-native', 'p2-author-formal-retry-nested-diagnostics'] as const) test(`P1全局seal返修承接已递延实现的原独审 mode=${mode}`, async t => {
   const closedRejection = mode === 'closed-rejection', routeChanged = mode.startsWith('route-'), foreignDraft = mode === 'route-foreign'
   const mismatchedFrozenInput = mode === 'route-frozen-input'
   const p2AuthorRetry = mode.startsWith('p2-author-formal-retry'), forbiddenRetry = mode === 'p2-author-formal-retry-forbidden'
   const foreignWriter = mode === 'p2-author-formal-retry-foreign-native'
+  const nestedDiagnostics = mode === 'p2-author-formal-retry-nested-diagnostics'
   const importPath = '.spec/project/zeta/import-contract/spec.md', importSource = 'src/beta/import.js', duplicateId = 'REQ-EXPORT-01'
   const other = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', importSource).replaceAll('tests/export.test.mjs', 'tests/import.test.mjs').replaceAll('decision:IMPORT-POLICY', 'decision:EXPORT-POLICY')
     .replace(routeChanged ? `code:\n  - ${importSource}#ExportService\n` : /$^/, '')
@@ -11281,7 +11282,7 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     const [testPath, testId] = accepted.test.split('#')
     return { verificationId: accepted.command, testPath, testId }
   })
-  const f = await fixture(t, { maxAttempts: closedRejection || routeChanged ? 3 : 2, maxCalls: 16, maxRepairs: 2, timeoutMs: 120_000 }, false, verificationOnly(original), 'project', original, {
+  const f = await fixture(t, { maxAttempts: nestedDiagnostics ? 4 : closedRejection || routeChanged ? 3 : 2, maxCalls: nestedDiagnostics ? 24 : 16, maxRepairs: nestedDiagnostics ? 3 : 2, timeoutMs: 120_000 }, false, verificationOnly(original), 'project', original, {
     version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', sourcePaths: ['src'], verifications, mandatoryTests,
     targets: [{ nodeId: 'export-contract', path: contractPath }, { nodeId: 'import-contract', path: importPath }],
     executionScope: { paths: [contractPath, importPath, 'src/export.js', importSource], contractIds: [], flowIds: [] },
@@ -11332,7 +11333,7 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
         const errors = failedSeal!.partitionSeal!.findings.filter(finding => finding.severity === 'error')
         const updated = routeChanged && attempt.number === 3
         assert.deepEqual(task.repair.findings, updated ? errors.filter(finding => finding.code !== 'missing-implementation') : errors)
-        if (writing && (!routeChanged || updated && request.requestKey.endsWith(':0:elaboration_generate'))) {
+        if (writing && (!nestedDiagnostics || attempt.number === 2) && (!routeChanged || updated && request.requestKey.endsWith(':0:elaboration_generate'))) {
           const expected = updated && !foreignDraft ? legacyDraft! : affectedDraft!
           assert.equal(f.git('rev-parse', `${request.worktree!.baseCommit}:${expected.path}`), expected.oid, '续修种子须采用最新已结算的本区原稿')
         }
@@ -11343,6 +11344,7 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
         generated.changes[0].nodeId = target.nodeId
         generated.applicability = generated.applicability.map(entry => ({ ...entry, affectedIds: [importing && !first ? 'REQ-IMPORT-01' : duplicateId] }))
         if (routeChanged && attempt.number === 2) generated.changes[0].description = '本区旧路由下实际提交的最新草稿'
+        if (nestedDiagnostics && [2, 3].includes(attempt.number)) generated.changes[0].code.push('src/beta/missing.js#Unverified')
         output = elaborationDraftFixtureOutput(request, commonDir, generated)
       } else output = importing && (first && !routeChanged || p2AuthorRetry) ? { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{ kind: 'repair', code: 'implementation-review', affectedIds: ['RULE-IMPORT-05'], message: '保留业务契约，按原授权修复实现', evidence: `${importSource}#ExportService 重复完成必须保留首次结果`, decision: '只修实现并执行原验收' }] }
         : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
@@ -11472,8 +11474,8 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
   assert.equal(priorRound.review!.verdict, routeChanged ? 'accept' : 'repair')
   assert.deepEqual(priorRound.review!.findings.map(finding => finding.code), routeChanged ? [] : ['implementation-review'])
   assert.equal(hasApprovedElaborationReview(prior), true)
-  const retry = closedRejection || routeChanged ? 3 : 2
-  assert.deepEqual(calls.filter(call => call.attempt >= (routeChanged ? 3 : 2)), [{ attempt: retry, owner: 'import-contract', purpose: 'elaboration_generate' }, { attempt: retry, owner: 'import-contract', purpose: 'elaboration_review' }], JSON.stringify(resumed.failure))
+  const retry = nestedDiagnostics ? 4 : closedRejection || routeChanged ? 3 : 2
+  assert.deepEqual(calls.filter(call => call.attempt >= (nestedDiagnostics ? 4 : routeChanged ? 3 : 2)), [{ attempt: retry, owner: 'import-contract', purpose: 'elaboration_generate' }, { attempt: retry, owner: 'import-contract', purpose: 'elaboration_review' }], JSON.stringify({ failure: resumed.failure, calls }))
   if (p2AuthorRetry) assert.equal(result.failure?.code, 'partition_binding', JSON.stringify(result.failure))
   else assert.equal(result.failure?.message, 'fixture在严格P1封口后停止', JSON.stringify(result.failure))
   const final = load(stageRef(resumed, 'elaboration'))
@@ -11486,6 +11488,12 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     assert.equal(finalRepair.readonlySpecRepair?.kind, 'partition_seal')
     assert.equal(finalRepair.rounds.at(-1)?.review?.verdict, 'repair')
     assert.equal(hasApprovedElaborationReview(finalRepair), true)
+    if (nestedDiagnostics) {
+      assert.ok(finalRepair.repairDiagnostics)
+      const diagnosed = load(finalRepair.repairDiagnostics.resultRef)
+      assert.ok(diagnosed.repairDiagnostics, '跨操作坏稿须沿封口批准接入嵌套失败结果')
+      assert.equal(diagnosed.rounds.at(-1)?.rejectedOutput?.ref, undefined, '实机使用 JSON 诊断链，无拒绝 final raw 附件')
+    }
     const keys = (attempt: SyncAttempt) => attempt.checkpointRefs.map(ref => JSON.parse(readEvidence(commonDir, ref).toString()).stage as string)
     assert.equal(f.store.readRetryEligibility(old.id).eligible, true)
     assert.equal(keys(resumed).includes('generation'), false)
@@ -11525,6 +11533,15 @@ for (const mode of ['current', 'closed-rejection', 'route-change', 'route-foreig
     assert.ok(keys(current).includes('elaboration'), JSON.stringify(resumedResult.failure))
     assert.deepEqual(stageRef(current, 'analysis'), stageRef(resumed, 'analysis'))
     assert.deepEqual(stageRef(current, 'elaboration'), stageRef(resumed, 'elaboration'))
+    if (nestedDiagnostics) {
+      const noProvenance = current.checkpointRefs.filter(ref => JSON.parse(readEvidence(commonDir, ref).toString()).stage !== 'analysis-provenance')
+      assert.throws(() => readSyncCheckpointStageIndex(f.store, resumedResult.operation, { ...current, checkpointRefs: noProvenance }), { code: 'checkpoint_artifact_binding' })
+      const readOperation = f.store.readOperation.bind(f.store)
+      const wrongExpansions = old.contractScopeExpansions!.map(expansion => ({ ...expansion, evidenceRef: stageRef(resumed, 'analysis') }))
+      f.store.readOperation = id => id === old.id ? { ...readOperation(id), contractScopeExpansions: wrongExpansions } : readOperation(id)
+      try { assert.throws(() => readSyncCheckpointStageIndex(f.store, resumedResult.operation, current), { code: 'checkpoint_artifact_binding' }) }
+      finally { f.store.readOperation = readOperation }
+    }
     assert.equal(retriedCalls.filter(purpose => purpose === 'code_generate').length, foreignWriter ? 2 : 1)
     if (forbiddenRetry) {
       assert.equal(resumedResult.failure?.code, 'partition_binding')

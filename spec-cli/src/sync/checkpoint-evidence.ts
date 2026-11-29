@@ -10,12 +10,15 @@ import { managedRoute, type ManagedRoute } from '../llm-manager-route.js'
 import { contentHash, readEvidence } from './snapshot.js'
 import { matchesNativeDispatchModel, type NativeRunCheckpoint, type NativeRunPlan } from './native-run.js'
 import { partitionedElaborationCoverageMatches, partitionedElaborationInputDigest } from './elaboration-types.js'
+import { hasApprovedElaborationReview } from './elaboration.js'
 import type { ElaborationApprovalRequest, ElaborationResult, ElaborationRound } from './elaboration-types.js'
 import type { CodeBehaviorAnalysis } from './writeback-types.js'
-import { extendsWithUninitializedResources, verifyBaselineSelection } from './composition.js'
+import { baselineResourceKey, extendsWithUninitializedResources, verifyBaselineSelection } from './composition.js'
 import { syncModel } from './model-selection.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
-import type { BlobRef, ComposedInputRef, FrozenBaselineSelection, SyncAttempt, SyncCheckpointRef, SyncOperation } from './operation-types.js'
+import type { BlobRef, ComposedInputRef, FrozenBaselineSelection, SyncAttempt, SyncCheckpointRef, SyncOperation, SyncScope } from './operation-types.js'
+import type { FileWriterPlan, ImplementationPlanProposal } from './partition-execution.js'
+import type { SyncPartitionPlan } from './partitioning.js'
 import type { SyncStore } from './store.js'
 
 type Saved = Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>
@@ -340,6 +343,52 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
   }
   const lineages = new Map<string, SyncOperation[]>()
   const handoffParents = new Map<string, SyncOperation>()
+  const sealedDiagnosticBasis = (parent: SyncOperation, prior: SyncAttempt, key: string, saved: Saved, resultDigest: string): StageBasis | null => {
+    const selected = store.readBusinessBaselineSelection(parent.id), local = stageResult(parent, prior, key, resultDigest, null)
+    if (!selected || !local?.readSetDigest || !local.baselineSelectionRef || !parent.planBlob || parent.planBlob.sha256 !== parent.policyDigest || !prior.composedInput) return null
+    const before = read<FrozenBaselineSelection>(local.baselineSelectionRef), ingress = store.findIngressReceipt(parent.ingressKey)
+    if (ingress?.operationId !== parent.id || ingress.payloadDigest !== parent.payloadDigest || !isDeepStrictEqual(ingress.baselineSelection, before)) return null
+    const basis = { readSetDigest: local.readSetDigest, baselineSelectionRef: local.baselineSelectionRef }
+    const plan = read<SyncCoordinatorPlan>(parent.planBlob), partitionPlan = stageResult(parent, prior, 'partition-plan', undefined, basis)
+    const p0 = stageResult(parent, prior, 'analysis', saved.partitionBinding?.analysisRef?.sha256, basis)
+    if (plan.version !== 'sync-coordinator-v2' || plan.direction === 'code_to_spec' || !plan.agentWorkflow || !plan.executionScope
+      || !partitionPlan || !p0 || !saved.partitionBinding?.analysisRef || read<SyncPartitionPlan>(partitionPlan.resultRef).digest !== saved.partitionBinding.planDigest) return null
+    const [p1, writers, ...extra] = parent.contractScopeExpansions ?? []
+    const seal = p1 && stageResult(parent, prior, 'elaboration', p1.evidenceRef.sha256, basis)
+    const approved = seal && read<Saved>(seal.resultRef), proof = approved?.partitionSeal
+    if (!p1 || extra.length || p1.previousBaselineSelectionDigest !== before.digest || !seal || seal.composedTree !== prior.composedInput.tree
+      || seal.composedContentDigest !== prior.composedInput.contentDigest || !approved?.structurePassed || !approved.reviewPassed || approved.failure
+      || approved.phase !== 'partitioned_final' || !proof?.passed || approved.candidateDigest !== proof.candidateDigest
+      || proof.candidateDigest !== hash({ inputDigest: proof.inputDigest, changes: proof.changes, applicability: proof.applicability, nodeChanges: proof.nodeChanges })
+      || approved.partitionEvidence?.filter(member => member.partitionId === saved.partitionBinding?.partitionId && member.resultRef.sha256 === resultDigest).length !== 1) return null
+    const p1Scope: SyncScope = { paths: p1.paths ?? plan.executionScope.paths, contractIds: p1.contractIds, flowIds: p1.flowIds }
+    if ((['paths', 'contractIds', 'flowIds'] as const).some(field => plan.executionScope![field].some(value => !p1Scope[field].includes(value)))) return null
+    const scopeSelection = (from: FrozenBaselineSelection, to: FrozenBaselineSelection, scope: SyncScope) => extendsWithUninitializedResources(from, to)
+      && isDeepStrictEqual([...new Set([...from.bindings.map(baselineResourceKey), ...scope.paths.map(path => `path:${path}`),
+        ...scope.contractIds.map(id => `contract:${id}`), ...scope.flowIds.map(id => `flow:${id}`)])].sort(), to.bindings.map(baselineResourceKey).sort())
+    verifyBaselineSelection(parent.input, before)
+    verifyBaselineSelection(parent.input, selected)
+    if (!writers) return p1.baselineSelectionDigest === selected.digest && isDeepStrictEqual(p1Scope, parent.scope) && scopeSelection(before, selected, p1Scope) ? basis : null
+    const writerStage = stageResult(parent, prior, 'file-writer-plan', writers.evidenceRef.sha256, null)
+    if (!writerStage?.baselineSelectionRef || !writerStage.readSetDigest || writers.previousBaselineSelectionDigest !== p1.baselineSelectionDigest
+      || writers.baselineSelectionDigest !== selected.digest || !isDeepStrictEqual(writers.paths, parent.scope.paths)
+      || !isDeepStrictEqual(writers.contractIds, p1Scope.contractIds) || !isDeepStrictEqual(writers.flowIds, p1Scope.flowIds)
+      || !isDeepStrictEqual(writers.contractIds, parent.scope.contractIds) || !isDeepStrictEqual(writers.flowIds, parent.scope.flowIds)) return null
+    const intermediate = read<FrozenBaselineSelection>(writerStage.baselineSelectionRef), writerPlan = read<FileWriterPlan>(writerStage.resultRef)
+    verifyBaselineSelection(parent.input, intermediate)
+    if (intermediate.digest !== p1.baselineSelectionDigest || !scopeSelection(before, intermediate, p1Scope) || !scopeSelection(intermediate, selected, parent.scope)
+      || writerPlan.version !== 'sync-file-writers-v1' || writerPlan.writers.length !== writerPlan.traces.length) return null
+    const paths = writerPlan.writers.flatMap(writer => writer.paths)
+    const within = (path: string, names: readonly string[]) => names.some(name => path === name || path.startsWith(`${name}/`))
+    if (paths.some(path => !within(path, plan.writePaths) || plan.mandatoryTests.some(test => within(path, [test.testPath]) || within(test.testPath, [path])))
+      || !isDeepStrictEqual([...new Set([...p1Scope.paths, ...paths.filter(path => !within(path, p1Scope.paths))])].sort(), [...parent.scope.paths].sort())) return null
+    const writerBasis = { readSetDigest: writerStage.readSetDigest, baselineSelectionRef: writerStage.baselineSelectionRef }
+    return writerPlan.writers.every((writer, index) => {
+      const wrapper = stageResult(parent, prior, `partition:${writer.partitionId}:implementation-plan`, undefined, writerBasis)
+      const proposal = wrapper && read<ImplementationPlanProposal>(wrapper.resultRef)
+      return proposal && proposal.trace.purpose === 'implementation_plan' && isDeepStrictEqual(proposal.paths, writer.paths) && isDeepStrictEqual(proposal.trace, writerPlan.traces[index])
+    }) ? basis : null
+  }
   const inheritedDiagnosticOwner = (carrier: SyncOperation, carrierAttempt: SyncAttempt, saved: Saved, original: Saved, diagnostic: NonNullable<Saved['repairDiagnostics']>, origin: SyncAttempt): SyncOperation => {
     if (!saved.structurePassed || !isDeepStrictEqual(saved.partitionBinding, original.partitionBinding)
       || saved.inputDigest !== original.inputDigest) fail('跨重试raw诊断必须来自同一局部业务输入')
@@ -383,8 +432,6 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
         return owner
       }
       const continuation = stageResult(owner, source, `${key}:repair-diagnostics-provenance`, undefined, basis)
-      if (!continuation && (!partitionId || !saved.reviewPassed || saved.failure || saved.rounds.at(-1)?.review?.verdict !== 'accept'))
-        fail('跨重试raw诊断缺少有效的已审复用或续审来源')
       const wrapper = continuation ?? stageResult(owner, source, `${key}:provenance`, undefined, basis)
       if (!wrapper) fail('跨重试raw诊断缺少已审复用来源')
       const proof = read<{ fromOperationId?: string; fromAttemptId: string; resultRef: BlobRef }>(wrapper.resultRef)
@@ -399,6 +446,26 @@ function scanSyncCheckpoints(store: SyncStore, operation: PhaseOperation, attemp
       if (previous.operationId !== previousOwner.id || nextPosition === position && previous.number >= source.number || !['failed', 'superseded', 'settled'].includes(previous.status)
         || (previousOwner.id !== rebasedOwnerId && (previousOwner.readSetDigest !== basis.readSetDigest || !isDeepStrictEqual(previousOwner.scope, scope)))
         || previous.baselineSelectionDigest !== expectedSelection || !unchangedComposition) fail('跨重试raw诊断的原attempt或冻结范围失配')
+      const analysisWrapper = !continuation && owner.id === carrier.id && partitionId && owner.retryOf === previousOwner.id
+        && stageResult(owner, source, 'analysis-provenance', undefined, basis)
+      const sealed = analysisWrapper && read<{ sealedWriterRetry?: true; fromOperationId: string; fromAttemptId: string; analysisRef: BlobRef }>(analysisWrapper.resultRef)
+      if (sealed && sealed.sealedWriterRetry === true) {
+        if (sealed.fromOperationId !== previousOwner.id || sealed.fromAttemptId !== previous.id || sealed.analysisRef?.sha256 !== saved.partitionBinding?.analysisRef?.sha256
+          || !sealed.analysisRef || !stageResult(owner, source, 'analysis', sealed.analysisRef.sha256, null)
+          || previous.operationId !== origin.operationId || origin.number >= previous.number || !['failed', 'superseded', 'settled'].includes(origin.status)
+          || previous.status !== 'failed' || previous.failure?.code !== 'partition_binding' || previous.candidate || !previous.dispatchPlans.some(dispatch => dispatch.purpose === 'code_generate')
+          || !settledApprovalSource(store, previousOwner) || syncModel(owner) !== syncModel(previousOwner)
+          || !isDeepStrictEqual(store.readBusinessBaselineSelection(owner.id), store.readBusinessBaselineSelection(previousOwner.id)) || !hasApprovedElaborationReview(saved))
+          fail('跨重试raw诊断缺少有效的原已审封口来源')
+        const originalBasis = sealedDiagnosticBasis(previousOwner, previous, key, saved, digest)
+        if (!originalBasis?.baselineSelectionRef || !stageResult(previousOwner, origin, key, diagnostic.resultRef.sha256, originalBasis)
+          || origin.baselineSelectionDigest !== read<FrozenBaselineSelection>(originalBasis.baselineSelectionRef).digest
+          || !composedBeforeNullExpansionMatches(origin.composedInput, previous.composedInput, origin.baselineSelectionDigest))
+          fail('跨重试raw诊断缺少原失败resultRef及精确封口扩域证明')
+        return previousOwner
+      }
+      if (!continuation && (!partitionId || !saved.reviewPassed || saved.failure || saved.rounds.at(-1)?.review?.verdict !== 'accept'))
+        fail('跨重试raw诊断缺少有效的已审复用或续审来源')
       if (continuation) {
         const produced = saved.rounds[0]
         if (previous.id !== origin.id || previousOwner.id === owner.id || !settledApprovalSource(store, previousOwner)
