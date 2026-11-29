@@ -44,12 +44,14 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true, formalImpactRetry: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryBeforeImpact: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', challengeApproval: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true },
 ] as const
 
 for (const scenario of scenarios) test(
   '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
     : 'hideCurrentReview' in scenario ? 'whole 冷恢复缺少当前独审原件'
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
+    : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
   async t => {
   const { useBaseline, mainBranch, checkout } = scenario
@@ -58,6 +60,7 @@ for (const scenario of scenarios) test(
   const formalImpactRetry = 'formalImpactRetry' in scenario
   const retryBeforeImpact = 'retryBeforeImpact' in scenario
   const challengeApproval = 'challengeApproval' in scenario
+  const unchangedTree = 'unchangedTree' in scenario
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -150,11 +153,14 @@ for (const scenario of scenarios) test(
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as
             CrossFreezeImpactEvidence['binding'] & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[] }
           owner = material.owner
-          assert.deepEqual(material.changes.map(change => change.path), [importSource, importTest])
-          assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 import dependency/)
-          const affected = oldOwners.IMPORT === owner
+          assert.deepEqual(material.changes.map(change => change.path), unchangedTree ? [] : [importSource, importTest])
+          const diff = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
+          if (unchangedTree) assert.equal(diff, '')
+          else assert.match(diff, /H2 import dependency/)
+          const affected = !unchangedTree && oldOwners.IMPORT === owner
           const impact: CrossFreezeImpactOutput = { inputDigest: request.inputDigest, verdict: affected ? 'affected' : 'reuse',
-            history: { previousCommit: material.previous.commit, currentCommit: active.input.headCommit, evidence: importSource, reason: 'Compare frozen call paths for this contract.' },
+            history: { previousCommit: material.previous.commit, currentCommit: active.input.headCommit, evidence: importSource,
+              reason: unchangedTree ? 'Both frozen commits have identical Git trees.' : 'Compare frozen call paths for this contract.' },
             paths: material.changes.map(({ path }) => ({ path, verdict: affected ? 'affected' : 'reuse',
               evidence: 'Read the complete frozen path and surrounding calls: ' + path, reason: 'Import dependency changes are material to ImportService only.' })),
           }
@@ -264,9 +270,13 @@ for (const scenario of scenarios) test(
     assert.equal(ancestry.fromOperationId, old.id)
     assert.equal(ancestry.fromAttemptId, oldAttempt.id)
   }
-  write(importSource, 'export class ImportService {} // H2 import dependency\n')
-  write(importTest, readFileSync(join(root, importTest), 'utf8') + '// H2 test discovery assertion context\n')
-  commit('new clean committed initial')
+  if (unchangedTree) {
+    git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
+  } else {
+    write(importSource, 'export class ImportService {} // H2 import dependency\n')
+    write(importTest, readFileSync(join(root, importTest), 'utf8') + '// H2 test discovery assertion context\n')
+    commit('new clean committed initial')
+  }
   const currentInput = await captureInputSnapshot(root, { committed: true })
   reopen()
   active = await admit(currentInput, 'new-initial')
@@ -328,7 +338,41 @@ for (const scenario of scenarios) test(
   assert.equal(attempts.length, retryImpactFormat ? 2 : 1)
   const currentAttempt = attempts.at(-1)!, currentStages = stages(currentAttempt)
   const currentCalls = calls.filter(call => [originalCurrent.id, active.id].includes(call.freeze))
-  if (canonicalCheckout) {
+  if (unchangedTree) {
+    assert.notEqual(active.input.id, old.input.id)
+    assert.equal(currentInput.immutableTree, oldInput.immutableTree)
+    assert.ok(currentAttempt.composedInput && oldAttempt.composedInput)
+    assert.equal(currentAttempt.composedInput.tree, oldAttempt.composedInput.tree)
+    assert.deepEqual(active.planBlob, old.planBlob)
+    assert.deepEqual(currentStages.get('partition-plan')?.resultRef, oldStages.get('partition-plan')?.resultRef)
+
+    const analysisKey = 'partition:' + unaffected + ':analysis'
+    const whole = read<CodeBehaviorAnalysis>(currentStages.get('analysis')!.resultRef)
+    const accepted = whole.partitionEvidence?.find(item => item.partitionId === unaffected)
+    assert.ok(accepted?.analysis.reviewPassed)
+    assert.deepEqual(accepted.analysis.changes, original.changes)
+
+    const authorDraft = oldContinuation.drafts.code_behavior_analyze
+    const reviewDraft = oldContinuation.drafts.code_behavior_review
+    assert.ok(authorDraft && reviewDraft && oldContinuation.reviewResult)
+    const reviewRequest = read<ElaborationSessionRequest>(oldContinuation.reviewResult.requestRef)
+    const reviewContext = readCodeBehaviorContext(reviewRequest, commonDir)
+    const requiredPaths = reviewContext.requiredCheckedPaths ?? reviewContext.task.requiredChangedPaths
+    assert.deepEqual(accepted.changedPaths, requiredPaths)
+    assert.deepEqual(JSON.parse(readStageDraft(commonDir, reviewDraft, reviewDraft)), {
+      inputDigest: original.inputDigest, analysisDigest: reviewContext.pendingAnalysis!.analysisDigest,
+      verdict: 'accept', checkedPaths: requiredPaths, checkedChangeIds: original.changes.map(change => change.id), findings: [],
+    })
+    assert.deepEqual(JSON.parse(readStageDraft(commonDir, authorDraft, authorDraft)).changes,
+      original.changes.map(({ id: _id, ...change }) => change))
+    assert.deepEqual(read<CodeBehaviorAnalysis>(oldStages.get(analysisKey)!.resultRef), original)
+
+    assert.deepEqual(currentCalls.filter(call => call.owner === unaffected).map(call => call.purpose), [],
+      '完整可见树不变的已批准分区应零派发直接承接原批准')
+    assert.deepEqual(currentAttempt.dispatchPlans.filter(dispatch => dispatch.key.includes(`:partition:${unaffected}:`)), [])
+    assert.equal(currentStages.has(impactKey), false)
+    assert.deepEqual(accepted.analysis.traces, original.traces)
+  } else if (canonicalCheckout) {
     const reusedCalls = currentCalls.filter(call => call.owner === unaffected)
     assert.deepEqual(reusedCalls.map(call => call.purpose), [
       ...(retryImpactFormat ? [CROSS_FREEZE_IMPACT_PURPOSE] : []), CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review',
