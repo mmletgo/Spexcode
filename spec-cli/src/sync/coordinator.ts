@@ -1383,11 +1383,12 @@ async function authenticateGenerationBuilderSet(
 type RetainedRepairOrigin = RetainedCandidateRepair & { attempt: SyncAttempt; generation: SavedGeneration; plan: SyncPartitionPlan; approved: SavedElaboration; policy: SyncCoordinatorPlan }
 
 function retainedRepairCheckpoint(source: RetainedCandidateRepairSource): string {
-  return source.version === 'candidate-semantic-repair-v1' ? 'candidate-semantic-repair' : 'candidate-mapping-repair'
+  return source.version === 'candidate-mapping-repair-v1' ? 'candidate-mapping-repair' : 'candidate-semantic-repair'
 }
 
-function readRetainedRepairOrigin(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, source: RetainedCandidateRepairSource): RetainedRepairOrigin | null {
-  const origin = store.readAttempt(source.fromAttemptId), commonDir = operation.input.source.commonDir, semantic = source.version === 'candidate-semantic-repair-v1'
+async function readRetainedRepairOrigin(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, source: RetainedCandidateRepairSource): Promise<RetainedRepairOrigin | null> {
+  const origin = store.readAttempt(source.fromAttemptId), commonDir = operation.input.source.commonDir
+  const semantic = source.version === 'candidate-semantic-repair-v1' || source.version === 'candidate-semantic-repair-v2'
   if (!semantic && source.version !== 'candidate-mapping-repair-v1' || origin.operationId !== operation.id || origin.number >= attempt.number
     || !['failed', 'superseded', 'settled'].includes(origin.status) || origin.failure?.kind !== 'repairable' || origin.failure.code !== 'generation_failed'
     || !origin.failure.evidenceRefs.some(ref => ref.sha256 === source.generationRef.sha256) || origin.candidate || origin.verification
@@ -1413,13 +1414,14 @@ function readRetainedRepairOrigin(store: SyncStore, operation: SyncOperation, at
   const ownerPlan = partitionsWithFileWriters(plan, writers.result), oracles = policy.mandatoryTests.map(test => test.testPath)
   if (semantic ? findings.length || !generation.partitionEvidence?.length : generation.mappingRepair || generation.semanticRepair || generation.partitionEvidence?.length) return null
   const owners = semantic
-    ? semanticRepairOwners(commonDir, ownerPlan, candidate, generation.partitionEvidence!, policy.sourcePaths ?? [], oracles)
+    ? await semanticRepairOwners(commonDir, ownerPlan, candidate, generation.partitionEvidence!, policy.sourcePaths ?? [], oracles,
+      source.version === 'candidate-semantic-repair-v2' ? { mandatoryTests: policy.mandatoryTests, verifications: [...policy.verifications.map(item => item.definition), ...policy.contextVerifications ?? []] } : undefined)
     : mappingRepairOwners(commonDir, ownerPlan, candidate, findings, approved.result.changes, policy.sourcePaths ?? [], oracles)
   if (!owners || !semantic && owners.some(owner => owner.specPaths.some(path => !generation.p2SpecWritePaths?.includes(path)))) return null
   return { source, candidate, owners, traces: generation.traces, filePlan: writers.result, attempt: origin, generation, plan, approved: approved.result, policy }
 }
 
-function earliestRetainedRepair(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt): RetainedRepairOrigin | null {
+async function earliestRetainedRepair(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt): Promise<RetainedRepairOrigin | null> {
   const prior = store.listAttempts(operation.id).filter(item => item.number < attempt.number).reverse()
   let selected: RetainedRepairOrigin | null = null
   for (const origin of prior) {
@@ -1431,20 +1433,20 @@ function earliestRetainedRepair(store: SyncStore, operation: SyncOperation, atte
       if (stage<CandidateRef>(store, operation, origin, 'partition:candidate', 'evidence', checkpoints, () => true)) return null
       continue
     }
-    if (recorded.reviewPassed) return selected?.source.version === 'candidate-semantic-repair-v1' ? selected : null
+    if (recorded.reviewPassed) return selected?.source.version === 'candidate-semantic-repair-v2' ? selected : null
     const saved = partitionStage<SavedGeneration>(store, operation, origin, 'generation', undefined, checkpoints)
     if (!saved) return null
-    const version = recorded.candidateValidated ? 'candidate-semantic-repair-v1' : 'candidate-mapping-repair-v1'
-    if (selected?.source.version === 'candidate-semantic-repair-v1' && (version !== selected.source.version || selected.candidate.digest !== recorded.candidate.digest)) break
-    const material = readRetainedRepairOrigin(store, operation, attempt, { version, fromAttemptId: origin.id, generationRef: saved.resultRef })
+    const version = recorded.candidateValidated ? 'candidate-semantic-repair-v2' : 'candidate-mapping-repair-v1'
+    if (selected?.source.version === 'candidate-semantic-repair-v2' && (version !== selected.source.version || selected.candidate.digest !== recorded.candidate.digest)) break
+    const material = await readRetainedRepairOrigin(store, operation, attempt, { version, fromAttemptId: origin.id, generationRef: saved.resultRef })
     if (!material) {
-      if (recorded.candidateValidated && selected?.source.version !== 'candidate-semantic-repair-v1') return null
+      if (recorded.candidateValidated && selected?.source.version !== 'candidate-semantic-repair-v2') return null
       break
     }
     const keys = (value: RetainedRepairOrigin) => value.generation.validationFindings.filter(finding => finding.severity === 'error').map(findingKey).sort()
     if (selected && (canonical(selected.plan) !== canonical(material.plan) || canonical(selected.approved) !== canonical(material.approved)
       || version === 'candidate-mapping-repair-v1' && canonical(keys(selected)) !== canonical(keys(material)))) return null
-    if (selected?.source.version === 'candidate-semantic-repair-v1' && canonical(selected.owners) !== canonical(material.owners)) break
+    if (selected?.source.version === 'candidate-semantic-repair-v2' && canonical(selected.owners) !== canonical(material.owners)) break
     selected = material
   }
   return selected
@@ -1452,7 +1454,7 @@ function earliestRetainedRepair(store: SyncStore, operation: SyncOperation, atte
 
 async function authenticateRetainedOrigin(store: SyncStore, operation: SyncOperation, origin: RetainedRepairOrigin, renew: () => Promise<void>, readPreparedRecord: (id: string) => NativeRunRecord | null): Promise<void> {
   const candidate = origin.candidate
-  const bindingCode = origin.source.version === 'candidate-semantic-repair-v1' ? 'candidate_semantic_repair_binding' : 'candidate_mapping_repair_binding'
+  const bindingCode = origin.source.version === 'candidate-mapping-repair-v1' ? 'candidate_mapping_repair_binding' : 'candidate_semantic_repair_binding'
   const reject = (): never => fail(bindingCode, '原候选、实际作者或文件写者缺少完整冻结原件', [origin.source.generationRef])
   verifyPublicationBase(store, operation, origin.attempt, origin.attempt.publicationBase!)
   const inherited = await authenticateGenerationBuilderSet(store, operation, origin.attempt, origin.generation, candidate, renew, readPreparedRecord)
@@ -1460,7 +1462,7 @@ async function authenticateRetainedOrigin(store: SyncStore, operation: SyncOpera
   if (!origin.generation.mappingRepair && !origin.generation.semanticRepair) await authenticateRetainedOriginalAuthors(store, operation, origin, plan, inherited, renew, readPreparedRecord)
   const frozen = await candidateContext(store, operation, candidate, origin.approved)
   if (canonical(frozen.findings.filter(finding => finding.severity === 'error').map(findingKey).sort()) !== canonical(origin.generation.validationFindings.filter(finding => finding.severity === 'error').map(findingKey).sort())) reject()
-  if (origin.source.version !== 'candidate-semantic-repair-v1') return
+  if (origin.source.version === 'candidate-mapping-repair-v1') return
   const reviews = origin.generation.partitionEvidence!, checkpoints = readStageCheckpoints(store, operation, origin.attempt, true)
   const inputs = reviews.flatMap(member => {
     const key = `partition:${member.partitionId}:candidate-review`, saved = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, operation, origin.attempt, `${key}:input`, undefined, checkpoints)
@@ -1538,8 +1540,8 @@ async function authenticateRetainedOriginalAuthors(store: SyncStore, operation: 
 }
 
 async function authenticateRetainedCandidateRepair(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, generation: SavedGeneration, candidate: CandidateRef, renew: () => Promise<void>, readPreparedRecord: (id: string) => NativeRunRecord | null): Promise<Set<string>> {
-  const source = (generation.semanticRepair ?? generation.mappingRepair)!, origin = readRetainedRepairOrigin(store, operation, attempt, source), commonDir = operation.input.source.commonDir
-  const semantic = source.version === 'candidate-semantic-repair-v1'
+  const source = (generation.semanticRepair ?? generation.mappingRepair)!, origin = await readRetainedRepairOrigin(store, operation, attempt, source), commonDir = operation.input.source.commonDir
+  const semantic = source.version !== 'candidate-mapping-repair-v1'
   const reject = (): never => fail(semantic ? 'candidate_semantic_repair_binding' : 'candidate_mapping_repair_binding', '候选定向修复缺少原候选、新作者的真实 Git 或完整冻结绑定', [source.generationRef])
   const stage = partitionStage<RetainedCandidateRepairSource>(store, operation, attempt, retainedRepairCheckpoint(source))
   if (!origin || canonical(stage?.result) !== canonical(source) || generation.fileWriterPlanRef?.sha256 !== origin.generation.fileWriterPlanRef?.sha256 || !retainedCandidateRepairMatches(commonDir, origin, candidate)) return reject()
@@ -6574,14 +6576,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const freshGeneration = !frozenBudget && !reviewContinuation && !requiredKeys.some(key => dispatched.has(key))
           const pinnedSemantic = partitionCheckpoints.load<RetainedCandidateRepairSource>('candidate-semantic-repair')
           const pinnedMapping = partitionCheckpoints.load<RetainedCandidateRepairSource>('candidate-mapping-repair')
-          if (pinnedSemantic && pinnedMapping || pinnedSemantic && pinnedSemantic.version !== 'candidate-semantic-repair-v1' || pinnedMapping && pinnedMapping.version !== 'candidate-mapping-repair-v1')
+          if (pinnedSemantic && pinnedMapping || pinnedSemantic && pinnedSemantic.version !== 'candidate-semantic-repair-v1' && pinnedSemantic.version !== 'candidate-semantic-repair-v2'
+            || pinnedMapping && pinnedMapping.version !== 'candidate-mapping-repair-v1')
             fail('candidate_semantic_repair_binding', '冻结候选定向修复来源的类型或数量不匹配')
           const pinnedRepair = pinnedSemantic ?? pinnedMapping
           const reviewRepairSource = reviewContinuation?.generation.semanticRepair ?? reviewContinuation?.generation.mappingRepair
           const repairSource = pinnedRepair ?? reviewRepairSource
           if (repairSource || freshGeneration && generationInput.nativeWorktree && options.plan.direction === 'spec_to_code' && !refinement && !readonlyOwnerRepair) {
             const currentAttempt = store.readAttempt(attempt.id)
-            const original = repairSource ? readRetainedRepairOrigin(store, operation, currentAttempt, repairSource) : earliestRetainedRepair(store, operation, currentAttempt)
+            const original = repairSource ? await readRetainedRepairOrigin(store, operation, currentAttempt, repairSource) : await earliestRetainedRepair(store, operation, currentAttempt)
             if (repairSource && (!original || reviewContinuation && canonical(reviewRepairSource) !== canonical(repairSource))) fail('candidate_mapping_repair_binding', '冻结候选定向修复来源不匹配')
             if (original) {
               if (canonical(original.plan) !== canonical(partitions) || contentHash(JSON.stringify(original.approved)) !== p1Evidence.sha256

@@ -36,6 +36,8 @@ GenerationOptions 的 `implementationRepair` 将普通失败上下文和 P1 已�
 
 只有源码语义续修作者输入包含 `semanticRepairCandidate`。原候选摘要、精确源码路径及本区 typed V2 诊断随真实 seed 冻结。结果的 `semanticRepair` 引用原正式失败 attempt 及 generation CAS，冷验原候选、完整 V2 verdict、原作者和实际新 Git 差量。
 
+语义续修来源的 v1 沿同区原绑定冷验。v2 可按 [[sync-partition-execution]] 认证的实际业务关系由原 writer 接收跨区诊断，原 typed verdict 按自身作用域及 CAS 保存，两版继续使用同一精确作者请求形状。
+
 生成可携 [[sync-writeback-types]] 的独审行为证据、节点迁移及明确direction。合法外部行为必须保留，纯重构保持业务正文；保持需求的裁决才授权纠正外部行为。分析结果属于绑定执行上下文，不能追加到冻结计划改变policyDigest。
 
 retiredIds可由已接受细化携入生成；已明确退役的验收身份保留为负向验证义务，独审必须核对应实际代码移除及真实反例测试。没有active AC不能靠空集合自动通过，退役仍须执行固定登记命令及旧验收绑定的测试标识。

@@ -2472,19 +2472,33 @@ test('P2 只在真实 V1 拒绝候选上续修命中叶的治理映射并完整�
   assert.equal(calls.length, afterCalls, '未认证候选不派发 Native')
 })
 
-test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再执行三组独审', async t => {
+for (const mode of ['叶独审拒绝', '根独审发现叶缺陷', '跨边独审发现叶缺陷'] as const) test(`P2 在 V1 合格且${mode}的实际候选上只修其源码，再执行三组独审`, async t => {
   const { input, plan, root } = await fixture(t), commonDir = input.snapshot.source.commonDir
-  const [rootSpec, leafSpec] = input.elaboratedSpecs, path = 'src/import.js', oracle = 'tests/import.test.mjs'
+  const [rootSpec, leafSpec] = input.elaboratedSpecs, path = 'src/import.js'
+  const crossOwner = mode !== '叶独审拒绝', oracle = crossOwner ? 'tests/export.test.mjs' : 'tests/import.test.mjs'
   plan.partitions = plan.partitions.slice(0, 2)
   plan.partitions[0].writePaths = [rootSpec.path]
   input.nativeWorktree = true
   input.readyIds = input.readyIds.filter(id => !id.includes('ARCHIVE'))
+  if (crossOwner) {
+    leafSpec.source = leafSpec.source.replace(`${path}#ExportService`, `${path}#ExportService\n  - ${path}#importInput`)
+      .replace('tests/import.test.mjs#AC-IMPORT-03 | VERIFY-IMPORT-01', `${oracle}#AC-EXPORT-03 | VERIFY-EXPORT-01`)
+    input.contracts = input.elaboratedSpecs.map(spec => parseContract({ ...spec, nodeId: spec.path.split('/').at(-2)! }).contract!)
+    plan.partitions[0].readPaths.push(leafSpec.path, path)
+    plan.partitions[1].readPaths.push(oracle)
+    plan.dependencies = [{ from: 'part-import', to: 'part-export', contractIds: ['AC-IMPORT-03', 'VERIFY-EXPORT-01', 'RULE-EXPORT-01', 'AC-EXPORT-03'],
+      paths: [rootSpec.path, leafSpec.path] }]
+    input.readyIds = [...input.readyIds, 'RULE-EXPORT-01', 'RULE-IMPORT-01']
+    input.verifications = input.contracts[0].items.filter(item => item.kind === 'VERIFY')
+  }
   input.allowedScope = { paths: plan.partitions.flatMap(partition => partition.writePaths), contractIds: [...input.readyIds], flowIds: [] }
-  input.mandatoryTests = [{ testPath: oracle, testId: 'AC-IMPORT-03', verificationId: 'VERIFY-IMPORT-01' }]
+  input.mandatoryTests = [{ testPath: oracle, testId: crossOwner ? 'AC-EXPORT-03' : 'AC-IMPORT-03', verificationId: crossOwner ? 'VERIFY-EXPORT-01' : 'VERIFY-IMPORT-01' }]
   const originalSource = 'export const importInput = value => { if (typeof value !== "number") throw new RangeError("number required: " + value); return value }\n'
   const fixedSource = originalSource.replace('"number required: " + value', '"number required"')
   const finding = { kind: 'repair', affectedIds: ['REQ-IMPORT-01'], ruleLocation: `contract:${leafSpec.path}#REQ-IMPORT-01`, codeLocation: `${path}:1`,
     evidence: '错误消息拼接在 RangeError 之前求值', counterexample: 'Symbol 输入抛出 TypeError', message: '修复冻结实现的错误类型，保留全部业务正文及测试' } as const
+  const crossFinding = { ...finding, ruleLocation: `contract:${rootSpec.path}#RULE-EXPORT-01`, affectedIds: ['RULE-EXPORT-01', 'AC-EXPORT-03', 'RULE-IMPORT-01'] }
+  const reviewGroup = mode === '根独审发现叶缺陷' ? 'part-export' : mode === '跨边独审发现叶缺陷' ? 'edge:part-import:part-export' : 'part-import'
   const verify: GenerationOptions['validateCandidate'] = async candidate => {
     const entries = verifyCandidate(commonDir, candidate), files = new Map(entries.map(entry => [entry.path, readObject(commonDir, entry.oid).toString('utf8')]))
     return (await readFrozenContracts(root, files, new Set(files.keys()))).findings
@@ -2505,14 +2519,16 @@ test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再�
           const target = repair ? foreignPath : path
           const existing = readFileSync(join(workspace, target), 'utf8')
           if (target === path && repair) assert.ok(existing.startsWith(originalSource))
-          writeFileSync(join(workspace, target), target !== path ? existing + '\n' : repair ? existing.replace(originalSource, fixedSource) : originalSource + existing)
+          writeFileSync(join(workspace, target), target !== path ? existing + '\n'
+            : repair ? existing.replace(originalSource, fixedSource) : originalSource + existing + '\n// outside any governed symbol\n')
           execFileSync('git', ['-C', workspace, 'add', target], { stdio: 'pipe' }); execFileSync('git', ['-C', workspace, 'commit', '-m', 'actual Git edit'], { stdio: 'pipe' })
         }
         output = { summary: '真实 Git 工作树已清洁' }
       } else {
         const { inputId, candidateDigest, requiredIds } = JSON.parse(request.prompt.split('候选绑定:\n')[1])
-        const reject = !repair && request.requestKey.includes('final:part-import:')
-        output = { inputId, candidateDigest, verdict: reject ? 'repair' : 'accept', checkedIds: requiredIds, findings: reject ? [finding] : [] }
+        const crossReject = crossOwner && request.requestKey.includes(`final:${reviewGroup}:`)
+        const reject = !repair && (crossReject || request.requestKey.includes('final:part-import:') && mode !== '跨边独审发现叶缺陷')
+        output = { inputId, candidateDigest, verdict: reject ? 'repair' : 'accept', checkedIds: requiredIds, findings: reject ? [crossReject ? crossFinding : finding] : [] }
       }
       return { sessionId: id, threadId: `thread-${id}`, turnId: 'turn', output, resultDigest: contentHash(JSON.stringify(output)), worktree: nativeWorktreeResult(workspace, seed) }
     }
@@ -2520,7 +2536,8 @@ test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再�
   }
   const initial = await run(), candidate = initial.candidate!
   assert.equal(initial.status, 'repair', JSON.stringify(initial.failure)); assert.equal(initial.candidateValidated, true)
-  assert.deepEqual(initial.partitionEvidence?.map(result => result.review.verdict), ['accept', 'repair', 'accept'])
+  assert.deepEqual(initial.partitionEvidence?.map(result => result.review.verdict), mode === '根独审发现叶缺陷' ? ['repair', 'repair', 'accept']
+    : mode === '跨边独审发现叶缺陷' ? ['accept', 'accept', 'repair'] : ['accept', 'repair', 'accept'])
   const runtimeSource = async (candidate: NonNullable<GenerationResult['candidate']>) => {
     const entry = verifyCandidate(commonDir, candidate).find(entry => entry.path === path)!
     return import(`data:text/javascript;base64,${readObject(commonDir, entry.oid).toString('base64')}`)
@@ -2528,13 +2545,48 @@ test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再�
   const before = await runtimeSource(candidate)
   assert.throws(() => before.importInput(Symbol()), TypeError)
   const filePlan = JSON.parse(readEvidence(commonDir, initial.fileWriterPlanRef!).toString()) as FileWriterPlan
-  const source = { version: 'candidate-semantic-repair-v1', fromAttemptId: 'initial', generationRef: writeEvidence(commonDir, initial) } as const
+  const source = { version: crossOwner ? 'candidate-semantic-repair-v2' : 'candidate-semantic-repair-v1', fromAttemptId: 'initial', generationRef: writeEvidence(commonDir, initial) } as const
   const authors = initial.traces.filter(trace => trace.purpose !== 'code_review')
   const ownerPlan = partitionsWithFileWriters(plan, filePlan), reviews = initial.partitionEvidence!
-  const owners = semanticRepairOwners(commonDir, ownerPlan, candidate, reviews, ['src'], [oracle])
+  const binding = crossOwner ? { mandatoryTests: input.mandatoryTests, verifications: input.verifications } : undefined
+  const owners = await semanticRepairOwners(commonDir, ownerPlan, candidate, reviews, ['src'], [oracle], binding)
   assert.ok(owners)
   assert.deepEqual(owners.map(owner => [owner.partitionId, owner.codePaths]), [['part-import', [path]]])
-  for (const mutate of [
+  if (binding) {
+    const group = reviews.findIndex(row => row.partitionId === reviewGroup)
+    assert.equal(await semanticRepairOwners(commonDir, ownerPlan, candidate, reviews, ['src'], [oracle]), null, 'writer90 的旧归属仍拒绝跨区')
+    assert.equal(owners[0].repairContext.diagnostics.length, mode === '根独审发现叶缺陷' ? 2 : 1)
+    const sourceAtCandidate = verifyCandidate(commonDir, candidate).find(entry => entry.path === path)!
+    const outside = readObject(commonDir, sourceAtCandidate.oid).toString('utf8').split('\n').findIndex(line => line.includes('outside any governed symbol')) + 1
+    for (const mutate of [
+      (row: typeof reviews[number]) => { row.review.verdict = 'accept' },
+      (row: typeof reviews[number]) => { row.review.candidateDigest = 'other-candidate' },
+      (row: typeof reviews[number]) => { row.review.checkedIds = row.review.checkedIds.filter(id => id !== 'RULE-EXPORT-01') },
+      (row: typeof reviews[number]) => { row.review.checkedIds = row.review.checkedIds.filter(id => id !== 'AC-EXPORT-03') },
+      (row: typeof reviews[number]) => { row.review.findings[0].affectedIds.push('AC-ARCHIVE-03') },
+      (row: typeof reviews[number]) => { row.review.findings[0].affectedIds.push('REQ-IMPORT-01') },
+      (row: typeof reviews[number]) => { row.review.findings[0].ruleLocation = `contract:${leafSpec.path}#RULE-EXPORT-01` },
+      (row: typeof reviews[number]) => { row.review.findings[0].codeLocation = 'src/archive.js:1' },
+      (row: typeof reviews[number]) => { row.review.findings[0].codeLocation = `${path}:${outside}` },
+    ]) {
+      const forged = structuredClone(reviews)
+      mutate(forged[group])
+      assert.equal(await semanticRepairOwners(commonDir, ownerPlan, candidate, forged, ['src'], [oracle], binding), null)
+    }
+    const edge = ownerPlan.dependencies[0]
+    for (const dependencies of [[], [{ ...edge, contractIds: ['RULE-EXPORT-01'] }], [edge, edge]]) {
+      assert.equal(await semanticRepairOwners(commonDir, { ...ownerPlan, dependencies }, candidate, reviews, ['src'], [oracle], binding), null)
+    }
+    assert.equal(await semanticRepairOwners(commonDir, ownerPlan, candidate, reviews, ['other-source'], [oracle], binding), null)
+    assert.equal(await semanticRepairOwners(commonDir, ownerPlan, candidate, reviews, ['src'], [oracle], { ...binding,
+      mandatoryTests: binding.mandatoryTests.map(test => ({ ...test, testId: 'AC-EXPORT-02' })) }), null)
+    assert.equal(await semanticRepairOwners(commonDir, ownerPlan, candidate, reviews, ['src'], [oracle], { ...binding,
+      verifications: binding.verifications.map(item => ({ ...item, timeoutMs: item.timeoutMs + 1 })) }), null)
+    const overlapping = structuredClone(ownerPlan)
+    overlapping.partitions[0].writePaths.push(path)
+    assert.equal(await semanticRepairOwners(commonDir, overlapping, candidate, reviews, ['src'], [oracle], binding), null)
+  }
+  if (!crossOwner) for (const mutate of [
     (rows: typeof reviews) => { rows[1].review.verdict = 'accept' },
     (rows: typeof reviews) => { rows[1].review.findings[0].kind = 'conflict' },
     (rows: typeof reviews) => { rows[1].candidateDigest = 'forged' },
@@ -2545,7 +2597,7 @@ test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再�
     (rows: typeof reviews) => { rows[1].review.findings[0].ruleLocation = `contract-omission:${leafSpec.path}#REQ-IMPORT-01` },
   ]) {
     const forged = structuredClone(reviews); mutate(forged)
-    assert.equal(semanticRepairOwners(commonDir, ownerPlan, candidate, forged, ['src'], [oracle]), null)
+    assert.equal(await semanticRepairOwners(commonDir, ownerPlan, candidate, forged, ['src'], [oracle]), null)
   }
   const repair = { source, candidate, owners, traces: initial.traces, filePlan }
   input.repairContext = { previousOutput: null, diagnostics: [{ code: 'implementation-review', message: '旧独审要求保持原实现' }] }
@@ -2557,7 +2609,11 @@ test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再�
   assert.deepEqual(task.allowedScope.paths, [path])
   assert.deepEqual(task.repairContext, { diagnostics: owners[0].repairContext.diagnostics })
   assert.doesNotMatch(calls[0].prompt, /旧独审要求保持原实现/)
-  assert.deepEqual(calls.map(call => call.requestKey.split(':').slice(3).join(':')), ['partition:part-import:code_generate', 'final:part-export:code_review', 'final:part-import:code_review', 'final:edge:part-export:part-import:code_review'])
+  assert.deepEqual(calls.map(call => call.requestKey.split(':').slice(3).join(':')), ['partition:part-import:code_generate', 'final:part-export:code_review', 'final:part-import:code_review', `final:edge:${plan.dependencies[0].from}:${plan.dependencies[0].to}:code_review`])
+  assert.doesNotMatch(calls[0].prompt, /执行调用方定义的代码/)
+  for (const review of calls.slice(1)) {
+    assert.equal(/执行调用方定义的代码/.test(review.prompt), source.version === 'candidate-semantic-repair-v2')
+  }
   assert.notEqual(fixed.candidate!.digest, candidate.digest)
   assert.ok(fixed.partitionEvidence!.every(member => member.review.candidateDigest === fixed.candidate!.digest))
   const after = await runtimeSource(fixed.candidate!)
@@ -2567,6 +2623,20 @@ test('P2 在 V1 合格且叶独审拒绝的实际候选上只修其源码，再�
   await assert.rejects(run(repair, leafSpec.path), /越过读取\/写入范围/)
   await assert.rejects(run(repair, 'src/export.js'), /越过读取\/写入范围/)
   assert.match((await run(repair, oracle)).failure!.message, /代理修改了禁止路径/)
+  if (mode === '根独审发现叶缺陷') {
+    leafSpec.source = leafSpec.source.replace(`${oracle}#AC-EXPORT-03 | VERIFY-EXPORT-01`, `${oracle}#AC-EXPORT-02 | VERIFY-EXPORT-01`)
+    const wrongLabel = await run()
+    assert.equal(wrongLabel.candidateValidated, true, '文件与 VERIFY 相同的别的用例可独立通过 V1')
+    assert.equal(await semanticRepairOwners(commonDir, ownerPlan, wrongLabel.candidate!, wrongLabel.partitionEvidence!, ['src'], [oracle], binding), null)
+
+    leafSpec.source = leafSpec.source.replace(/^(\| RULE-IMPORT-01 .*?)\| REQ-IMPORT-01 \|$/m, '$1| REQ-IMPORT-01,RULE-EXPORT-01 |')
+    input.contracts = input.elaboratedSpecs.map(spec => parseContract({ ...spec, nodeId: spec.path.split('/').at(-2)! }).contract!)
+    plan.dependencies = [{ ...plan.dependencies[0], contractIds: ['RULE-IMPORT-01', 'RULE-EXPORT-01'] }]
+    const direct = await run()
+    assert.equal(direct.candidateValidated, true)
+    const directOwners = await semanticRepairOwners(commonDir, partitionsWithFileWriters(plan, filePlan), direct.candidate!, direct.partitionEvidence!, ['src'], [oracle], binding)
+    assert.deepEqual(directOwners?.map(owner => [owner.partitionId, owner.codePaths]), [['part-import', [path]]])
+  }
 })
 
 test('局部只借读依赖Spec接口，checkedIds不冒充其实现；最终跨边仍完整重读双端源码', async t => {
