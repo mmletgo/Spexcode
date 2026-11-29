@@ -1239,8 +1239,13 @@ function authenticatedImplementationPlanSet(
 
 async function inheritedGenerationBuilder(
   store: SyncStore, operation: SyncOperation, key: string, plan: SyncPartitionPlan, input: GenerationInput, request: ElaborationSessionRequest,
-  marker?: GenerationBuilderInheritance,
+  marker?: GenerationBuilderInheritance, readPreparedRecord: (id: string) => NativeRunRecord | null = readRecord,
 ): Promise<GenerationBuilderMaterial | null> {
+  if (marker?.version === 'generation-builder-formal-retry-v1') {
+    const origin = store.readAttempt(marker.fromAttemptId)
+    const source = input.composed && sealedWriterRetrySource(store, operation, origin, input.composed)
+    return source ? preparedRetryBuilder(store, source, key, plan, input, request, readPreparedRecord, marker) : null
+  }
   const projection = generationBuilderApprovalDigest(input, request)
   if (!projection) return null
   const partitionId = key.slice('partition:'.length, -':generation'.length)
@@ -1296,12 +1301,44 @@ async function inheritedGenerationBuilder(
   return null
 }
 
+async function preparedRetryBuilder(
+  store: SyncStore, source: NonNullable<ReturnType<typeof sealedWriterRetrySource>>, key: string, plan: SyncPartitionPlan,
+  input: GenerationInput, request: ElaborationSessionRequest, readPreparedRecord: (id: string) => NativeRunRecord | null, marker?: GenerationBuilderInheritance,
+): Promise<GenerationBuilderMaterial | null> {
+  const { parent, origin } = source, partitionId = key.slice('partition:'.length, -':generation'.length)
+  const checkpoints = readStageCheckpoints(store, parent, origin, true)
+  const oldPlan = stage<SyncPartitionPlan>(store, parent, origin, 'candidate-partition-plan', 'automatic', checkpoints)
+  const oldBuilder = partitionStage<SavedGeneration>(store, parent, origin, key, undefined, checkpoints)
+  if (!oldBuilder || !oldPlan || canonical(oldPlan) !== canonical(plan) || request.purpose !== 'code_generate' || request.worktree?.mode !== 'edit') return null
+  const { result } = oldBuilder, trace = result.traces[0]
+  if (result.status !== 'prepared' || result.failure || result.candidate || result.candidateValidated || result.reviewPassed || result.review || !result.preparedChanges
+    || result.inheritedBuilder || result.traces.length !== 1 || trace.purpose !== 'code_generate' || result.inputId !== parent.input.id) return null
+  const builderInput = { ...input, requestKey: `sync:${origin.id}:generation:partition:${partitionId}` }
+  const projectionDigest = freezeGenerationInput(builderInput, false).inputDigest
+  if (result.inputDigest !== projectionDigest) return null
+  const proof: GenerationBuilderInheritance = { version: 'generation-builder-formal-retry-v1', bindingRef: source.resultRef,
+    fromOperationId: parent.id, fromAttemptId: origin.id, resultRef: oldBuilder.resultRef, projectionDigest }
+  if (marker && canonical(marker) !== canonical(proof)) return null
+  let native: ElaborationSessionResult | null = null, original: ElaborationSessionRequest | undefined
+  const replay = await runGeneration(builderInput, { prepareOnly: true, validateCandidate: async () => [], runner: async previous => {
+    if (!store.findResource(origin.id, previous.requestKey) || canonical(previous.worktree) !== canonical(request.worktree)) throw new Error('原分区作者缺少正式资源或同一Git seed')
+    original = previous
+    native = completedNativeStageResult(store, parent, origin, previous, trace, result.output, '', checkpoints, readPreparedRecord)
+    if (!native) throw new Error('原分区作者的Native请求、结果或正式结算失配')
+    return native
+  } })
+  const { candidateFiles: _files, ...compact } = replay
+  if (!native || !original || replay.status !== 'prepared' || canonical(compact) !== canonical(result)) return null
+  return { proof, request: original, native, trace }
+}
+
 async function authenticateInheritedGenerationBuilder(
   store: SyncStore, operation: SyncOperation, plan: SyncPartitionPlan, key: string, input: GenerationInput, original: SavedGeneration, candidate: CandidateRef,
+  readPreparedRecord?: (id: string) => NativeRunRecord | null,
 ): Promise<boolean> {
   if (!original.inheritedBuilder || !original.preparedChanges) return false
   const replay = await runGeneration(input, { prepareOnly: true, validateCandidate: async () => [],
-    loadBuilder: (frozen, request) => inheritedGenerationBuilder(store, operation, key, plan, frozen, request, original.inheritedBuilder),
+    loadBuilder: (frozen, request) => inheritedGenerationBuilder(store, operation, key, plan, frozen, request, original.inheritedBuilder, readPreparedRecord),
     runner: async () => { throw new Error('冷验跨冻结构建不得启动新 Native 会话') },
   })
   const { candidateFiles: _files, ...compact } = replay
@@ -1311,6 +1348,7 @@ async function authenticateInheritedGenerationBuilder(
 
 async function authenticateGenerationBuilderSet(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, generated: SavedGeneration, candidate: CandidateRef, renew: () => Promise<void>,
+  readPreparedRecord?: (id: string) => NativeRunRecord | null,
 ): Promise<Set<string>> {
   const verified = new Set<string>()
   const recorded = generated.inheritedBuilders ?? []
@@ -1325,7 +1363,7 @@ async function authenticateGenerationBuilderSet(
     const trace = canonical(source.result.traces[0])
     if (partitions.has(item.partitionId) || verified.has(trace) || source.resultRef.sha256 !== item.resultRef.sha256 || !input || !plan
       || generated.traces.filter(item => canonical(item) === trace).length !== 1
-      || !await authenticateInheritedGenerationBuilder(store, source.operation, plan, key, restoreGenerationInput(input.result), source.result, candidate))
+      || !await authenticateInheritedGenerationBuilder(store, source.operation, plan, key, restoreGenerationInput(input.result), source.result, candidate, readPreparedRecord))
       fail('accepted_builder_binding', `最终候选缺少 ${item.partitionId} 的原构建、完整等价输入或实际 Git 差量`, [item.resultRef])
     partitions.add(item.partitionId); verified.add(trace)
     await renew()
@@ -2518,6 +2556,82 @@ function crossFreezeApprovedScopeExpansion(store: SyncStore, operation: SyncOper
     && canonical(resourceKeys) === canonical(selection.bindings.map(baselineResourceKey).sort())
 }
 
+function sealedWriterRetrySource(store: SyncStore, operation: SyncOperation, origin: SyncAttempt, composed: ComposedInputRef, checkpoints: SyncCheckpointStageView = readStageCheckpoints(store, store.readOperation(origin.operationId), origin, true)) {
+  if (operation.retryOf !== origin.operationId || origin.failure?.code !== 'partition_binding' || origin.status !== 'failed'
+    || origin.candidate || !origin.dispatchPlans.some(dispatch => dispatch.purpose === 'code_generate') || canonical(origin.composedInput) !== canonical(composed)) return null
+  const parent = store.readOperation(origin.operationId)
+  const selection = store.readBusinessBaselineSelection(operation.id), previous = store.readBusinessBaselineSelection(parent.id)
+  if (!settledApprovalSource(store, parent) || parent.readSetDigest !== operation.readSetDigest || canonical(parent.scope) !== canonical(operation.scope)
+    || canonical(parent.input) !== canonical(operation.input) || parent.policyDigest !== operation.policyDigest || parent.planBlob?.sha256 !== operation.planBlob?.sha256
+    || !parent.planBlob || parent.planBlob.sha256 !== parent.policyDigest || parent.origin !== operation.origin || parent.impactDigest !== operation.impactDigest
+    || syncModel(parent) !== syncModel(operation) || parent.requestBlob?.sha256 !== operation.requestBlob?.sha256
+    || parent.recordUnverifiedCoverage !== operation.recordUnverifiedCoverage || canonical(selection) !== canonical(previous)) return null
+  const policy = JSON.parse(readEvidence(parent.input.source.commonDir, parent.planBlob).toString('utf8')) as SyncCoordinatorPlan
+  if (policy.version !== 'sync-coordinator-v2' || policy.direction === 'code_to_spec' || !policy.agentWorkflow || !policy.executionScope
+    || stage<SavedGeneration>(store, parent, origin, 'generation', 'evidence', checkpoints)) return null
+  const plan = stage<SyncPartitionPlan>(store, parent, origin, 'partition-plan', 'automatic', checkpoints)
+  const approved = stage<SavedElaboration>(store, parent, origin, 'elaboration', 'automatic', checkpoints)
+  const analysis = stage<CodeBehaviorAnalysis>(store, parent, origin, 'analysis', 'automatic', checkpoints)
+  if (!plan || !approved || !analysis?.reviewPassed || analysis.composedDigest !== composed.contentDigest) return null
+  const commonDir = parent.input.source.commonDir, resultRef = { sha256: contentHash(JSON.stringify(approved)) }
+  const basis = analysisStageBinding(store, parent, analysis)
+  const wrapper = checkpoints.json.map(({ value }) => value as Stage).find(saved => saved.stage === 'elaboration' && saved.resultRef?.sha256 === resultRef.sha256)
+  const originalPlanRef = contentHash(JSON.stringify(plan))
+  const originalPlan = checkpoints.json.map(({ value }) => value as Stage).find(saved => saved.stage === 'partition-plan' && saved.resultRef?.sha256 === originalPlanRef)
+  const composition = elaborationComposedBinding(store, parent, origin, approved, composed, checkpoints)
+  if (!basis?.readSetDigest || !basis.baselineSelectionRef || !wrapper || !composition || originalPlan?.readSetDigest !== basis.readSetDigest
+    || wrapper.readSetDigest !== basis.readSetDigest || wrapper.baselineSelectionRef?.sha256 !== basis.baselineSelectionRef.sha256
+    || originalPlan.baselineSelectionRef?.sha256 !== basis.baselineSelectionRef.sha256) return null
+  const before = JSON.parse(readEvidence(commonDir, basis.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection
+  const initial = { ...parent, scope: policy.executionScope, readSetDigest: basis.readSetDigest }
+  const p1 = parent.contractScopeExpansions?.find(expansion => expansion.evidenceRef.sha256 === resultRef.sha256)
+  if (!p1 || !crossFreezeApprovedScopeExpansion(store, parent, initial, previous, before)) return null
+  return { parent, origin, plan, approved, resultRef, analysis, basis, before, initialScope: initial.scope }
+}
+
+/** 同操作续试可经已登记的P1副本回到真正生成和独审的正式父操作。 */
+function sealedWriterRetryBase(store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, base: ApprovedElaborationSource, composed: ComposedInputRef, checkpointsFor: (owner: SyncOperation, attempt: SyncAttempt) => SyncCheckpointStageView): ReturnType<typeof sealedWriterRetrySource> {
+  if (!operation.retryOf || base.operationId !== operation.id && base.operationId !== operation.retryOf) return null
+  const prior = store.readAttempt(base.attemptId)
+  if (base.operationId === operation.retryOf) return sealedWriterRetrySource(store, operation, prior, composed, checkpointsFor(store.readOperation(base.operationId), prior))
+  if (prior.candidate) return null
+  const checkpoints = checkpointsFor(operation, prior)
+  type ParentRef = { fromOperationId: string; fromAttemptId: string }
+  type WholeProof = ParentRef & { operationId: string; inputId: string; policyDigest: string; evidenceRef: BlobRef; candidateDigest: string }
+  type AnalysisProof = ParentRef & { sealedWriterRetry?: true; analysisRef: BlobRef; baselineSelectionRef?: BlobRef }
+  const wholeProof = stage<WholeProof>(store, operation, prior, 'elaboration-provenance', 'automatic', checkpoints, () => true)
+  const analysisProof = stage<AnalysisProof>(store, operation, prior, 'analysis-provenance', 'automatic', checkpoints, () => true)
+  if (wholeProof?.fromOperationId !== operation.retryOf && analysisProof?.sealedWriterRetry !== true) return null
+  const reject = (message: string): never => fail('sealed_writer_retry_binding', message, [base.resultRef])
+  if (prior.operationId !== operation.id || prior.number > attempt.number
+    || prior.id !== attempt.id && (!['failed', 'superseded', 'settled'].includes(prior.status) || store.listResources(prior.id).some(resource => resource.phase !== 'removed'))
+    || prior.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_') || dispatch.purpose.startsWith('elaboration_'))
+    || canonical(prior.composedInput) !== canonical(composed) || prior.baselineSelectionDigest !== operation.baselineSelection?.digest
+    || wholeProof?.fromOperationId !== operation.retryOf || analysisProof?.sealedWriterRetry !== true
+    || wholeProof.fromOperationId !== analysisProof.fromOperationId || wholeProof.fromAttemptId !== analysisProof.fromAttemptId)
+    return reject('本操作的封口副本缺少同一已结算正式父来源')
+  const parent = store.readOperation(operation.retryOf), origin = store.readAttempt(wholeProof.fromAttemptId)
+  const source = sealedWriterRetrySource(store, operation, origin, composed, checkpointsFor(parent, origin))
+  const whole = partitionStage<SavedElaboration>(store, operation, prior, 'elaboration', undefined, checkpoints)
+  const plan = partitionStage<SyncPartitionPlan>(store, operation, prior, 'partition-plan', undefined, checkpoints)
+  const analysis = source && stage<CodeBehaviorAnalysis>(store, operation, prior, 'analysis', 'automatic', checkpoints, wrapper =>
+    wrapper.readSetDigest === source.basis.readSetDigest && wrapper.baselineSelectionRef?.sha256 === source.basis.baselineSelectionRef?.sha256)
+  if (!source || whole?.resultRef.sha256 !== base.resultRef.sha256 || source.resultRef.sha256 !== base.resultRef.sha256
+    || canonical(plan?.result) !== canonical(source.plan) || canonical(analysis) !== canonical(source.analysis)
+    || !elaborationComposedBinding(store, operation, prior, whole.result, composed, checkpoints)
+    || canonical(partitionStage<WholeProof>(store, operation, prior, 'elaboration-provenance', undefined, checkpoints)?.result) !== canonical({ operationId: operation.id, inputId: operation.input.id, policyDigest: operation.policyDigest, fromOperationId: parent.id, fromAttemptId: origin.id, evidenceRef: source.resultRef, candidateDigest: source.approved.candidateDigest })
+    || canonical(partitionStage<AnalysisProof>(store, operation, prior, 'analysis-provenance', undefined, checkpoints)?.result) !== canonical({ fromOperationId: parent.id, fromAttemptId: origin.id, analysisRef: source.basis.resultRef, baselineSelectionRef: source.basis.baselineSelectionRef, sealedWriterRetry: true }))
+    return reject('封口副本的原计划、组合输入、P0或全图来源失配')
+  for (const member of source.approved.partitionEvidence ?? []) {
+    const key = `partition:${member.partitionId}:elaboration`
+    const local = partitionStage<SavedElaboration>(store, operation, prior, key, undefined, checkpoints)
+    const proof = partitionStage<ParentRef & { resultRef: BlobRef }>(store, operation, prior, `${key}:provenance`, undefined, checkpoints)
+    if (local?.resultRef.sha256 !== member.resultRef.sha256 || canonical(proof?.result) !== canonical({ fromOperationId: parent.id, fromAttemptId: origin.id, resultRef: member.resultRef }))
+      return reject(`封口副本的 ${member.partitionId} 缺少原已审局部来源`)
+  }
+  return source
+}
+
 function* crossFreezeRetryOwners(store: SyncStore, operation: SyncOperation, scopeBasis?: 'approved-expansion'): Generator<SyncOperation> {
   yield operation
   if (!operation.retryOf) return
@@ -2989,12 +3103,15 @@ function* approvedBehaviorPartitionAuthentication(store: SyncStore, operation: S
   const inline = options?.inlineV1Repair === true
   if (inline && p0.operationId !== operation.id) return reject('原inline P0 whole生产者必须属于同operation')
   if (p0.number > attempt.number || p0.composedInput?.contentDigest !== whole.composedDigest) return reject('原P0实际attempt不是同组合输入的更早来源')
-  const inherited = stage<{ fromOperationId?: string; fromAttemptId: string; analysisRef: BlobRef }>(store, operation, p0, 'analysis-provenance', 'evidence', readIndex(p0))
+  const inherited = stage<{ fromOperationId?: string; fromAttemptId: string; analysisRef: BlobRef; sealedWriterRetry?: true }>(store, operation, p0, 'analysis-provenance', 'evidence', readIndex(p0))
   if (inline && inherited && ((inherited.fromOperationId ?? operation.id) !== operation.id || store.readAttempt(inherited.fromAttemptId).operationId !== operation.id))
     return reject('原inline P0 whole provenance必须属于同operation')
   if (inherited?.fromOperationId && inherited.fromOperationId !== operation.id) {
-    const parent = reviewHandoffParent(store, operation), previous = store.readAttempt(inherited.fromAttemptId)
+    const previous = store.readAttempt(inherited.fromAttemptId)
+    const sealed = inherited.sealedWriterRetry && p0.composedInput && sealedWriterRetrySource(store, operation, previous, p0.composedInput, readIndex(previous))
+    const parent = inherited.sealedWriterRetry ? sealed ? sealed.parent : null : reviewHandoffParent(store, operation)
     if (parent?.id !== inherited.fromOperationId || previous.operationId !== parent.id || inherited.analysisRef.sha256 !== evidence.ref.sha256
+      || inherited.sealedWriterRetry && (!sealed || canonical(sealed.plan) !== canonical(plan) || sealed.basis.resultRef.sha256 !== evidence.ref.sha256)
       || !['failed', 'superseded', 'settled'].includes(previous.status) || previous.composedInput?.contentDigest !== whole.composedDigest) return reject('原P0全图引用缺少精确直接父候选来源')
     return yield* approvedBehaviorPartitionAuthentication(store, parent, previous, plan, evidence, owners, { ...options, readIndex })
   }
@@ -3603,7 +3720,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         fail('accepted_implementation_plan_binding', '最终候选缺少原 Native 文件规划或完整等价输入')
       await authenticateGenerationBuilderSet(store, source.operation, source.attempt, generated, candidate, async () => {
         store.renewLease(fence!, leaseMs); await yieldToControl()
-      })
+      }, options.nativeExecution?.runtime?.readRecord)
     }
     const inherited = generated.partitionEvidence?.filter(member => member.inheritedReview) ?? []
     if (inherited.length) {
@@ -3980,6 +4097,38 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       }
       if (locationFailureAttempt && reviewContinuation?.attempt.id !== locationFailureAttempt) fail('review_source_binding', '原独审引用错误缺少相同候选与真实已结算审查原件')
       if (handoffParent && !reviewContinuation && !store.listAttempts(operation.id).some(prior => stage<SavedGeneration>(store, operation, prior, 'generation')?.candidate)) fail('review_handoff_binding', '显式交接未认证原候选的可续审分区，不能重做P0/P1')
+      let sealedWriterRetry: ReturnType<typeof sealedWriterRetrySource> = null
+      const sealedWriterLocals = new Map<string, SavedElaboration>()
+      if (!reviewContinuation && !readonlyOwnerRepair && !refinement && readonlyBase
+        && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_') || dispatch.purpose.startsWith('elaboration_'))) {
+        sealedWriterRetry = sealedWriterRetryBase(store, operation, attempt, readonlyBase, view.composed, historyCheckpoints)
+        if (sealedWriterRetry) {
+          const { parent, origin, plan, analysis, basis, before, initialScope } = sealedWriterRetry
+          const originalView = await readInput(operation.input, options.plan, parent.previousBaselinePair, parent.requestBlob, before, initialScope.paths)
+          if (originalView.readSetDigest !== basis.readSetDigest || !composedBeforeNullExpansionMatches(originalView.composed, view.composed, before.digest)
+            || analysis.partitionCoverage?.planDigest !== plan.digest || canonical(analysis.partitionEvidence?.map(owner => owner.partitionId)) !== canonical(plan.partitions.map(owner => owner.id)))
+            fail('sealed_writer_retry_binding', '原P0/P1没有精确的冻结组合、读集或分区覆盖')
+          const owners = analysis.partitionEvidence!.map(owner => ({ ...owner, wholeAnalysisRef: basis.resultRef }))
+          const proof = approvedBehaviorPartitionAuthentication(store, parent, origin, plan, { ref: basis.resultRef, analysis }, owners)
+          for (let step = proof.next(); ; step = proof.next()) {
+            if (step.done) {
+              if (!step.value) fail('sealed_writer_retry_binding', '原P0缺少各owner的实际Native分析和独审')
+              break
+            }
+            await renewReadonlyRecovery()
+          }
+          const history = readonlyElaborationHistory(store, parent, prior => historyCheckpoints(parent, prior))
+          for (const member of sealedWriterRetry.approved.partitionEvidence ?? []) {
+            await renewReadonlyRecovery()
+            const key = `partition:${member.partitionId}:elaboration`
+            const source = reviewedReadonlyLocalSource(store, parent, origin, key, member.resultRef, sealedWriterRetry.resultRef, 0, history)
+            if (source.result.partitionBinding?.planDigest !== plan.digest || source.result.partitionBinding.partitionId !== member.partitionId
+              || !authenticatedApprovedElaboration(store, source.owner, source.approvalAttempt, source.result, { allowDeferredImplementation: true }))
+              fail('sealed_writer_retry_binding', '原已审P1缺少该owner的Native生成和独审', [member.resultRef])
+            sealedWriterLocals.set(key, source.result)
+          }
+        }
+      }
       const runner = options.runner ? injectedRunner(store, fence, options.runner) : createAttemptRunner(store, fence, { retireSettledWorktrees: true, ...options.nativeExecution })
       if (options.plan.version === 'sync-coordinator-v2' && options.plan.agentWorkflow === 'native-worktree-v1'
           && isCommittedApprovalOrigin(operation.origin) && !operation.retryOf && !operation.requestBlob && operation.input.captureKind === 'commit'
@@ -4004,6 +4153,16 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         return readonlySourceHistory
       }
       const readonlyAccepted = (key: string, binding: NonNullable<ElaborationResult['partitionBinding']>, inputDigest: string): SavedElaboration | null => {
+        if (sealedWriterRetry) {
+          const { parent, origin, approved, resultRef } = sealedWriterRetry
+          const member = approved.partitionEvidence?.find(item => item.partitionId === binding.partitionId)
+          const local = sealedWriterLocals.get(key)
+          if (!member || !local || canonical(local.partitionBinding) !== canonical(binding) || (local.readonlySpecRepair?.baseInputDigest ?? local.inputDigest) !== inputDigest)
+            fail('sealed_writer_retry_binding', '当前P1 owner与原全树封口的完整局部输入不同', [resultRef])
+          saveStage(store, fence!, `${key}:provenance`, { fromOperationId: parent.id, fromAttemptId: origin.id, resultRef: member.resultRef })
+          partitionCheckpoints.save(key, local)
+          return local
+        }
         const base = reviewContinuation?.elaboration ?? readonlyBase
         if (!base || readonlyActiveOwners.some(owner => owner.key === key)) return null
         if (base.operationId !== operation.id && reviewContinuation?.operation.id !== base.operationId) return null
@@ -5261,8 +5420,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           ? null : stage<T>(store, operation, store.readAttempt(attempt!.id), key),
         elaborationDraftTagged: (key, result) => elaborationDraftTagged(store, operation, store.readAttempt(attempt!.id), key, result),
         loadCrossFreezeImplementationPlan: (key, input, marker) => signal.aborted ? null : inheritedImplementationPlan(store, operation, key, input, marker),
-        loadCrossFreezeBuilder: (key, plan, input, request, marker) => signal.aborted ? Promise.resolve(null)
-          : inheritedGenerationBuilder(store, operation, key, plan, input, request, marker),
+        loadCrossFreezeBuilder: async (key, plan, input, request, marker) => {
+          if (signal.aborted) return null
+          const readPreparedRecord = options.nativeExecution?.runtime?.readRecord ?? readRecord
+          if (!marker && sealedWriterRetry) {
+            const previous = await preparedRetryBuilder(store, sealedWriterRetry, key, plan, input, request, readPreparedRecord)
+            if (previous) return previous
+          }
+          return inheritedGenerationBuilder(store, operation, key, plan, input, request, marker, readPreparedRecord)
+        },
         loadCompletedCandidateReview: (key, plan, input, candidate, builders, current, cache, specWritePaths) => {
           if (signal.aborted) return null
           verifyCandidate(operation.input.source.commonDir, candidate, cache.trees)
@@ -5552,6 +5718,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           return { prior, priorInput, wholeFileSourcePaths, repair: { ...(kind ? { kind, reviewEvidence: readonlyOwnerRepair!.reviewEvidence } : findings.every(issue => issue.citation) ? { applicability: round.candidate!.applicability } : {}), ...(renderBase ? { renderBase } : {}), baseInputDigest: inputDigest, candidateDigest: readonlyOwnerRepair!.candidateDigest, generationRef: readonlyOwnerRepair!.generationRef, acceptedRef: owner.resultRef, changes: prior.changes, output: round.output, review: round.review, findings } }
         },
         loadPartitionSealRepair: async (key, binding, inputDigest, input) => {
+          if (sealedWriterRetry) return null
           const source = await loadSealRepairSource()
           assertMaterialFence()
           const local = source?.locals.get(binding.partitionId), findings = source?.owners.get(binding.partitionId)
@@ -5637,6 +5804,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (options.plan.version === 'sync-coordinator-v2') {
         const plan = options.plan
         partitions = partitionCheckpoints.load<SyncPartitionPlan>('partition-plan')
+        if (sealedWriterRetry) {
+          if (partitions && canonical(partitions) !== canonical(sealedWriterRetry.plan)) fail('sealed_writer_retry_binding', '正式重试的P1计划与原封口计划不同')
+          if (!partitions) { partitions = sealedWriterRetry.plan; partitionCheckpoints.save('partition-plan', partitions) }
+        }
         if (reviewContinuation && !partitions) {
           partitions = reviewContinuation.plan
           partitionCheckpoints.save('partition-plan', partitions)
@@ -5751,6 +5922,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         let approved = stage<CodeBehaviorAnalysis>(store, operation, attempt, 'analysis')
         if (approved && challenged(approved)) approved = null
         if (approved) requireChallengedWholeApproval(store, operation, attempt, approved, p0ReviewChallenges)
+        if (sealedWriterRetry) {
+          const { parent, origin, analysis, basis } = sealedWriterRetry
+          if (challenged(analysis) || approved && canonical(approved) !== canonical(analysis)) fail('sealed_writer_retry_binding', '原冻结P0不满足本次正式复审或已有分析原件')
+          if (!approved) {
+            approved = analysis
+            saveStage(store, fence, 'analysis-provenance', { fromOperationId: parent.id, fromAttemptId: origin.id, analysisRef: basis.resultRef, baselineSelectionRef: basis.baselineSelectionRef, sealedWriterRetry: true })
+            saveStage(store, fence, 'analysis', approved, basis)
+          }
+        }
         if (!approved && reviewContinuation && reviewContinuation.operation.id !== operation.id) {
           const parent = reviewContinuation.operation, prior = reviewContinuation.attempt
           const original = stage<CodeBehaviorAnalysis>(store, parent, prior, 'analysis', 'evidence')
@@ -6035,6 +6215,11 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           continue
         }
         const { contracts: _contracts, graph: _graph, coverage: _coverage, ...compact } = result
+        if (sealedWriterRetry) {
+          const { parent, origin, approved, resultRef } = sealedWriterRetry
+          if (canonical(compact) !== canonical(approved)) fail('sealed_writer_retry_binding', '当前P1重新封口与原已审全图不同', [resultRef])
+          saveStage(store, fence, 'elaboration-provenance', { operationId: operation.id, inputId: operation.input.id, policyDigest: operation.policyDigest, fromOperationId: parent.id, fromAttemptId: origin.id, evidenceRef: resultRef, candidateDigest: approved.candidateDigest })
+        }
         elaboration = compact; saveStage(store, fence, 'elaboration', compact, !operation.baselineSelection ? { readSetDigest: operation.readSetDigest } : undefined, { composedTree: view.composed.tree, composedContentDigest: view.composed.contentDigest })
       }
       if (!elaboration.structurePassed || !elaboration.reviewPassed) {
@@ -6245,7 +6430,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
               if (prior.inheritedBuilder) {
                 const originalPlan = reviewPlanStage(store, builder.operation, builder.attempt, 'candidate-partition-plan')?.result
                 if (!originalPlan || !source.generation.inheritedBuilders?.some(item => item.partitionId === local.partition.id && item.resultRef.sha256 === builder.resultRef.sha256)
-                  || !await authenticateInheritedGenerationBuilder(store, builder.operation, originalPlan, key, localInput, prior, candidate))
+                  || !await authenticateInheritedGenerationBuilder(store, builder.operation, originalPlan, key, localInput, prior, candidate, options.nativeExecution?.runtime?.readRecord))
                   fail('accepted_builder_binding', '同候选续审缺少跨冻结构建原件或完整输入')
                 continue
               }

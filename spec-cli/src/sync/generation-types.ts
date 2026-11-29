@@ -127,7 +127,7 @@ export type CandidateReviewInheritance = {
 }
 
 export type GenerationBuilderInheritance = {
-  version: 'generation-builder-inheritance-v1'
+  version: 'generation-builder-inheritance-v1' | 'generation-builder-formal-retry-v1'
   bindingRef: BlobRef
   fromOperationId: string
   fromAttemptId: string

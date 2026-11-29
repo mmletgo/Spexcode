@@ -50,9 +50,9 @@ export function syncModelBinding(model?: string): { model?: string } {
 export async function resolveSyncModel(
   selection: string,
   nativeWorkflow: boolean,
-  { previouslyBound, nextAfter, sameGroupAs, testRunner = false }: {
+  { previouslyBound, quotaRetry, sameGroupAs, testRunner = false }: {
     previouslyBound?: string
-    nextAfter?: ManagedRoute
+    quotaRetry?: { route: ManagedRoute; failedSessionId: string }
     sameGroupAs?: ManagedRoute
     testRunner?: boolean
   } = {},
@@ -68,7 +68,7 @@ export async function resolveSyncModel(
   }
   if (!nativeWorkflow) throw new SyncApplicationError('sync_llm_manager_requires_native', 'llm-manager 需要原生工作树执行')
   if (!llmManagerRequested()) throw new SyncApplicationError('sync_llm_manager_config', '宿主尚未登记完整 LLM Manager 配置')
-  const route = await resolveManagedRoute(nextAfter, sameGroupAs).catch(error => {
+  const route = await resolveManagedRoute(quotaRetry?.route, sameGroupAs, quotaRetry?.failedSessionId).catch(error => {
     if (error instanceof LlmManagerHostError) throw new SyncApplicationError(error.code, 'LLM Manager 未能完成正式选路')
     throw error
   })

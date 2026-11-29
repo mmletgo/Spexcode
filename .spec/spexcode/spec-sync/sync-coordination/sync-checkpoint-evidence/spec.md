@@ -21,7 +21,7 @@ P1 的 Grok 只读独审若在原生回合发布前获 Manager 确认额度结�
 
 P1 只读独审的 `cancellation_pending` 在正式停止后按原请求和身份认证。原正式资源须见到同次 `created/cancelling`，且该检查点无结果、失败签名或停止回执。已有公开回合须核对原启动和回合身份。Grok 在回合未发布时须有原调用已请求、thread/turn 始终空缺的正式记录，并沿 [[grok-structured-runtime]] 核对实际原生启动、取消及停止原件。核对后续 canonical Native 的取消终态、原中断消息、精确停止回执和原只读归档。该来源供同候选续审，原检查点和未批准状态保持。
 
-托管线路切换的正式额度重试以唯一实际失败资源为游标。核对同 operation、attempt、generation、输入、请求摘要、持久派发路线、候选和原生精确停止；缺证或歧义不派发。记录了派发级路线的 attempt 还须核对协调器选定的失败引用。未记录派发级路线的历史资源仍核对原准入路线和实际额度结算。
+托管线路切换的正式额度重试以唯一实际失败资源的路线和会话 ID 为游标。核对同 operation、attempt、generation、输入、请求摘要、持久派发路线、候选和原生精确停止；缺证或歧义不派发。记录了派发级路线的 attempt 还须核对协调器选定的失败引用。未记录派发级路线的历史资源仍核对原准入路线和实际额度结算。
 
 含analysisOnlyPartitions的全局P1读取另核共同whole P0、同计划、每区精确原P0 ref/正文及两种分区证据的完整互斥并集，并用同一聚合算法重算新inputDigest。仅分析P0 ref保活为JSON证据，不作为P1 round或raw；原局部强认证继续仅沿partitionEvidence进行。
 
@@ -36,6 +36,8 @@ P1 只读独审的 `cancellation_pending` 在正式停止后按原请求和身�
 先收集认证结果再赋予JSON材料阶段权限；历史flat材料的解析错误只在精确强失败来源证明其为raw时豁免，任何未认证SyntaxError仍抛出，role本身不能隐藏坏材料。全部协调stage扫描与应用证据BFS共用该边界；raw只返回明确untrusted_final/text/SHA投影，不解析或追踪其正文中的伪引用。旧业务输入/授权/schema/只读范围与预算、调用、停止和交付门保持。
 
 正式重试逐字复用已审P1局部时，嵌套repairDiagnostics沿同一分区、批准resultRef及正式复用provenance回溯到原操作与原失败resultRef。每次回溯核对冻结输入、政策、读取范围和attempt归属，再用原Native资源与原owner认证旧拒稿。其原摘要与不可信角色保留；直接的rounds、其它owner、错误来源或未批准候选仍走原拒绝门禁。
+
+整体候选形成前的正式实现重试沿 [[sync-coordinator]] 的原 P0、同 owner 局部来源和已通过的全局封口认证嵌套诊断。允许程序已确认只递延实现的原 `repair`。沿原 ingress、P1 业务扩域及实际文件规划的空路径扩域回到原读取集和选择，并逐值匹配原失败结果、组合树与已结算尝试。历史诊断链即使没有拒绝 final 的 raw 附件，也须经过该来源证明。有 raw 附件时仍按原 Native 失败、只读身份和字节强校验。
 
 已审 P1 扩域后，读取前一阶段的局部批准须核对原 selection、readSet、同阶段全局聚合中的精确局部引用，以及正式 scope expansion 原件。原组合树和正文身份必须保持，新增资源只允许未初始化绑定。同一操作后续 attempt 可沿正式复用引用找到完成扩域的来源。旧拒稿仍按扩域前冻结的 scope、组合与正式复用链认证，不能将扩域后的业务权限赋给原诊断。
 

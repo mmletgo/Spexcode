@@ -9,7 +9,7 @@ import { sessionIdForCreateKey } from '../sessions.js'
 import { rejectedFinalOutput } from '../session-structured-policy.js'
 import { SyncApplication } from './application.js'
 import type { SyncOperationDetail } from './application.js'
-import { managedQuotaFailureRef, readManagedQuotaRetryRoute, readSyncCheckpoints, syncCheckpointArtifacts } from './checkpoint-evidence.js'
+import { managedQuotaFailureRef, readManagedQuotaRetryCursor, readSyncCheckpoints, syncCheckpointArtifacts } from './checkpoint-evidence.js'
 import type { NativeRunCheckpoint, NativeRunPlan } from './native-run.js'
 import type { DispatchPlan, SyncAttempt, SyncOperation, SyncResourceRecord } from './operation-types.js'
 import { contentHash, writeEvidence } from './snapshot.js'
@@ -118,21 +118,21 @@ test('Manager正式额度重试只沿被采纳的唯一已结算派发游标', t
     attempt.dispatchPlans.push(dispatch)
     return { ref, dispatch }
   }
-  assert.equal(readManagedQuotaRetryRoute(store, operation, attempt), undefined, '缺少真实会话不能取得游标')
-  add('legacy', fallback, 'provider_quota_exhausted', true)
-  assert.deepEqual(readManagedQuotaRetryRoute(store, operation, attempt), fallback, '有实际会话的旧准入可作历史游标')
+  assert.equal(readManagedQuotaRetryCursor(store, operation, attempt), undefined, '缺少真实会话不能取得游标')
+  const legacy = add('legacy', fallback, 'provider_quota_exhausted', true)
+  assert.deepEqual(readManagedQuotaRetryCursor(store, operation, attempt), { route: fallback, failedSessionId: legacy.dispatch.session!.sessionId }, '有实际会话的旧准入可作历史游标')
   const unrelated = add('unrelated', fallback, 'failed')
   const actual = add('actual', preferred, 'provider_quota_exhausted')
-  const next = add('other-quota', fallback, 'provider_quota_exhausted')
-  assert.equal(readManagedQuotaRetryRoute(store, operation, attempt), undefined, '并发额度失败不能自行猜测采用哪个')
+  const next = add('other-quota', preferred, 'provider_quota_exhausted')
+  assert.equal(readManagedQuotaRetryCursor(store, operation, attempt), undefined, '并发额度失败不能自行猜测采用哪个')
   assert.equal(managedQuotaFailureRef(store, operation, attempt, { code: 'provider_quota_exhausted', sessionId: unrelated.dispatch.session!.sessionId }), undefined)
   const ref = managedQuotaFailureRef(store, operation, attempt, { code: 'provider_quota_exhausted', sessionId: actual.dispatch.session!.sessionId })
   assert.deepEqual(ref, actual.ref)
   attempt.failure!.evidenceRefs = [unrelated.ref, actual.ref]
-  assert.deepEqual(readManagedQuotaRetryRoute(store, operation, attempt), preferred, '采用派发实际模型')
+  assert.deepEqual(readManagedQuotaRetryCursor(store, operation, attempt), { route: preferred, failedSessionId: actual.dispatch.session!.sessionId }, '同路线并发失败时采用协调器选定的实际会话')
   attempt.failure!.evidenceRefs.push(next.ref)
-  assert.equal(readManagedQuotaRetryRoute(store, operation, attempt), undefined, '拒绝歧义游标')
+  assert.equal(readManagedQuotaRetryCursor(store, operation, attempt), undefined, '拒绝歧义游标')
   actual.dispatch.managedModel = operation.model
   attempt.failure!.evidenceRefs = [actual.ref]
-  assert.equal(readManagedQuotaRetryRoute(store, operation, attempt), undefined, '路线必须与原生请求摘要对应')
+  assert.equal(readManagedQuotaRetryCursor(store, operation, attempt), undefined, '路线必须与原生请求摘要对应')
 })
