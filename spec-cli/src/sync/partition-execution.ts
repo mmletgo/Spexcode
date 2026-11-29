@@ -34,6 +34,7 @@ export type PartitionCheckpoints = {
   load<T>(key: string): T | null
   historicalCoverage?(digest: string): HistoricalCoverageCheck
   loadCandidateReviewRepair?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, cache: GenerationReadCache): Promise<GenerationInput['reviewRepair'] | null>
+  loadCrossFreezeBuilder?(key: string, plan: SyncPartitionPlan, input: GenerationInput, request: ElaborationSessionRequest, existing?: GenerationResult['inheritedBuilder']): ReturnType<NonNullable<GenerationOptions['loadBuilder']>>
   loadCompletedCandidateReview?(key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: NonNullable<GenerationResult['candidate']>, builders: readonly ElaborationTrace[], current: Omit<GenerationResult, 'candidateFiles'> | undefined, cache: GenerationReadCache, specWritePaths: readonly string[]): Omit<GenerationResult, 'candidateFiles'> | null
   elaborationDraftTagged?(key: string, result: Omit<ElaborationResult, 'contracts' | 'graph' | 'coverage'>): boolean
   loadBehaviorDraftMaterial?(key: string, planDigest: string, purpose: string, schemaDigest: string, inputDigest: string, request: CodeBehaviorMaterialRequest, existingDraft?: ElaborationDraft): ElaborationDraftMaterial | null | Promise<ElaborationDraftMaterial | null>
@@ -951,14 +952,23 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
     return { status: input.signal?.aborted ? 'cancelled' : cause.code === 'unsupported' ? 'unsupported' : 'repair', inputId: input.snapshot.id, inputDigest: '', candidate: null, candidateFiles: null, output: planned, reviewOutput: null, review: null, validationFindings: [], traces: planned.traces, candidateValidated: false, reviewPassed: false, runtimeVerification: 'not_run', delivery: 'not_applied', failure: { code: cause.code ?? 'implementation_plan_invalid', message: cause.message ?? String(error), ...(cause.sessionId ? { sessionId: cause.sessionId, ...(cause.threadId ? { threadId: cause.threadId } : {}), ...(cause.turnId ? { turnId: cause.turnId } : {}), ...(cause.requestKey ? { requestKey: cause.requestKey, inputDigest: cause.inputDigest } : {}) } : {}) } }
   }
   const prepared = specOnly || options.reviewCandidate ? [] : await mapSyncPartitions(locals, maxParallel, input.signal, async local => {
-    const key = `partition:${local.partition.id}:generation`, saved = checkpoints.load<GenerationResult>(key)
-    if (saved) return saved
-    const result = await runGeneration(local.input, { ...options, beforeFreezeCandidate: undefined, prepareOnly: true })
+    const key = `partition:${local.partition.id}:generation`, saved = checkpoints.load<Omit<GenerationResult, 'candidateFiles'>>(key)
+    if (saved && !saved.inheritedBuilder) return saved
+    const result = await runGeneration(local.input, { ...options, beforeFreezeCandidate: undefined, prepareOnly: true,
+      ...(saved ? { runner: async () => { throw Object.assign(new Error('已记录的跨冻结构建缺少原 Git、Native 或等价任务证明'), { code: 'accepted_builder_binding' }) } } : {}),
+      loadBuilder: (frozen, request) => checkpoints.loadCrossFreezeBuilder?.(key, plan, frozen, request, saved?.inheritedBuilder) ?? Promise.resolve(null),
+    })
     if (result.status === 'prepared') for (const change of result.preparedChanges!.changes) {
       if (!within(change.path, local.input.allowedScope.paths) || !input.nativeWorktree && change.beforeDigest !== null && !local.input.files.has(change.path)) reject(`分区补丁越过读取/写入范围: ${change.path}`)
       if (change.path.startsWith('.spec/') && !local.input.elaboratedSpecs.some(spec => spec.path === change.path) && !local.input.nodeChanges?.some(item => item.from.path === change.path || item.action === 'move' && item.to.path === change.path)) reject(`分区不能改写只读Spec: ${change.path}`)
     }
     const { candidateFiles: _files, ...compact } = result
+    if (saved) {
+      if (contentHash(JSON.stringify(saved)) !== contentHash(JSON.stringify(compact)))
+        throw Object.assign(new Error('跨冻结构建检查点缺少原 Git、Native 或同一程序导入差量'), { code: 'accepted_builder_binding' })
+      return saved
+    }
+    if (compact.inheritedBuilder) checkpoints.save(`${key}:input`, freezeGenerationInput(local.input, false).inputEvidence)
     checkpoints.save(key, compact)
     return compact
   })
@@ -991,7 +1001,10 @@ export async function generateSyncPartitions(input: GenerationInput, plan: SyncP
   if (specOnly && actualTreeDiff(verifySnapshot(input.snapshot), verifyCandidate(commonDir, candidate)).some(change => !input.elaboratedSpecs.some(spec => spec.path === change.path))) reject('代码提交方向只能替换本次已审Spec；组合基树改变其它真实source/tests或配置时先结算冲突，禁止反向写代码或测试')
   const validationFindings = [...await options.validateCandidate(candidate)]
   const builders = options.builderTraces ? [...options.builderTraces] : [...planned.traces, ...prepared.flatMap(result => result.traces)]
-  const base: GenerationResult = { fileWriterPlanRef: writeEvidence(commonDir, planned), status: 'repair', inputId: input.snapshot.id, inputDigest: contentHash(JSON.stringify({ partitionPlanDigest: plan.digest, candidateDigest: candidate.digest })), candidate, candidateFiles: null, output: { version: 'sync-files-v1', changes }, reviewOutput: null, review: null, validationFindings, traces: builders, candidateValidated: false, reviewPassed: false, runtimeVerification: 'not_run', delivery: 'not_applied', failure: null }
+  const inheritedBuilders = options.inheritedBuilders ?? prepared.flatMap((result, index) => result.inheritedBuilder
+    ? [{ partitionId: locals[index].partition.id, resultRef: writeEvidence(commonDir, result) }] : [])
+  const base: GenerationResult = { ...(inheritedBuilders.length ? { inheritedBuilders } : {}),
+    fileWriterPlanRef: writeEvidence(commonDir, planned), status: 'repair', inputId: input.snapshot.id, inputDigest: contentHash(JSON.stringify({ partitionPlanDigest: plan.digest, candidateDigest: candidate.digest })), candidate, candidateFiles: null, output: { version: 'sync-files-v1', changes }, reviewOutput: null, review: null, validationFindings, traces: builders, candidateValidated: false, reviewPassed: false, runtimeVerification: 'not_run', delivery: 'not_applied', failure: null }
   if (validationFindings.some(finding => finding.severity === 'error')) return base
   base.candidateValidated = true
   const reviews = dispatch.reviews

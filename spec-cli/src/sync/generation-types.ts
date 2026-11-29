@@ -1,7 +1,7 @@
 import type { CodeBehaviorEvidence, ContractNodeChange, GenerationDirection } from './writeback-types.js'
 import type { Acceptance, Contract, ContractFinding } from '@spexcode/spec-core/contracts'
-import type { ElaborationFact, ElaborationRunner, ElaborationSessionRequest, ElaborationTrace } from './elaboration-types.js'
-import type { CandidateRef, ComposedInputRef, InputSnapshot, SyncScope } from './operation-types.js'
+import type { ElaborationFact, ElaborationRunner, ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace } from './elaboration-types.js'
+import type { BlobRef, CandidateRef, ComposedInputRef, InputSnapshot, SyncScope } from './operation-types.js'
 import type { CandidateChanges } from './candidate.js'
 import type { SnapshotManifest, TreeEntry } from './snapshot.js'
 import type { SyncCoordinatorPlan } from './coordinator-types.js'
@@ -83,7 +83,9 @@ export type GenerationOptions = {
   /** 既有最终分区dispatch推导的P2 Spec写范围；只读返P1定位早验不改变冻结输入。 */
   reviewSpecWritePaths?: readonly string[]
   implementationPolicy?: { writePaths: readonly string[]; sourcePaths: readonly string[] }
-  beforePartitionGeneration?: (paths: readonly string[], evidenceRef: import('./operation-types.js').BlobRef) => Promise<{ scope: SyncScope; composed?: ComposedInputRef }>
+  beforePartitionGeneration?: (paths: readonly string[], evidenceRef: BlobRef) => Promise<{ scope: SyncScope; composed?: ComposedInputRef }>
+  loadBuilder?: (input: GenerationInput, request: ElaborationSessionRequest) => Promise<GenerationBuilderMaterial | null>
+  inheritedBuilders?: GenerationResult['inheritedBuilders']
   validateCandidate: (candidate: CandidateRef) => Promise<readonly ContractFinding[]>
   /** 必须在 native 派发前完成持久登记；native 身份绑定由 runner 包装者负责。 */
   onDispatch?: (request: ElaborationSessionRequest) => Promise<void>
@@ -102,6 +104,8 @@ export type GenerationResult = {
   fileWriterPlanRef?: import('./operation-types.js').BlobRef
   p2SpecWritePaths?: string[]
   preparedChanges?: CandidateChanges
+  inheritedBuilder?: GenerationBuilderInheritance
+  inheritedBuilders?: { partitionId: string; resultRef: BlobRef }[]
   partitionEvidence?: { partitionId: string; candidateDigest: string; review: GenerationReview; traces: ElaborationTrace[]; inheritedReview?: CandidateReviewInheritance }[]
   output: unknown
   reviewOutput: unknown
@@ -120,4 +124,20 @@ export type CandidateReviewInheritance = {
   version: 'candidate-review-inheritance-v1'; bindingRef: import('./operation-types.js').BlobRef
   fromOperationId: string; fromAttemptId: string; resultRef: import('./operation-types.js').BlobRef
   projectionDigest: string
+}
+
+export type GenerationBuilderInheritance = {
+  version: 'generation-builder-inheritance-v1'
+  bindingRef: BlobRef
+  fromOperationId: string
+  fromAttemptId: string
+  resultRef: BlobRef
+  projectionDigest: string
+}
+
+export type GenerationBuilderMaterial = {
+  proof: GenerationBuilderInheritance
+  request: ElaborationSessionRequest
+  native: ElaborationSessionResult
+  trace: ElaborationTrace
 }

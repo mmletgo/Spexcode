@@ -39,9 +39,9 @@ import { implementationGenerationDispatch, completeSyncPartitionPlan, analyzeSyn
 import type { FileWriterPlan, PartitionCheckpoints, PartitionAnalysisFailure, PartitionAnalysisFailures, P0ApprovalCheck } from './partition-execution.js'
 import { planSyncPartitions } from './partitioning.js'
 import type { SyncPartitionPlan } from './partitioning.js'
-import { contractOmissionBound, freezeGenerationInput, generationReviewRequest, generationStageTree, restoreGenerationInput, reviewError, verifyGenerationReviewDraft, runGeneration } from './generation.js'
+import { contractOmissionBound, freezeGenerationInput, generationBuilderApprovalDigest, generationBuilderChangesMatch, generationReviewRequest, generationStageTree, restoreGenerationInput, reviewError, verifyGenerationReviewDraft, runGeneration } from './generation.js'
 import type { GenerationReadCache } from './generation.js'
-import type { CandidateReviewInheritance, GenerationFinding, GenerationInput, GenerationResult, StoppedCandidateReviewDraft } from './generation-types.js'
+import type { CandidateReviewInheritance, GenerationBuilderInheritance, GenerationBuilderMaterial, GenerationFinding, GenerationInput, GenerationResult, StoppedCandidateReviewDraft } from './generation-types.js'
 import { captureStageDraft, overlayStageTree, readStageDraft, readStoppedPhysicalDraft, StageDraftCommitMissingError, stageWorktree, StoppedPhysicalDraftSidecarsError, StoppedPhysicalDraftStatusError, verifyStageResult, type StageDraftMaterialRequest, type StageWorktree } from './stage-worktree.js'
 import { createAttemptRunner, hasSettledGrokP0ExitFailure, hasSettledManagerReservationRejection, hasSettledNativeRpcFailure, hasSettledNativeTurnTransportFailure, matchesNativeDispatchModel, pinSyncNativeRequest } from './native-run.js'
 import type { NativeRunCheckpoint, NativeRunPlan, NativeRunRecord } from './native-run.js'
@@ -1118,20 +1118,120 @@ function carriedChallengeReviewDraft(store: SyncStore, operation: SyncOperation,
 }
 
 /** 续审不伪造prepared记录；沿既有计划provenance回到真实builder所在attempt。 */
-function generationBuilderSource(store: SyncStore, operation: SyncOperation, origin: SyncAttempt, key: string, candidate: CandidateRef, plan: SyncPartitionPlan): { attempt: SyncAttempt; result: SavedGeneration } {
+function generationBuilderSource(store: SyncStore, operation: SyncOperation, origin: SyncAttempt, key: string, candidate: CandidateRef, plan: SyncPartitionPlan): { operation: SyncOperation; attempt: SyncAttempt; result: SavedGeneration; resultRef: BlobRef } {
   for (;;) {
     const source = partitionStage<SavedGeneration>(store, operation, origin, key)
-    if (source) return { attempt: origin, result: source.result }
-    const provenance = partitionStage<{ fromAttemptId: string; resultRef: BlobRef }>(store, operation, origin, 'review-plan-provenance')?.result
+    if (source) return { operation, attempt: origin, ...source }
+    const provenance = partitionStage<{ fromOperationId?: string; fromAttemptId: string; resultRef: BlobRef }>(store, operation, origin, 'review-plan-provenance')?.result
     if (!provenance) fail('review_source_binding', '原候选缺少builder原件及真实续审provenance')
     const previous = store.readAttempt(provenance.fromAttemptId)
     const current = partitionStage<SavedGeneration>(store, operation, origin, 'generation')?.result
-    const prior = previous.operationId === operation.id && previous.number < origin.number && ['failed', 'superseded', 'settled'].includes(previous.status) ? partitionStage<SavedGeneration>(store, operation, previous, 'generation')?.result : null
-    const selected = prior && reviewPlanStage(store, operation, previous, 'partition-plan')
+    const previousOwner = previous.operationId === operation.id && previous.number < origin.number ? operation : reviewHandoffParent(store, operation)
+    const prior = previousOwner?.id === previous.operationId && (provenance.fromOperationId ?? operation.id) === previousOwner.id && ['failed', 'superseded', 'settled'].includes(previous.status)
+      ? partitionStage<SavedGeneration>(store, previousOwner, previous, 'generation')?.result : null
+    const selected = prior && reviewPlanStage(store, previousOwner!, previous, 'partition-plan')
     const builders = (result: SavedGeneration): ElaborationTrace[] => result.traces.filter(trace => trace.purpose !== 'code_review')
     if (!current?.candidateValidated || !prior?.candidateValidated || canonical(current.candidate) !== canonical(candidate) || canonical(prior.candidate) !== canonical(candidate) || current.fileWriterPlanRef?.sha256 !== prior.fileWriterPlanRef?.sha256 || canonical(builders(current)) !== canonical(builders(prior)) || !selected || selected.resultRef.sha256 !== provenance.resultRef.sha256 || canonical(selected.result) !== canonical(plan)) fail('review_source_binding', 'builder来源链的候选/计划/真实trace或原文件计划已改变')
+    operation = previousOwner!
     origin = previous
   }
+}
+
+async function inheritedGenerationBuilder(
+  store: SyncStore, operation: SyncOperation, key: string, plan: SyncPartitionPlan, input: GenerationInput, request: ElaborationSessionRequest,
+  marker?: GenerationBuilderInheritance,
+): Promise<GenerationBuilderMaterial | null> {
+  const projection = generationBuilderApprovalDigest(input, request)
+  if (!projection) return null
+  const partitionId = key.slice('partition:'.length, -':generation'.length)
+  const local = plan.partitions.find(partition => partition.id === partitionId)
+  if (!local) return null
+  const locked = marker ? findLockedCrossFreezeSource(store, operation, marker.bindingRef)?.selected
+    : readLockedCrossFreezeSource(store, store.readOperation(operation.id))
+  if (!locked) return null
+  const old = locked.source.operation, commonDir = operation.input.source.commonDir
+  const reviewKey = `partition:${partitionId}:candidate-review`
+  const localPlan = (plan: SyncPartitionPlan) => ({ partition: plan.partitions.find(partition => partition.id === partitionId),
+    dependencies: plan.dependencies.filter(edge => edge.from === partitionId || edge.to === partitionId) })
+  for (const prior of [...locked.source.attempts].reverse()) {
+    const aggregate = stage<SavedGeneration>(store, old, prior, 'generation')
+    const oldPlan = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result
+    const oldBuilder = partitionStage<SavedGeneration>(store, old, prior, key)
+    const oldReviewInput = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, old, prior, `${reviewKey}:input`)?.result
+    if (!aggregate?.candidateValidated || !aggregate.reviewPassed || !aggregate.candidate || !oldPlan || !oldBuilder || !oldReviewInput
+      || canonical(localPlan(oldPlan)) !== canonical(localPlan(plan))) continue
+    const { result } = oldBuilder, trace = result.traces[0]
+    if (result.status !== 'prepared' || result.failure || !result.preparedChanges || trace?.purpose !== 'code_generate'
+      || result.traces.length !== 1 || result.inheritedBuilder || aggregate.traces.filter(item => canonical(item) === canonical(trace)).length !== 1) return null
+    const oldReview = restoreGenerationInput(oldReviewInput), { reviewRepair: _reviewRepair, ...builder } = oldReview
+    const builderInput = { ...builder, requestKey: `sync:${prior.id}:generation:partition:${partitionId}` }
+    if (canonical(oldReview.snapshot) !== canonical(old.input) || canonical(oldReview.composed) !== canonical(prior.composedInput)
+      || oldReview.policy.digest !== old.policyDigest || oldReview.model !== syncModel(old)
+      || !completedCandidateReviewSource(store, old, prior, reviewKey, aggregate.candidate, oldPlan, oldReview, undefined, false, undefined, readRecord)) return null
+    let native: ElaborationSessionResult | null = null, original: ElaborationSessionRequest | undefined
+    const replay = await runGeneration(builderInput, {
+      prepareOnly: true, validateCandidate: async () => [], runner: async request => {
+        if (!store.findResource(prior.id, request.requestKey)
+          || !matchesAttemptNativeModel(old, prior, request)
+          || generationBuilderApprovalDigest(builderInput, request) !== projection)
+          throw new Error('旧构建请求和当前等价任务不匹配')
+        original = request
+        native = completedNativeStageResult(store, old, prior, request, trace, result.output, aggregate.candidate!.digest, undefined, readRecord)
+        if (!native) throw new Error('实际构建的原生请求或 Git 原件缺失')
+        return native
+      } })
+    if (!native || !original || replay.status !== 'prepared' || replay.inputDigest !== result.inputDigest
+      || canonical(replay.preparedChanges) !== canonical(result.preparedChanges)
+      || !generationBuilderChangesMatch(aggregate.candidate, commonDir, result.preparedChanges)) return null
+    const proof: GenerationBuilderInheritance = { version: 'generation-builder-inheritance-v1', bindingRef: locked.bindingRef,
+      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: oldBuilder.resultRef, projectionDigest: projection }
+    if (marker && canonical(proof) !== canonical(marker)) return null
+    return { proof, request: original, native, trace }
+  }
+  return null
+}
+
+async function authenticateInheritedGenerationBuilder(
+  store: SyncStore, operation: SyncOperation, plan: SyncPartitionPlan, key: string, input: GenerationInput, original: SavedGeneration, candidate: CandidateRef,
+): Promise<boolean> {
+  if (!original.inheritedBuilder || !original.preparedChanges) return false
+  const replay = await runGeneration(input, { prepareOnly: true, validateCandidate: async () => [],
+    loadBuilder: (frozen, request) => inheritedGenerationBuilder(store, operation, key, plan, frozen, request, original.inheritedBuilder),
+    runner: async () => { throw new Error('冷验跨冻结构建不得启动新 Native 会话') },
+  })
+  const { candidateFiles: _files, ...compact } = replay
+  return replay.status === 'prepared' && canonical(compact) === canonical(original)
+    && generationBuilderChangesMatch(candidate, operation.input.source.commonDir, original.preparedChanges)
+}
+
+async function authenticateGenerationBuilderSet(
+  store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, generated: SavedGeneration, candidate: CandidateRef, renew: () => Promise<void>,
+): Promise<Set<string>> {
+  const verified = new Set<string>()
+  const recorded = generated.inheritedBuilders ?? []
+  const currentPlan = recorded.length ? reviewPlanStage(store, operation, attempt, 'partition-plan')?.result : undefined
+  if (recorded.length && !currentPlan) fail('accepted_builder_binding', '已批准候选缺少原构建分区计划')
+  const partitions = new Set<string>()
+  for (const item of recorded) {
+    const key = `partition:${item.partitionId}:generation`
+    const source = generationBuilderSource(store, operation, attempt, key, candidate, currentPlan!)
+    const plan = reviewPlanStage(store, source.operation, source.attempt, 'candidate-partition-plan')?.result
+    const input = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, source.operation, source.attempt, `${key}:input`)
+    const trace = canonical(source.result.traces[0])
+    if (partitions.has(item.partitionId) || verified.has(trace) || source.resultRef.sha256 !== item.resultRef.sha256 || !input || !plan
+      || generated.traces.filter(item => canonical(item) === trace).length !== 1
+      || !await authenticateInheritedGenerationBuilder(store, source.operation, plan, key, restoreGenerationInput(input.result), source.result, candidate))
+      fail('accepted_builder_binding', `最终候选缺少 ${item.partitionId} 的原构建、完整等价输入或实际 Git 差量`, [item.resultRef])
+    partitions.add(item.partitionId); verified.add(trace)
+    await renew()
+  }
+  const direct = new Set([...crossFreezeRetryOwners(store, operation)].flatMap(owner => store.listAttempts(owner.id)
+    .filter(origin => owner.id !== operation.id || origin.number <= attempt.number)
+    .flatMap(origin => origin.dispatchPlans.filter(dispatch => dispatch.purpose === 'code_generate').map(dispatch => canonical(dispatch.session)))))
+  if (generated.traces.some(trace => trace.purpose === 'code_generate' && !verified.has(canonical(trace))
+    && !direct.has(canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId }))))
+    fail('accepted_builder_binding', '最终候选存在未登记原归属的构建身份')
+  return verified
 }
 
 /** 同候选协议续审可承接合法repair原件；结论与批准资格始终分开。 */
@@ -3100,10 +3200,11 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
     const p1 = elaboration!, p2 = generation, plan = partitions!
     const policy = JSON.parse(readEvidence(owner.input.source.commonDir, owner.planBlob!).toString()) as SyncCoordinatorPlan
     const specOnly = policy.version === 'sync-coordinator-v2' && policy.direction === 'code_to_spec'
+    const carriedBuilders = await authenticateGenerationBuilderSet(store, owner, prior, p2, candidate!, renew)
     const carriedReviewSessions = new Set(p2.partitionEvidence!.filter(item => item.inheritedReview).flatMap(item => item.traces.map(trace => trace.sessionId)))
     const p1Traces = p1.rounds.flatMap(round => round.traces.filter(trace => !round.crossFreezeAuthor || trace.purpose !== 'elaboration_generate' && !round.inheritedReview))
     for (const trace of [...p1Traces, ...p2.traces]) {
-      if (trace.purpose === 'code_review' && carriedReviewSessions.has(trace.sessionId)) continue
+      if (trace.purpose === 'code_review' && carriedReviewSessions.has(trace.sessionId) || carriedBuilders.has(canonical(trace))) continue
       const actual = store.listAttempts(owner.id).filter(attempt => attempt.number <= prior.number).find(attempt => attempt.dispatchPlans.some(dispatch => dispatch.purpose === trace.purpose && canonical(dispatch.session) === canonical({ sessionId: trace.sessionId, threadId: trace.threadId, turnId: trace.turnId })))
       const dispatch = actual?.dispatchPlans.find(dispatch => dispatch.purpose === trace.purpose && dispatch.session?.sessionId === trace.sessionId)
       if (!actual || !dispatch) reject('候选阶段缺少原实际Native派发身份')
@@ -3138,9 +3239,13 @@ async function verificationRetrySource(store: SyncStore, operation: SyncOperatio
         const builderKey = `partition:${member.partitionId}:generation`
         const builder = generationBuilderSource(store, owner, prior, builderKey, candidate!, originalPlan!)
         const priorBuilder = builder.result
+        if (priorBuilder.inheritedBuilder) {
+          if (!carriedBuilders.has(canonical(priorBuilder.traces[0]))) reject('原候选遗漏已承接的实际构建原件')
+          continue
+        }
         const { reviewRepair: _repair, ...builderInput } = input
         const replay = await runGeneration({ ...builderInput, requestKey: `sync:${builder.attempt.id}:generation:partition:${member.partitionId}` }, { prepareOnly: true, validateCandidate: async () => [], runner: async request => {
-          const result = priorBuilder.traces.length === 1 && completedNativeStageResult(store, owner, builder.attempt, request, priorBuilder.traces[0], priorBuilder.output, candidate!.digest)
+          const result = priorBuilder.traces.length === 1 && completedNativeStageResult(store, builder.operation, builder.attempt, request, priorBuilder.traces[0], priorBuilder.output, candidate!.digest)
           if (!result) reject('原builder完整请求、Native或Git提交身份失配')
           return result!
         } })
@@ -3288,6 +3393,12 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
     const p1Evidence = writeEvidence(operation.input.source.commonDir, elaboration)
     const candidate = generated.candidate!
     const attempt = store.readAttempt(activeAttempt.id)
+    if (partitions && options.plan.agentWorkflow && options.plan.version === 'sync-coordinator-v2' && options.plan.direction !== 'code_to_spec') {
+      const source = reviewSource ?? { operation, attempt }
+      await authenticateGenerationBuilderSet(store, source.operation, source.attempt, generated, candidate, async () => {
+        store.renewLease(fence!, leaseMs); await yieldToControl()
+      })
+    }
     const inherited = generated.partitionEvidence?.filter(member => member.inheritedReview) ?? []
     if (inherited.length) {
       const source = reviewSource ?? { operation, attempt }, cache: GenerationReadCache = { textByRepository: new Map() }
@@ -4859,6 +4970,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         load: <T>(key: string) => behaviorAnalysisStage(key) && challengeForKey(key)?.version === 'p0-review-challenge-v2'
           ? null : stage<T>(store, operation, store.readAttempt(attempt!.id), key),
         elaborationDraftTagged: (key, result) => elaborationDraftTagged(store, operation, store.readAttempt(attempt!.id), key, result),
+        loadCrossFreezeBuilder: (key, plan, input, request, marker) => signal.aborted ? Promise.resolve(null)
+          : inheritedGenerationBuilder(store, operation, key, plan, input, request, marker),
         loadCompletedCandidateReview: (key, plan, input, candidate, builders, current, cache, specWritePaths) => {
           if (signal.aborted) return null
           verifyCandidate(operation.input.source.commonDir, candidate, cache.trees)
@@ -5787,7 +5900,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           partitionCheckpoints.save('partition-generation-budget', { minimumCalls, remainingCalls, implementationPlanningPartitions: planningIds, requiredKeys })
           if (!crossFreezeSource && remainingCalls !== null && minimumCalls > remainingCalls) fail('partition_budget_insufficient', `最终分区及精确文件规划至少还需要 ${minimumCalls} 次调用，剩余 ${remainingCalls} 次；保持原共享预算`, [writeEvidence(operation.input.source.commonDir, { minimumCalls, remainingCalls, requiredKeys })])
         }
-        const generationOptions: import('./generation-types.js').GenerationOptions = { runner, protectedReadPaths: view.readPaths, ...(reviewContinuation ? { reviewCandidate: reviewContinuation.generation.candidate!, builderTraces: reviewContinuation.generation.traces.filter(trace => trace.purpose !== 'code_review') } : {}), ...(partitions ? { implementationPolicy: { writePaths: options.plan.writePaths, sourcePaths: options.plan.sourcePaths ?? [] }, beforePartitionGeneration: async (paths: readonly string[], evidenceRef: BlobRef) => {
+        const generationOptions: import('./generation-types.js').GenerationOptions = { runner, protectedReadPaths: view.readPaths, ...(reviewContinuation ? { reviewCandidate: reviewContinuation.generation.candidate!, builderTraces: reviewContinuation.generation.traces.filter(trace => trace.purpose !== 'code_review'), inheritedBuilders: reviewContinuation.generation.inheritedBuilders } : {}), ...(partitions ? { implementationPolicy: { writePaths: options.plan.writePaths, sourcePaths: options.plan.sourcePaths ?? [] }, beforePartitionGeneration: async (paths: readonly string[], evidenceRef: BlobRef) => {
           if (paths.some(path => !within(path, options.plan.writePaths) || options.plan.mandatoryTests.some(test => overlap(path, test.testPath)))) fail('implementation_plan_scope', '明确实现文件计划越过冻结授权或独立oracle')
           const additions = paths.filter(path => !within(path, operation.scope.paths))
           if (additions.length) {
@@ -5831,9 +5944,17 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const currentInput = generationInput.nativeWorktree ? { ...generationInput, stageTree: generationStageTree(generationInput) } : generationInput
             for (const local of implementationGenerationDispatch(currentInput, sourcePlan, false).locals) {
               store.renewLease(fence!, leaseMs); await yieldToControl(); store.renewLease(fence!, leaseMs)
-              const builder = generationBuilderSource(store, operation, source.attempt, `partition:${local.partition.id}:generation`, candidate, source.plan), prior = builder.result
+              const key = `partition:${local.partition.id}:generation`
+              const builder = generationBuilderSource(store, source.operation, source.attempt, key, candidate, source.plan), prior = builder.result
               if (prior.status !== 'prepared' || prior.failure || prior.traces.length !== 1 || !prior.preparedChanges) fail('review_source_binding', '原候选缺少对应builder真实prepared原件')
               const localInput = { ...local.input, requestKey: `sync:${builder.attempt.id}:generation:partition:${local.partition.id}` }
+              if (prior.inheritedBuilder) {
+                const originalPlan = reviewPlanStage(store, builder.operation, builder.attempt, 'candidate-partition-plan')?.result
+                if (!originalPlan || !source.generation.inheritedBuilders?.some(item => item.partitionId === local.partition.id && item.resultRef.sha256 === builder.resultRef.sha256)
+                  || !await authenticateInheritedGenerationBuilder(store, builder.operation, originalPlan, key, localInput, prior, candidate))
+                  fail('accepted_builder_binding', '同候选续审缺少跨冻结构建原件或完整输入')
+                continue
+              }
               const replay = await runGeneration(localInput, { prepareOnly: true, validateCandidate: async () => [], runner: async request => {
                 const result = completedNativeStageResult(store, operation, builder.attempt, request, prior.traces[0], prior.output, candidate.digest)
                 if (!result) fail('review_source_binding', '原builder Native/完整请求身份已改变')

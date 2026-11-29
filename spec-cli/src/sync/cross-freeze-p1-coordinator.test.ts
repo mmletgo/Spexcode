@@ -36,8 +36,17 @@ const stopAfterCandidateReview = 'fixture reached P2 whole after independent rev
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
-for (const mode of ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes', 'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer', 'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge', 'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge', 'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native', 'impact-format-formal-retry-missing-sibling-reviewer'] as const) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
+const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes',
+  'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
+  'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
+  'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
+  'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
+  'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
+  'impact-format-formal-retry-missing-sibling-reviewer'] as const
+for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
+  const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
+  const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
@@ -131,8 +140,8 @@ contract-schema: sync-v1
     .filter(item => item.kind === 'VERIFY').map(({ id, command, cwd, timeoutMs }) => ({ definition: { id, command, cwd, timeoutMs }, environment })))
   const sourcePaths = retryImpactFormat ? [sourcePath, siblingSource] : [sourcePath]
   let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
-    version: 'sync-coordinator-v2', direction: specToCode ? 'spec_to_code' : 'code_to_spec', agentWorkflow: 'native-worktree-v1',
-    intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: ['.spec'],
+    version: 'sync-coordinator-v2', direction: mode === 'identical-visible-tree-p2-builder-combined' ? 'combined' : specToCode || reuseBuilder ? 'spec_to_code' : 'code_to_spec', agentWorkflow: 'native-worktree-v1',
+    intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: reuseBuilder ? ['.spec', 'src', 'tests'] : ['.spec'],
     targets: targets.map(({ nodeId, path }) => ({ nodeId, path })),
     facts: targets.map(({ path, decision }) => ({ source: 'decision:' + decision, text: targetSources.get(path)! })), verifications, mandatoryTests: [],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
@@ -142,7 +151,7 @@ contract-schema: sync-v1
     const selected = operatorChallenge || retryImpactFormat ? store.readBaselineSelection(input.source, executionScope.paths.map(path => ({ kind: 'path' as const, path }))) : undefined
     if (selected && !('selection' in selected)) assert.fail(selected.failure.message)
     const next = store.admitAndEnqueue(await prepareSyncAdmission(input, plan, {
-      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
+      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && !reuseBuilder && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
       managedRoot, model: 'claude:default', ...(selected ? { baselineSelection: selected.selection, executionScope } : {}),
     }))
     assert.equal(next.retryOf, undefined)
@@ -222,6 +231,14 @@ contract-schema: sync-v1
         } else if (request.purpose === 'elaboration_generate') {
           draft = { version: 'elaboration-target-rows-v3', changes: [],
             applicability: ELABORATION_BOUNDARIES.map(boundary => ({ boundary, applies: false, basis: '现有冻结契约逐值保留', affectedIds: [] })) }
+        } else if (reuseBuilder && request.purpose === 'code_generate') {
+          assert.equal(seed.mode, 'edit')
+          owner = request.requestKey.split(':generation:partition:')[1].slice(0, -':code_generate'.length)
+          const source = join(workspace, sourcePath)
+          writeFileSync(source, readFileSync(source, 'utf8') + '\n// Real implementation builder commit\n', 'utf8')
+          git(workspace, 'add', sourcePath)
+          git(workspace, 'commit', '-qm', 'Native fixture implements the authorized source')
+          output = { summary: 'Native fixture changed the source in Git' }
         } else if (candidateReview && request.purpose === 'code_review') {
           assert.equal(seed.mode, 'read')
           const binding = JSON.parse(request.prompt.split('\n候选绑定:\n')[1]) as { inputId: string; candidateDigest: string; requiredIds: string[]; candidateTree: string }
@@ -323,8 +340,9 @@ contract-schema: sync-v1
   assert.equal(first.failure?.message, candidateReview ? stopAfterCandidateReview : stopBeforeGeneration, JSON.stringify({ failure: first.failure, calls, stages: [...stages(store.listAttempts(old.id)[0]).keys()] }))
   assert.equal(first.operation.phase, 'failed')
   assert.deepEqual(calls.map(call => call.purpose), [
-    ...specToCode ? [] : targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
+    ...specToCode || reuseBuilder ? [] : targets.flatMap(() => ['code_behavior_analyze', 'code_behavior_review']),
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
+    ...reuseBuilder ? ['code_generate'] : [],
     ...candidateReview ? ['code_review', 'code_review'] : [],
   ])
   const [oldAttempt] = store.listAttempts(old.id), oldStages = stages(oldAttempt)
@@ -357,14 +375,27 @@ contract-schema: sync-v1
     assert.ok(previous.reviewPassed && previous.candidateValidated)
     assert.equal(oldEvidence.filter(member => member.partitionId.startsWith('edge:')).length, 1, '必须确有依赖边进入独审')
     interruptAfter = 'generation'
-    const result = await runUntilP1()
+    const oldEdge = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!
+    const edgeRecord = builderReviewOnly ? realpathSync(sessionRecordPath(oldEdge.traces[0].sessionId)) : undefined
+    const hiddenEdge = join(parent, 'previous-edge-reviewer.runtime.json')
+    if (edgeRecord) {
+      assert.ok(edgeRecord.startsWith(realpathSync(testHome) + sep))
+      renameSync(edgeRecord, hiddenEdge)
+    }
+    let result: Awaited<ReturnType<typeof runUntilP1>>
+    try { result = await runUntilP1() }
+    finally { if (edgeRecord) renameSync(hiddenEdge, edgeRecord) }
     const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
     const current = store.listAttempts(active.id)[0], currentStages = stages(current)
     assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
-    assert.deepEqual(currentCalls(), [], '等价候选的实际局部与依赖边均不重派')
-    assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
-    assert.ok(!('mode' in active.budget))
-    assert.ok(read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!).minimumCalls > active.budget.maxCalls)
+    const expectedCalls = builderReviewOnly ? ['code_review'] : []
+    assert.deepEqual(currentCalls(), expectedCalls, '保留等价实际构建，独审只派缺失分区')
+    if (!reuseBuilder) {
+      assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
+      const budget = active.budget
+      assert.ok('maxCalls' in budget)
+      assert.ok(read<{ minimumCalls: number }>(currentStages.get('partition-generation-budget')!).minimumCalls > budget.maxCalls)
+    }
     const carried = read<GenerationResult>(currentStages.get('generation')!)
     assert.ok(carried.reviewPassed && carried.candidateValidated)
     assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
@@ -380,9 +411,21 @@ contract-schema: sync-v1
       assert.equal(stages(store.listAttempts(active.id)[0]).has('export'), false)
       return
     }
+    if (reuseBuilder) {
+      const builder = previous.traces.find(trace => trace.purpose === 'code_generate')
+      assert.ok(builder)
+      assert.deepEqual(carried.traces.filter(trace => trace.purpose === 'code_generate'), [builder])
+      assert.match(git(root, 'show', `${carried.candidate!.tree}:${sourcePath}`), /Real implementation builder commit/)
+    }
     assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.map(member => member.partitionId))
     for (const member of carried.partitionEvidence!) {
       const original = oldEvidence.find(item => item.partitionId === member.partitionId)!
+      if (builderReviewOnly && member.partitionId === oldEdge.partitionId) {
+        assert.equal(member.inheritedReview, undefined)
+        assert.notEqual(member.traces[0].sessionId, original.traces[0].sessionId)
+        assert.equal(member.review.candidateDigest, carried.candidate?.digest)
+        continue
+      }
       const originalReview = oldStages.get(`partition:${member.partitionId}:candidate-review`)
       assert.deepEqual(member.inheritedReview?.resultRef, originalReview)
       assert.equal(member.inheritedReview?.fromOperationId, old.id)
@@ -390,7 +433,16 @@ contract-schema: sync-v1
       assert.deepEqual(member.traces, original.traces)
       assert.deepEqual(member.review, original.review)
     }
-    const lost = oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
+    if (builderReviewOnly) {
+      interruptAfter = 'export-intent'
+      reopen()
+      const resumed = await runUntilP1()
+      assert.equal(resumed.status, 'recovery_required', JSON.stringify(resumed.failure))
+      assert.ok(stages(store.listAttempts(active.id)[0]).has('export-intent'), '冷验已承接构建和新独审后进入当前正式验收')
+      assert.deepEqual(currentCalls(), expectedCalls)
+    }
+    const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === 'code_generate')!.sessionId
+      : oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
     const path = realpathSync(sessionRecordPath(lost)), backup = join(parent, 'historical-edge-reviewer.runtime.json')
     assert.ok(path.startsWith(realpathSync(testHome) + sep))
     renameSync(path, backup)
@@ -398,8 +450,8 @@ contract-schema: sync-v1
       interruptAfter = undefined
       reopen()
       const rejected = await runUntilP1()
-      assert.equal(rejected.failure?.code, 'accepted_review_binding', JSON.stringify(rejected.failure))
-      assert.deepEqual(currentCalls(), [], '缺失的原边批准不静默补签或重派')
+      assert.equal(rejected.failure?.code, reuseBuilder ? 'accepted_builder_binding' : 'accepted_review_binding', JSON.stringify(rejected.failure))
+      assert.deepEqual(currentCalls(), expectedCalls, '缺失的原构建或独审不静默补签或重派')
       assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
     } finally {
       renameSync(backup, path)
