@@ -45,7 +45,7 @@ export function checkAuthorEvidence(draft: AuthorEvidenceDraft, plan: SyncCoordi
       report(`正式验证 ${id} 须使用精确登记引用；普通定向测试请单独引用实际路径及稳定 ID`, location)
     }
     if (/(?:\b(?:ImportError|ModuleNotFoundError)\b|(?:导入|import).{0,100}(?:首个失败|首先失败|先失败)|(?:首个失败|首先失败|先失败).{0,100}(?:导入|import))/i.test(prose)) {
-      report('导入异常与首个失败位置须复用可信冻结观测；只有静态源码时请描述可核实的依赖和缺失对象', location)
+      report('导入异常与首个失败位置须复用可信冻结观测。只有静态源码时，请把本句改成可核实的文件、符号、依赖和缺失对象，省略对运行假设的否定。', location)
     }
   }
   for (const [index, change] of draft.changes.entries()) {
