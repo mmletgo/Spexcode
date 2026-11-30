@@ -3407,7 +3407,7 @@ function prepareGrokStructuredInvocation({ launch, mode, sessionId, prompt, prom
     /** @param {unknown} error */
     describeError(error) {
       const described = describeGrokStructuredError(error, useAcp);
-      if (described) return { message: described.message, missingTerminal: described.missingTerminal, waitForExit: described.finishInput };
+      if (described) return { message: described.message, missingTerminal: described.missingTerminal, waitForExit: described.missingTerminal };
     },
     /** @param {unknown} error
      * @param {{stderr?: GrokStderrDiagnostic, exit?: NativeExit, stdoutEnded: boolean, managed: boolean}} facts
@@ -3485,7 +3485,7 @@ function promptResult(result, identity, chunks) {
   const usage = object4(meta.usage);
   const modelUsage = object4(usage?.modelUsage);
   const modelEntries = Object.entries(modelUsage ?? {});
-  if (meta.usage !== void 0 && !usage || usage?.modelUsage !== void 0 && !modelUsage || grokTerminalCompleted({ stopReason }) && !modelEntries.length || modelEntries.some(([model, value]) => !/^[a-z\d][a-z\d._:/-]*$/i.test(model) || !object4(value)))
+  if (meta.usage !== void 0 && !usage || usage?.modelUsage !== void 0 && !modelUsage || grokTerminalCompleted({ stopReason }) && !modelEntries.length || modelEntries.some(([model, value]) => !nativeModelIdPattern.test(model) || !object4(value)))
     throw new GrokAcpProtocolError("Grok ACP terminal lacks valid actual model usage");
   const hasStructuredOutput = Object.hasOwn(meta, "structuredOutput");
   return {
@@ -3649,10 +3649,11 @@ async function observeGrokNativeStreaming(stdout, { sessionId, cwd, nativeSchema
       chunks.push(event.data);
     } else if (event.type === "end") {
       const { requestId, stopReason } = event;
-      const models2 = Object.keys(object4(event.modelUsage) ?? {});
-      if (event.sessionId !== sessionId || event.cwd !== cwd || typeof requestId !== "string" || !requestId.trim() || typeof stopReason !== "string" || !stopReason || models2.some((model) => !model.trim()) || grokTerminalCompleted({ stopReason }) && !models2.length)
+      const modelUsage = object4(event.modelUsage);
+      const modelEntries = Object.entries(modelUsage ?? {});
+      if (event.sessionId !== sessionId || event.cwd !== cwd || typeof requestId !== "string" || !requestId.trim() || typeof stopReason !== "string" || !stopReason || event.modelUsage !== void 0 && !modelUsage || grokTerminalCompleted({ stopReason }) && !modelEntries.length || modelEntries.some(([model, value]) => !nativeModelIdPattern.test(model) || !object4(value)))
         throw new GrokAcpProtocolError("Grok native terminal lacks the original session, worktree, request or actual model identity");
-      terminal = { sessionId, requestId, cwd, stopReason, models: models2 };
+      terminal = { sessionId, requestId, cwd, stopReason, models: modelEntries.map(([model]) => model) };
       if (nativeSchema && Object.hasOwn(event, "structuredOutput")) structuredOutput = JSON.stringify(event.structuredOutput);
       onTerminal(terminal);
     }
@@ -3768,7 +3769,7 @@ function grokStreamingQuotaFailure(stderr, exit) {
   if (stderr.balanceHttpStatus === 402) return grokBalanceFailure;
   return { code: "provider_quota_exhausted", message: "Grok provider reported quota exhaustion in the stopped native invocation" };
 }
-var GROK_MAX_SCHEMA_ARGUMENT_BYTES, grokSettlementTiming, grokReadOnlyGuidance, exitDeadlineMessage, grokBalanceMessage, grokBalanceFailure, GrokAcpProtocolError, requestIds, stopReasons, grokWrappedQuotaLines;
+var GROK_MAX_SCHEMA_ARGUMENT_BYTES, grokSettlementTiming, grokReadOnlyGuidance, exitDeadlineMessage, grokBalanceMessage, grokBalanceFailure, GrokAcpProtocolError, requestIds, stopReasons, nativeModelIdPattern, grokWrappedQuotaLines;
 var init_grok = __esm({
   "src/llm_manager/native/grok.mjs"() {
     init_cli_probe();
@@ -3801,6 +3802,7 @@ var init_grok = __esm({
     };
     requestIds = Object.freeze({ initialize: 1, authenticate: 2, "session/new": 3, "session/prompt": 4 });
     stopReasons = /* @__PURE__ */ new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]);
+    nativeModelIdPattern = /^[a-z\d][a-z\d._:/-]*$/i;
     grokWrappedQuotaLines = `Error: Internal error: ${JSON.stringify({
       message: grokBalanceMessage,
       http_status: 402

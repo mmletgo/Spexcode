@@ -18,7 +18,7 @@ const nativeSchemaText = '{"marker":"TEXT_CANARY"}'
 const nativeSchemaValue = { marker: '原生终态' }
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex')
 
-type Scenario = 'startup-error' | 'success' | 'wrong-session' | 'wrong-cwd' | 'missing-request' | 'duplicate-terminal' | 'missing-terminal' | 'wrong-format' | 'bad-schema' | 'hang' | 'read' | 'periodic' | 'split-settlement-window' | 'cancel-during-settlement' | 'inherited-stdout' | 'inherited-stdout-trailing' | 'parent-awaits-owned-child' | 'parent-restarts-owned-child' | 'mcp-transport-reconnect' | 'natural-child-shutdown' | 'short-lived-terminal-parent' | 'unowned-stdout' | 'terminal-exit-timeout' | 'terminal-timeout-unowned-stdout'
+type Scenario = 'startup-error' | 'startup-delayed-quota' | 'success' | 'wrong-session' | 'wrong-cwd' | 'missing-request' | 'duplicate-terminal' | 'missing-terminal' | 'wrong-format' | 'bad-schema' | 'hang' | 'read' | 'periodic' | 'split-settlement-window' | 'cancel-during-settlement' | 'inherited-stdout' | 'inherited-stdout-trailing' | 'parent-awaits-owned-child' | 'parent-restarts-owned-child' | 'mcp-transport-reconnect' | 'natural-child-shutdown' | 'short-lived-terminal-parent' | 'unowned-stdout' | 'terminal-exit-timeout' | 'terminal-timeout-unowned-stdout'
   | 'native-schema-success' | 'native-schema-trailing' | 'native-schema-missing' | 'native-schema-mismatch'
   | 'acp-success' | 'acp-missing' | 'acp-quota' | 'acp-balance-quota' | 'acp-startup-quota' | 'acp-startup-delayed-quota' | 'acp-auth-quota' | 'acp-auth-stderr-quota' | 'acp-prompt-stderr-quota' | 'acp-signal' | 'acp-mismatched-response'
 
@@ -252,6 +252,13 @@ if (scenario === 'split-settlement-window' || scenario === 'cancel-during-settle
   function writeStderr(index) {
     if (index < chunks.length) {
       process.stderr.write(chunks[index], () => setTimeout(writeStderr, 10, index + 1))
+      return
+    }
+    if (scenario === 'startup-delayed-quota') {
+      process.stdout.end(() => {
+        writeFileSync(join(dirname(promptFile), 'fixture-stdout-closed'), '')
+        setTimeout(() => process.exit(1), 500)
+      })
       return
     }
     if (scenario === 'startup-error') { process.exitCode = 1; return }
@@ -858,6 +865,39 @@ test('Grok passes the real HTTP 402 through after exact native stop and no termi
   assert.equal(receipt.stderr.balanceHttpStatus, 402)
   assert.equal(receipt.stderr.usageBalanceExhausted, true)
   assert.equal(existsSync(join(f.sessionRoot, 'result.json')), false)
+})
+
+for (const [status, stderr, quotaHttpStatus] of [
+  [429, 'HTTP 429: rate limited\n', undefined],
+  [402, 'Error: Internal error: ' + JSON.stringify({
+    message: 'API error (status 402 Payment Required): Grok Build usage balance exhausted', http_status: 402,
+  }, null, 2) + '\n', 402],
+] as const) {
+  test(`Grok streaming HTTP ${status} waits for natural nonzero exit after stdout EOF`, async t => {
+    const f = fixture(t, 'startup-delayed-quota', managedGrok, 'code_behavior_review', [stderr])
+    await assert.rejects(f.run(), { code: 'provider_quota_exhausted', quotaHttpStatus })
+    assert.deepEqual(await stopGrokStructuredTurn(f.state()), { nativeStopped: true, acknowledged: false, nativeStatus: 'stopped' })
+    const receipt = JSON.parse(readFileSync(join(f.sessionRoot, 'missing-terminal-diagnostic.json'), 'utf8'))
+    assert.deepEqual(receipt.exit, { code: 1, signal: null })
+    assert.equal(receipt.stderr.ended, true)
+    assert.equal(existsSync(join(f.sessionRoot, 'result.json')), false)
+    assert.equal(existsSync(join(f.sessionRoot, 'settlement.json')), false)
+  })
+}
+
+test('Grok streaming cancellation during delayed quota exit settles without a quota result', async t => {
+  const f = fixture(t, 'startup-delayed-quota', managedGrok, 'code_behavior_review', ['HTTP 429: rate limited\n'])
+  const controller = new AbortController()
+  const flight = assert.rejects(f.run(undefined, { ...f.callbacks, signal: controller.signal }), { code: 'cancelled' })
+  try {
+    await waitForFixture(join(f.sessionRoot, 'fixture-stdout-closed'))
+  } finally {
+    controller.abort()
+    await flight
+  }
+  assert.deepEqual(await stopGrokStructuredTurn(f.state()), { nativeStopped: true, acknowledged: false, nativeStatus: 'stopped' })
+  assert.equal(existsSync(join(f.sessionRoot, 'result.json')), false)
+  assert.equal(existsSync(join(f.sessionRoot, 'settlement.json')), false)
 })
 
 for (const [label, chunks, statuses, exhausted, oversizedLine] of [
