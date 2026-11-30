@@ -1,5 +1,6 @@
 # 持续同步编排
 
+- 跨连续冻结的影响复核按 [[cross-freeze-approval]] 分别认证最近批准和原 Native 作者。writer93 升降级沿 [[sync-migrations]]。
 - 严格私有交付在工具预检失败且无 Git 写入时，正式重试可按 [[sync-coordinator]] 认证原四层报告、原真实验收及其结算，只新做 V4 和严格 Git 交付。writer92 升降级沿 [[sync-migrations]]。
 - v2 P2 语义续修可沿 [[sync-partition-execution]] 的冻结直接引用或共同验收关系，将跨区独审发现交给原实际文件写者。旧 v1 原绑定保留，writer91 升降级沿 [[sync-migrations]]。
 - 已结算 P2 的精确源码语义返修沿 [[sync-partition-execution]] 保留已通过 V1 的实际 Git 候选及原作者，只派命中源码写者。writer90 升降级沿 [[sync-migrations]]。

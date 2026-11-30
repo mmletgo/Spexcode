@@ -30,6 +30,8 @@ writer91 追加无 DDL 标记，保护 [[sync-coordinator]] 的 v2 跨区语义�
 
 writer92 追加无 DDL 标记，保护 [[sync-coordinator]] 的 `verified-delivery-retry-v1` 来源。升级停稳并结算资源，保存一致 writer91 的 SQLite online backup 和配套 enabled、Git、CAS。旧候选、验证、交付失败及签名原件保留。回滚先结算新版资源，再恢复整套一致备份和原检查点。
 
+writer93 追加无 DDL 标记，保护 [[cross-freeze-approval]] 在连续冻结之间承接原作者稿的影响复核证明。升级先停写并结算资源，保存一致 writer92 的 SQLite online backup 和配套 enabled、Git、CAS。既有单跳影响审查及原 Native 身份按原件核验。回滚先结算新版资源，再恢复整套一致备份和原检查点。
+
 writer84 追加无 DDL 标记，保护 [[sync-coordinator]] 从已结算正式重试祖先认证的跨冻结 P0 原作者证据。升级先停写并结算旧会话，保存一致 writer83 SQLite online backup 及配套 enabled 和 Git/CAS，沿原冻结检查点恢复。回滚先结算新版，再恢复升级前整套备份和原检查点。
 
 writer83 追加无 DDL 标记，保护 [[sync-elaboration]] 的精简原生请求协议与只读分析附件。升级先停写并结算旧会话，保存一致 writer82 SQLite online backup 及配套 enabled 和 Git/CAS。回滚先结算新版，再恢复原备份及检查点。

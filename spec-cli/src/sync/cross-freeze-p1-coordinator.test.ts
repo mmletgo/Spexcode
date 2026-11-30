@@ -31,6 +31,7 @@ import { SyncStore, SyncStoreError } from './store.js'
 const fixture = new URL('../../test/fixtures/spec-sync/export-repo/', import.meta.url)
 const targetPath = '.spec/export/export-contract/spec.md'
 const sourcePath = 'src/export.js'
+const testPath = 'tests/export.test.mjs'
 const stopBeforeGeneration = 'fixture reached P1 whole before generation'
 const stopAfterCandidateReview = 'fixture reached P2 whole after independent review'
 const oldReviewFailure = 'fixture old read-only reviewer stopped without a verdict'
@@ -44,6 +45,8 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
   'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role',
   'identical-visible-tree-p2-builder-planning-formal-retry-precise',
+  'retained-author-after-equivalence', 'retained-author-after-impact', 'retained-author-after-affected', 'retained-author-after-impact-copy',
+  'retained-author-after-formal-retry-copy',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -60,7 +63,12 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const candidateReview = mode.startsWith('identical-visible-tree-p2')
   const omitV2Edge = mode === 'identical-visible-tree-p2-omitted-edge'
   const changedParallel = mode === 'identical-visible-tree-new-policy-same-head'
-  const specToCode = mode === 'identical-visible-tree-spec-to-code'
+  const retainedAuthor = mode.startsWith('retained-author-')
+  const retainedMiddleAffected = mode === 'retained-author-after-affected'
+  const retainedMiddleCopy = mode === 'retained-author-after-impact-copy'
+  const retainedFormalCopy = mode === 'retained-author-after-formal-retry-copy'
+  const retainedMiddleImpact = mode === 'retained-author-after-impact' || retainedMiddleAffected || retainedMiddleCopy
+  const specToCode = mode === 'identical-visible-tree-spec-to-code' || retainedAuthor
   const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview && !plannedBuilder
   const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
   const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
@@ -68,7 +76,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const oldApproved = mode !== 'old-unapproved', operatorChallenge = mode === 'operator-challenge'
   const formalImpactRetry = mode.startsWith('impact-format-formal-retry')
   const retryImpactFormat = mode === 'impact-format-retry' || formalImpactRetry
-  const acrossAttempt = mode.startsWith('prior-attempt-') || operatorChallenge || mode === 'impact-format-retry'
+  const acrossAttempt = mode.startsWith('prior-attempt-') || operatorChallenge || mode === 'impact-format-retry' || retainedMiddleCopy
   const testHome = process.env.SPEXCODE_TEST_HOME
   assert.ok(testHome, '正式会话夹具必须通过 test-home 隔离')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(testHome, 'sessions.sqlite'))
@@ -183,6 +191,7 @@ contract-schema: sync-v1
   let firstImpactOwner: string | undefined, failedImpactOwner: string | undefined
   const old = await admit(oldInput, 'p1-old-initial')
   let active = old
+  let impactPrevious = oldInput
   let stopBeforeP2 = false
   let challenge: P1ReviewChallenge | undefined
   let rejectedReviewSeed: { baseCommit: string; tree: string; mode: 'read' } | undefined
@@ -203,9 +212,16 @@ contract-schema: sync-v1
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as CrossFreezeImpactEvidence['binding']
             & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[]; approvalFile: string | null }
           impact = material.stage; owner = material.owner
-          assert.deepEqual(material.changes.map(change => change.path), identical ? [] : sourcePaths)
-          if (!identical) assert.match(readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8'), /H2 comment only/)
-          assert.equal(material.previous.commit, oldInput.headCommit)
+          const changedPaths = retainedAuthor ? [testPath] : identical ? [] : sourcePaths
+          assert.deepEqual(material.changes.map(change => change.path), changedPaths)
+          if (changedPaths.length) {
+            const patch = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
+            if (retainedAuthor && impactPrevious !== oldInput) {
+              assert.match(patch, /^\+\/\/ test-only freeze change C$/m)
+              assert.doesNotMatch(patch, /^\+\/\/ test-only freeze change B$/m)
+            } else assert.match(patch, retainedAuthor ? /^\+\/\/ test-only freeze change B$/m : /H2 comment only/)
+          }
+          assert.equal(material.previous.commit, impactPrevious.headCommit)
           assert.equal(material.current.commit, active.input.headCommit)
           if (impact === 'p1') {
             const originalRows = JSON.parse(readFileSync(join(workspace, dirname(materialPath), 'candidate.json'), 'utf8')) as { version: string }
@@ -217,9 +233,12 @@ contract-schema: sync-v1
               assert.equal(originalApproval.reviewPassed, true)
             }
           }
-          const verdict = { inputDigest: request.inputDigest, verdict: 'reuse',
-            history: { previousCommit: material.previous.commit, currentCommit: material.current.commit, evidence: sourcePath, reason: 'Business behavior is unchanged.' },
-            paths: material.changes.map(({ path }) => ({ path, verdict: 'reuse', evidence: path, reason: 'Only a source comment changed.' })),
+          const applicability = retainedMiddleAffected && impactPrevious === oldInput ? 'affected' : 'reuse'
+          const reason = applicability === 'affected' ? 'Require a new author after the test change.' : 'The observed change preserves the partition obligations.'
+          const verdict = { inputDigest: request.inputDigest, verdict: applicability,
+            history: { previousCommit: material.previous.commit, currentCommit: material.current.commit,
+              evidence: retainedAuthor ? testPath : sourcePath, reason: retainedAuthor ? reason : 'Business behavior is unchanged.' },
+            paths: material.changes.map(({ path }) => ({ path, verdict: applicability, evidence: path, reason: retainedAuthor ? reason : 'Only a source comment changed.' })),
           } satisfies CrossFreezeImpactOutput
           if (retryImpactFormat && impact === 'p1') {
             const bytes = readFileSync(join(workspace, dirname(materialPath), 'candidate.json'))
@@ -278,7 +297,7 @@ contract-schema: sync-v1
           owner = task.partitionBinding.partitionId
           const reviewedPath = task.targets[0].path
           assert.equal(readFileSync(join(workspace, reviewedPath), 'utf8'), targetSources.get(reviewedPath))
-          if (active.id !== old.id && !identical) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
+          if (active.id !== old.id && !identical && !retainedAuthor) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
           if (operatorChallenge && active.id !== old.id && !challenge) {
             rejectedReviewSeed = { ...seed, mode: 'read' }
             output = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{
@@ -386,8 +405,11 @@ contract-schema: sync-v1
   if (changedParallel) {
     plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
     options.plan = plan
-  } else if (identical) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
-  else {
+  } else if (identical || retainedAuthor && !retainedMiddleImpact) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
+  else if (retainedMiddleImpact) {
+    writeFileSync(join(root, testPath), readFileSync(join(root, testPath), 'utf8') + '\n// test-only freeze change B\n', 'utf8')
+    commit('second frozen Git tree changes only the test')
+  } else {
     for (const path of sourcePaths) writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8') + '\n// H2 comment only\n', 'utf8')
     commit('new clean committed initial')
   }
@@ -396,6 +418,163 @@ contract-schema: sync-v1
   active = await admit(currentInput, 'p1-current-initial')
   const oldBefore = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }
   assert.equal(oldBefore.operation.phase, 'superseded')
+  if (retainedAuthor) {
+    const impactKey = localKey + ':cross-freeze-impact'
+    const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
+    if (retainedMiddleCopy) interruptAfter = localKey
+    const middle = await runUntilP1()
+    if (retainedMiddleCopy) assert.equal(middle.status, 'recovery_required', JSON.stringify(middle.failure))
+    else assert.equal(middle.failure?.message, stopBeforeGeneration, JSON.stringify(middle.failure))
+    assert.deepEqual(currentCalls(), retainedMiddleImpact ? [CROSS_FREEZE_IMPACT_PURPOSE, ...(retainedMiddleAffected ? ['elaboration_generate'] : []), 'elaboration_review'] : [])
+    const [middleAttempt] = store.listAttempts(active.id), middleStages = stages(middleAttempt), middleRef = middleStages.get(localKey)!
+    const middleResult = read<ElaborationResult>(middleRef), middleRound = middleResult.rounds.at(-1)!
+    assert.equal(middleResult.reviewPassed, true)
+    if (retainedMiddleAffected) {
+      assert.equal(middleRound.crossFreezeAuthor, undefined)
+      assert.notEqual(middleRound.traces[0].sessionId, oldRound.traces[0].sessionId)
+    } else {
+      assert.deepEqual(middleRound.draft, oldRound.draft)
+      assert.deepEqual(middleRound.traces[0], oldRound.traces[0])
+      assert.equal(middleRound.crossFreezeAuthor?.version, retainedMiddleImpact ? 'elaboration-cross-freeze-author-v1' : 'elaboration-identical-author-v1')
+    }
+    const author = retainedMiddleAffected ? { input: currentInput, attempt: middleAttempt, result: middleResult, round: middleRound } :
+      { input: oldInput, attempt: oldAttempt, result: original, round: oldRound }
+    let middleCopy: SyncAttempt | undefined
+    if (retainedMiddleCopy) {
+      const middleCalls = currentCalls()
+      assert.equal(store.requestControl(active.id, 'pause').phase, 'paused')
+      assert.equal(store.requestControl(active.id, 'run').phase, 'queued')
+      interruptAfter = undefined
+      reopen()
+      const resumed = await runUntilP1()
+      assert.equal(resumed.failure?.message, stopBeforeGeneration, JSON.stringify(resumed.failure))
+      middleCopy = store.listAttempts(active.id)[1]
+      assert.ok(middleCopy)
+      assert.deepEqual(middleCopy.dispatchPlans, [])
+      assert.deepEqual(currentCalls(), middleCalls)
+      const copiedStages = stages(middleCopy)
+      assert.deepEqual(copiedStages.get(localKey), middleRef)
+      assert.deepEqual(read(copiedStages.get(localKey + ':provenance')!), {
+        fromOperationId: middle.operation.id, fromAttemptId: middleAttempt.id, resultRef: middleRef,
+      })
+    }
+    if (retainedFormalCopy) {
+      const parent = active
+      const admitted = store.admitAndEnqueue(await prepareSyncAdmission(currentInput, plan, {
+        ingressKey: 'p1-middle-formal-retry', rootCauseId: 'p1-middle-formal-retry', retryOf: parent.id,
+        origin: parent.origin, budget: parent.budget, managedRoot, model: 'claude:default',
+        baselineSelection: store.readBusinessBaselineSelection(parent.id), executionScope: parent.scope, impactDigest: parent.impactDigest,
+      }))
+      active = store.ackDispatch(currentInput.source.repositoryId, admitted.dispatchMessageId)
+      assert.equal(active.retryOf, parent.id)
+      const carried = await runUntilP1()
+      assert.equal(carried.failure?.message, stopBeforeGeneration, JSON.stringify(carried.failure))
+      const [attempt] = store.listAttempts(active.id), copied = stages(attempt)
+      middleCopy = attempt
+      assert.deepEqual(copied.get(localKey), middleRef)
+      assert.deepEqual(read(copied.get(localKey + ':provenance')!), {
+        fromOperationId: parent.id, fromAttemptId: middleAttempt.id, resultRef: middleRef,
+      })
+      assert.deepEqual(attempt.dispatchPlans, [])
+      assert.deepEqual(currentCalls(), [])
+    }
+
+    impactPrevious = currentInput
+    writeFileSync(join(root, testPath), readFileSync(join(root, testPath), 'utf8') + '\n// test-only freeze change C\n', 'utf8')
+    commit('third frozen Git tree changes only the test')
+    const thirdInput = await captureInputSnapshot(root, { committed: true })
+    assert.notEqual(thirdInput.immutableTree, currentInput.immutableTree)
+    reopen()
+    active = await admit(thirdInput, 'p1-third-initial')
+    interruptAfter = localKey
+    const third = await runUntilP1()
+    assert.equal(third.status, 'recovery_required', JSON.stringify(third.failure))
+    if (retainedFormalCopy) {
+      const binding = read<{ oldOperationId: string; attemptIds: string[] }>(store.readOperation(active.id).crossFreezeBinding!.ref)
+      assert.ok(middleCopy)
+      assert.equal(binding.oldOperationId, middleCopy.operationId)
+      assert.deepEqual(binding.attemptIds, [middleCopy.id])
+      assert.deepEqual(currentCalls(), ['elaboration_generate', 'elaboration_review'])
+      const [attempt] = store.listAttempts(active.id), saved = stages(attempt)
+      const local = read<ElaborationResult>(saved.get(localKey)!), round = local.rounds.at(-1)!
+      assert.equal(saved.has(impactKey), false)
+      assert.equal(local.reviewPassed, true)
+      assert.equal(round.crossFreezeAuthor, undefined)
+      assert.notEqual(round.traces[0].sessionId, oldRound.traces[0].sessionId)
+      interruptAfter = undefined
+      reopen()
+      const replay = await runUntilP1()
+      assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
+      assert.deepEqual(currentCalls(), ['elaboration_generate', 'elaboration_review'])
+      return
+    }
+    assert.deepEqual(currentCalls(), [CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review'])
+    assert.equal(store.readBudgetUsage(active.id).callsUsed, 2)
+    const [thirdAttempt] = store.listAttempts(active.id), thirdStages = stages(thirdAttempt), thirdRef = thirdStages.get(localKey)!
+    const impactRef = thirdStages.get(impactKey)!
+    const { evidence } = read<{ evidence: CrossFreezeImpactEvidence }>(impactRef)
+    assert.equal(evidence.binding.prior.operationId, middle.operation.id)
+    assert.equal(evidence.binding.prior.inputId, currentInput.id)
+    assert.equal(evidence.binding.prior.attemptId, middleAttempt.id)
+    assert.deepEqual(evidence.binding.prior.approvalRef, middleRef)
+    assert.deepEqual(evidence.binding.prior.reviewer, middleRound.traces[1])
+    assert.deepEqual(evidence.binding.prior.author, author.round.traces[0])
+    assert.equal(readEvidence(commonDir, evidence.binding.prior.resultRef).toString('utf8'),
+      readStageDraft(commonDir, author.round.draft!, author.round.draft!))
+    const thirdResult = read<ElaborationResult>(thirdRef), thirdRound = thirdResult.rounds.at(-1)!
+    assert.equal(thirdResult.reviewPassed, true)
+    assert.equal(thirdRound.inheritedReview, undefined)
+    assert.equal(thirdRound.review?.inputDigest, thirdResult.inputDigest)
+    assert.deepEqual(thirdRound.crossFreezeAuthor, {
+      version: 'elaboration-cross-freeze-author-v1', oldOperationId: middle.operation.id, oldAttemptId: author.attempt.id,
+      oldPartitionId: thirdResult.partitionBinding!.partitionId, oldResultRef: middleRef,
+      oldInputId: author.input.id, oldInputDigest: author.result.inputDigest, oldAuthorRequestDigest: author.round.traces[0].inputDigest,
+      bindingRef: store.readOperation(active.id).crossFreezeBinding?.ref, impactReviewRef: impactRef,
+    })
+    assert.deepEqual(thirdRound.draft, author.round.draft)
+    assert.deepEqual(thirdRound.traces[0], author.round.traces[0])
+    assert.ok([author.round.traces[0], middleRound.traces[1], evidence.trace].every(trace => trace.sessionId !== thirdRound.traces[1].sessionId))
+
+    interruptAfter = 'elaboration'
+    reopen()
+    const replay = await runUntilP1()
+    assert.equal(replay.status, 'recovery_required', JSON.stringify(replay.failure))
+    const coldStages = stages(store.listAttempts(active.id)[0])
+    assert.ok(coldStages.has(interruptAfter))
+    assert.deepEqual(coldStages.get(localKey), thirdRef)
+    assert.deepEqual(currentCalls(), [CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review'])
+
+    const id = retainedMiddleImpact ? middleRound.traces[1].sessionId : oldRound.traces[0].sessionId
+    const path = realpathSync(sessionRecordPath(id)), backup = join(parent, 'historical-p1.runtime.json')
+    assert.ok(path.startsWith(realpathSync(testHome) + sep))
+    const record = readRecord(id), native = record?.structuredExecution
+    assert.ok(record && native?.state === 'completed' && native.resultWorktree)
+    if (middleCopy) {
+      const key = localKey + ':provenance'
+      const refs = middleCopy.checkpointRefs.filter(ref => read<{ stage?: string }>(ref).stage !== key)
+      assert.equal(refs.length, middleCopy.checkpointRefs.length - 1)
+      protocol.withTransaction(tx => tx.exec("UPDATE sync_attempts SET record_json=json_set(record_json,'$.checkpointRefs',json(?)) WHERE id=?", JSON.stringify(refs), middleCopy!.id))
+    } else if (retainedMiddleImpact) {
+      writeRecord({ ...record, structuredExecution: { ...native, resultWorktree: { ...native.resultWorktree, tree: oldRound.draft.resultTree } } })
+    } else renameSync(path, backup)
+    try {
+      interruptAfter = undefined
+      reopen()
+      const rejected = await runUntilP1()
+      assert.equal(rejected.failure?.code, 'cross_freeze_p1_approval_binding', JSON.stringify(rejected.failure))
+      assert.deepEqual(currentCalls(), [CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review'])
+      assert.deepEqual(stages(store.listAttempts(active.id)[0]).get(localKey), thirdRef)
+    } finally {
+      if (middleCopy) {
+        protocol.withTransaction(tx => tx.exec("UPDATE sync_attempts SET record_json=json_set(record_json,'$.checkpointRefs',json(?)) WHERE id=?", JSON.stringify(middleCopy!.checkpointRefs), middleCopy!.id))
+      } else if (retainedMiddleImpact) writeRecord(record)
+      else renameSync(backup, path)
+    }
+    assert.deepEqual(read<ElaborationResult>(oldRef), original)
+    assert.deepEqual(read<ElaborationResult>(middleRef), middleResult)
+    assert.equal(git(root, 'status', '--porcelain'), '')
+    return
+  }
   if (candidateReview) {
     const previous = read<GenerationResult>(oldStages.get('generation')!), oldEvidence = previous.partitionEvidence!
     assert.ok(previous.reviewPassed && previous.candidateValidated)
@@ -971,6 +1150,7 @@ contract-schema: sync-v1
   assert.deepEqual(round.output, oldRound.output)
   assert.deepEqual(round.traces[0], oldRound.traces[0])
   assert.equal(impact.verdict, 'reuse')
+  assert.equal(impact.binding.prior.attemptId, oldAttempt.id)
   assert.notEqual(current.inputDigest, original.inputDigest)
   assert.notEqual(round.traces[1].sessionId, oldRound.traces[0].sessionId)
   assert.notEqual(round.traces[1].sessionId, impact.trace.sessionId)
