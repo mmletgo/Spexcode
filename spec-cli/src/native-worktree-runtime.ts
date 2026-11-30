@@ -198,30 +198,50 @@ export function sampleNativeWorktreeProcesses(plan: NativeOwnedPlan, deadline?: 
 }
 
 /** 周期观测失败可在同一轮内复查，启动和最终停止仍各自取得原始证明。 */
-export function periodicNativeWorktreeSampler(plan: NativeOwnedPlan, stopping: () => boolean, onFailure: (error: unknown) => void): () => void {
-  let sampling = false, recovery: { deadline: number; error: StructuredSessionError; last: ObservationIssue } | undefined
+export function periodicNativeWorktreeSampler(
+  plan: NativeOwnedPlan,
+  stopping: () => boolean,
+  onFailure: (error: unknown, firstError: unknown) => void,
+  onRecoveryStatus?: (status: 'pending' | 'recovered' | 'expired', elapsedMs: number) => void,
+): () => Promise<void> | undefined {
+  let sampling: Promise<void> | undefined
+  let recovery: { deadline: number; error: StructuredSessionError; last: ObservationIssue } | undefined
+  const reportRecovery = (status: 'pending' | 'recovered' | 'expired', deadline: number): void => {
+    onRecoveryStatus?.(status, Date.now() - deadline + NATIVE_PROCESS_OBSERVATION_LIMIT_MS)
+  }
   const reportFailure = (error: unknown, recoveryOverdueMs: number | null): void => {
+    const firstError = recovery?.error ?? error
     console.warn(`spex native-process-observation ${JSON.stringify({
       at: new Date().toISOString(), session: basename(plan.root),
-      first: observationIssue(recovery?.error ?? error),
+      first: observationIssue(firstError),
       last: recoveryOverdueMs === null ? observationIssue(error) : recovery?.last,
       recoveryOverdueMs, retainedProbeCount: probes.size,
     })}`)
-    onFailure(error)
+    onFailure(error, firstError)
   }
   return () => {
-    if (sampling || stopping()) return
+    if (sampling || stopping()) return sampling
     const now = Date.now()
-    if (recovery && now >= recovery.deadline) { reportFailure(recovery.error, now - recovery.deadline); return }
-    sampling = true
-    void observeSerially(plan, limit => sampleProcesses(plan, limit, true), recovery?.deadline).then(() => { recovery = undefined }, error => {
+    if (recovery && now >= recovery.deadline) {
+      reportRecovery('expired', recovery.deadline)
+      reportFailure(recovery.error, now - recovery.deadline)
+      return
+    }
+    sampling = observeSerially(plan, limit => sampleProcesses(plan, limit, true), recovery?.deadline).then(() => {
+      if (recovery && !stopping()) reportRecovery('recovered', recovery.deadline)
+      recovery = undefined
+    }, error => {
       if (stopping()) return
       if (error instanceof StructuredSessionError && error.code === 'cancellation_pending') {
         const last = observationIssue(error)
         if (recovery) recovery.last = last
-        else recovery = { deadline: Date.now() + NATIVE_PROCESS_OBSERVATION_LIMIT_MS, error, last }
+        else {
+          recovery = { deadline: Date.now() + NATIVE_PROCESS_OBSERVATION_LIMIT_MS, error, last }
+          reportRecovery('pending', recovery.deadline)
+        }
       } else reportFailure(error, null)
-    }).finally(() => { sampling = false })
+    }).finally(() => { sampling = undefined })
+    return sampling
   }
 }
 

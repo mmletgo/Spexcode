@@ -1,7 +1,7 @@
 import { loadManagerNativeRuntime, managedClaudeCommand } from './llm-manager-host.js'
 import { managedRoute, nativeModelValue } from './llm-manager-route.js'
 import { claudeReplay } from '../llm-manager/native-runtime.mjs'
-import { NATIVE_PROCESS_OBSERVATION_LIMIT_MS, NATIVE_PROCESS_OBSERVATION_PENDING, nativeWorktreeLaunch, nativeWorktreeProcessesStopped, sampleNativeWorktreeProcesses } from './native-worktree-runtime.js'
+import { NATIVE_PROCESS_OBSERVATION_PENDING, nativeWorktreeLaunch, nativeWorktreeProcessesStopped, periodicNativeWorktreeSampler, sampleNativeWorktreeProcesses } from './native-worktree-runtime.js'
 import { Ajv } from 'ajv'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -619,39 +619,14 @@ export async function claudeStructuredTurn(realm: string, id: string, prompt: st
   callbacks.signal?.addEventListener('abort', abort, { once: true })
   const timer = structuredExecutionTimer(execution.timeoutMs, () => { timedOut = true; interrupt(); void callbacks.onTimeout?.() })
   let sampling: Promise<void> | undefined
-  let observationRecovery: { startedAt: number; firstError: StructuredSessionError } | undefined
-  const reportObservation = (status: 'pending' | 'recovered' | 'expired', startedAt: number): void => {
-    console.warn('spex claude periodic observation', JSON.stringify({ status, elapsedMs: Date.now() - startedAt }))
+  if (worktree) {
+    const sample = periodicNativeWorktreeSampler(plan, () => stopAt !== undefined, (_error, firstError) => {
+      failure ??= Object.assign(new StructuredSessionError('failed', firstError instanceof Error ? firstError.message : String(firstError)), { cause: firstError })
+      observationFailure = failure
+      armStop()
+    }, (status, elapsedMs) => console.warn('spex claude periodic observation', JSON.stringify({ status, elapsedMs })))
+    processCensus = setInterval(() => { sampling = sample() }, 100)
   }
-  const stopAfterObservationFailure = (error: unknown): void => {
-    failure ??= Object.assign(new StructuredSessionError('failed', error instanceof Error ? error.message : String(error)), { cause: error })
-    observationFailure = failure
-    armStop()
-  }
-  processCensus = worktree ? setInterval(() => {
-    if (sampling || stopAt !== undefined) return
-    const recovery = observationRecovery
-    const deadline = recovery && recovery.startedAt + NATIVE_PROCESS_OBSERVATION_LIMIT_MS
-    if (recovery && Date.now() - recovery.startedAt >= NATIVE_PROCESS_OBSERVATION_LIMIT_MS) {
-      reportObservation('expired', recovery.startedAt)
-      stopAfterObservationFailure(recovery.firstError)
-      return
-    }
-    sampling = sampleNativeWorktreeProcesses(plan, deadline).then(() => {
-      if (recovery && stopAt === undefined) {
-        reportObservation('recovered', recovery.startedAt)
-        observationRecovery = undefined
-      }
-    }, error => {
-      if (stopAt !== undefined) return
-      if (error instanceof StructuredSessionError && error.code === 'cancellation_pending') {
-        if (!recovery) {
-          observationRecovery = { startedAt: Date.now(), firstError: error }
-          reportObservation('pending', observationRecovery.startedAt)
-        }
-      } else stopAfterObservationFailure(recovery?.firstError ?? error)
-    }).finally(() => { sampling = undefined })
-  }, 100) : undefined
   const stoppedProcesses = async (final = false): Promise<boolean> => {
     let stopped: boolean
     try { stopped = worktree ? await nativeWorktreeProcessesStopped(plan, false, stopAt) : detachedRuntimeIsGone(plan.pid!, plan.receiptFile) && claudeMcpStopped(root) }

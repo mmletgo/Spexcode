@@ -151,10 +151,12 @@ test('periodic observation reports the timed-out probe and the expired recovery 
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
   let failure: unknown
   const sample = periodicNativeWorktreeSampler({ ...f.plan, pid: 999992 }, () => false, error => { failure = error })
-  sample()
+  const flight = sample()
   await f.ready
+  assert(flight, 'the periodic tick must expose the active observation to terminal settlement')
+  assert.equal(sample(), flight, 'another tick must return the same in-flight observation')
   t.mock.timers.tick(10_000)
-  await new Promise<void>(resolve => setImmediate(resolve))
+  await flight
   t.mock.timers.tick(10_020)
   sample()
   assert.ok(failure instanceof StructuredSessionError)
