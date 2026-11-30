@@ -676,6 +676,58 @@ test('structured observer ownership distinguishes live, released, replaced and u
   assert.equal(structuredObserverState(execution({ state: 'running', observer: { pid: process.pid, startToken: '' } })), 'unproven')
 })
 
+test('structured recovery settles a Claude API report without confirmed upstream quota as an ordinary failure', { skip: process.platform === 'win32' }, async t => {
+  const { configuredSessionApplication } = await import('./session-application.js')
+  const { fromRaw, readRecord, writeRecord } = await import('./session-record.js')
+  const { cancelStructuredSession } = await import('./session-structured.js')
+  const { spawnDetachedRuntime } = await import('./runtime-ownership.js')
+  const { sampleNativeWorktreeProcesses } = await import('./native-worktree-runtime.js')
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'spex-claude-api-quota-recovery-')))
+  const bridge = join(root, 'manager'), receiptFile = join(root, 'process.json'), trace = join(root, 'settlement.json')
+  const processBoundary = { root, workspace: root, receiptFile }
+  await sampleNativeWorktreeProcesses(processBoundary)
+  const child = spawnDetachedRuntime({ cwd: root, logFile: join(root, 'child.log'), pidFile: join(root, 'pid'), receiptFile,
+    command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] })
+  t.after(() => {
+    if (processStartToken(child.pid) === child.startToken) process.kill(-child.pid, 'SIGTERM')
+    rmSync(root, { recursive: true, force: true })
+  })
+  await sampleNativeWorktreeProcesses({ ...processBoundary, pid: child.pid })
+  writeFileSync(bridge, `#!${process.execPath}
+const fs = require('node:fs')
+fs.writeFileSync(${JSON.stringify(trace)}, fs.readFileSync(0))
+console.log(JSON.stringify({ ok: true, value: { outcome: 'stopped' } }))
+`, { mode: 0o700 })
+  for (const [key, value] of Object.entries({ SPEX_LLM_MANAGER_CONFIG: join(root, 'manager.json'), SPEX_LLM_MANAGER_PYTHON: bridge })) {
+    const original = process.env[key]
+    process.env[key] = value
+    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original })
+  }
+  const id = `claude-api-quota-settlement-${process.pid}`
+  const route = { routeId: 'a'.repeat(64), vendor: 'claude', kind: 'anthropic-messages', model: 'fixture' } as const
+  const worktree = { mode: 'read', baseCommit: 'a'.repeat(40), tree: 'b'.repeat(40) } as const
+  const policy = structuredExecutionPolicy(execution({ model: managedModel(route), worktree, nativeConfiguration: 'cli-config-v1' }))
+  const native = { version: 2 as const, root, sessionId: 'original-claude-session', userUuid: 'original-user-turn', pid: child.pid, receiptFile }
+  const policyDigest = createHash('sha256').update(JSON.stringify(policy)).digest('hex')
+  writeFileSync(join(root, 'plan.json'), JSON.stringify({ ...native, workspace: root, policyDigest }))
+  configuredSessionApplication().createSession({ sessionId: id, status: 'error' })
+  const rec = fromRaw({ session_id: id, governed: true, worktree_path: root, branch: null, title: null, name: null,
+    status: 'error', proposal: null, merges: 0, note: null, sortkey: null, createdAt: 1, stopped: false, archived: false,
+    harness: 'claude-structured', launch_cmd: 'claude', harness_session_id: native.sessionId })
+  const error = 'Claude original native turn reported HTTP 429'
+  rec.structuredExecution = { ...policy, state: 'cancelling', threadId: native.sessionId, turnId: native.userUuid, claudeNative: native, error,
+    cancellation: { reason: 'cancelled', requestedAt: Date.now(), nativeStopped: false, acknowledged: false, pendingManagerQuota: { routeId: route.routeId } } }
+  writeRecord(rec)
+  const result = await cancelStructuredSession(id, { wakeQueue: false })
+  assert.equal(result.nativeStopped, true, result.error)
+  assert.equal(result.state, 'failed')
+  const settled = readRecord(id)?.structuredExecution
+  assert.equal(settled?.error, error)
+  assert.equal(settled?.errorCode, undefined)
+  assert.equal(settled?.cancellation?.pendingManagerQuota, undefined)
+  assert.deepEqual(JSON.parse(readFileSync(trace, 'utf8')), { action: 'settle', route, sessionId: id, outcome: 'quota' })
+})
+
 for (const quotaStatus of [402, undefined] as const) test(`structured recovery settles the original managed Grok HTTP ${quotaStatus ?? 429} after a lost settlement response`, async t => {
   const { configuredSessionApplication } = await import('./session-application.js')
   const { sessionArtifactPath } = await import('@spexcode/spec-core')

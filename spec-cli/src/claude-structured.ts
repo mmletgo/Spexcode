@@ -661,9 +661,9 @@ export async function claudeStructuredTurn(realm: string, id: string, prompt: st
     if (!init || !echo || !result) throw new StructuredSessionError('failed', `Claude execution is missing native events: ${[!init ? 'init' : '', !echo ? 'user-echo' : '', !result ? 'result' : ''].filter(Boolean).join(', ')}`)
     if (worktree && route) {
       const publicResult = JSON.parse(readFileSync(join(root, 'result.json'), 'utf8')) as WorktreeTerminalResult
-      if (provider.isClaudeRateLimitTerminal(publicResult, exit)) {
+      if (provider.isClaudeRateLimitTerminal(publicResult, exit) && terminalStopOutcome(plan, result) !== 'sent') {
         authenticateClaudeWorktreeResult(plan, prompt, { ...execution, claudeNative: { ...native, pid: plan.pid, receiptFile: plan.receiptFile } }, false, provider)
-        throw new StructuredSessionError('provider_quota_exhausted', 'Claude provider returned HTTP 429 for the original native turn',
+        throw new StructuredSessionError('provider_quota_exhausted', 'Claude original native turn reported HTTP 429',
           { threadId: plan.sessionId, turnId: plan.userUuid, nativeTokenUsage: publicResult.nativeTokenUsage })
       }
     }

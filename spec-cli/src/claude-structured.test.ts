@@ -1049,15 +1049,16 @@ test('native CLI configuration accepts opaque selections and omits --model for d
   for (const model of ['claude:', 'claude:   ', 'claude:a\0b', 'codex:model']) assert.throws(() => claudeNativeModel(model, 'cli-config-v1'))
 })
 
-for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], ['default', 'empty', 'success'], ['sonnet', 'explicit', 'success'], ['provider/opaque[1m]', 'explicit', 'success'], ['provider/opaque[1m]', 'manager-relative', 'success'], ['provider/opaque[1m]', 'manager-relative', 'controlled-success-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result'], ['provider/opaque[1m]', 'explicit', 'controlled-success-143'], ['provider/opaque[1m]', 'explicit', 'controlled-missing-final-143'], ['provider/opaque[1m]', 'explicit', 'controlled-cancel-after-term'], ['provider/opaque[1m]', 'explicit', 'periodic-single-census'], ['provider/opaque[1m]', 'explicit', 'periodic-recovered'], ['provider/opaque[1m]', 'explicit', 'periodic-expired'], ['provider/opaque[1m]', 'explicit', 'periodic-cancelled'], ['provider/opaque[1m]', 'explicit', 'periodic-timeout'], ['provider/opaque[1m]', 'explicit', 'periodic-final-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error'], ['provider/opaque[1m]', 'explicit', 'periodic-error-after-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error-stop-unknown'], ['provider/opaque[1m]', 'explicit', 'periodic-result-first'], ['any/alias + context', 'explicit', 'schema-exhaustion']] as const) test(`native CLI configuration fixture preserves configuration and model observations for ${selected}/${configMode}/${outcome}`, async t => {
+for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], ['default', 'empty', 'success'], ['sonnet', 'explicit', 'success'], ['provider/opaque[1m]', 'explicit', 'success'], ['provider/opaque[1m]', 'manager-relative', 'success'], ['provider/opaque[1m]', 'manager-relative', 'controlled-success-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result-after-sigterm'], ['provider/opaque[1m]', 'explicit', 'controlled-success-143'], ['provider/opaque[1m]', 'explicit', 'controlled-missing-final-143'], ['provider/opaque[1m]', 'explicit', 'controlled-cancel-after-term'], ['provider/opaque[1m]', 'explicit', 'periodic-single-census'], ['provider/opaque[1m]', 'explicit', 'periodic-recovered'], ['provider/opaque[1m]', 'explicit', 'periodic-expired'], ['provider/opaque[1m]', 'explicit', 'periodic-cancelled'], ['provider/opaque[1m]', 'explicit', 'periodic-timeout'], ['provider/opaque[1m]', 'explicit', 'periodic-final-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error'], ['provider/opaque[1m]', 'explicit', 'periodic-error-after-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error-stop-unknown'], ['provider/opaque[1m]', 'explicit', 'periodic-result-first'], ['any/alias + context', 'explicit', 'schema-exhaustion']] as const) test(`native CLI configuration fixture preserves configuration and model observations for ${selected}/${configMode}/${outcome}`, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'spex-claude-native-config-')), bin = join(directory, 'bin'), config = selected === 'default' ? join(directory, 'home', '.claude') : join(directory, 'native-config'), workspace = join(directory, 'worktree'), realm = join(directory, 'realm'), root = join(realm, 'native')
   const identityKeys = [...new Set(['SPEXCODE_SESSION_ID', ...HARNESS_IDENTITIES.map(harness => harness.sessionEnvVar)])].filter(Boolean)
   const environmentKeys = [...identityKeys, 'PATH', 'HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'CLAUDE_CODE_USE_BEDROCK', 'ANTHROPIC_MODEL', 'ANTHROPIC_BASE_URL', 'PUBLIC_CLAUDE_FIXTURE_LOG', 'SPEX_LLM_MANAGER_CONFIG', 'SPEX_LLM_MANAGER_PYTHON'] as const
   const before = Object.fromEntries(environmentKeys.map(key => [key, process.env[key]]))
   const periodic = outcome.startsWith('periodic-'), release = join(directory, 'release-result')
   const missingFinal = outcome === 'controlled-missing-final-143'
-  const quotaWithClose = outcome === 'managed-quota-closing-result'
-  const controlled = outcome.startsWith('controlled-') || outcome === 'periodic-recovered', lateCancel = outcome === 'controlled-cancel-after-term', controller = new AbortController()
+  const quotaWithClose = outcome.startsWith('managed-quota-closing-result')
+  const quotaAfterSigterm = outcome === 'managed-quota-closing-result-after-sigterm'
+  const controlled = outcome.startsWith('controlled-') || outcome === 'periodic-recovered' || quotaAfterSigterm, lateCancel = outcome === 'controlled-cancel-after-term', controller = new AbortController()
   let fixtureNative: StructuredExecution['claudeNative']
   const watchdog = periodic ? setTimeout(() => controller.abort(), 45_000) : undefined
   try {
@@ -1109,7 +1110,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
   const session=input.session_id,user=input.uuid;const projects=path.join(process.env.CLAUDE_CONFIG_DIR||path.join(process.env.HOME,'.claude'),'projects','fixture');fs.mkdirSync(projects,{recursive:true});const history=[{type:'user',sessionId:session,uuid:user,parentUuid:null,promptId:'public-prompt',message:input.message},{type:'api-request',sessionId:session,id:'wire-request',params:{model:'wire-provider/actual-id'}},{type:'assistant',sessionId:session,uuid:'assistant',parentUuid:user,requestRef:'wire-request',message:{role:'assistant',content:[{type:'thinking',thinking:'SYNTHETIC_PRIVATE_THINKING'},{type:'tool_use',id:'final',name:'StructuredOutput',input:output}]}}];if(exhausted)history.push({type:'user',sessionId:session,uuid:'schema-error',parentUuid:'assistant',promptId:'public-prompt',sourceToolAssistantUUID:'assistant',message:{role:'user',content:[{type:'tool_result',tool_use_id:'final',is_error:true,content:'Output does not match required schema: /ok: must be boolean'}]}});fs.writeFileSync(path.join(projects,session+'.jsonl'),history.map(x=>JSON.stringify(x)).join('\\n')+'\\n');const init={type:'system',subtype:'init',session_id:session,model:${JSON.stringify(actualModel)},tools:['Read','Bash','StructuredOutput'],uuid:'first-init'};emit(init);emit({type:'user',uuid:user,session_id:session,message:input.message});const finish=()=>{emit({type:'result',subtype:exhausted?'error_max_structured_output_retries':'success',is_error:exhausted||quota,session_id:session,user_message_uuid:user,user_message_uuids:[user],...(quota?{uuid:'original-quota-result',api_error_status:429}:exhausted||${missingFinal}?{}:{structured_output:output}),modelUsage:${JSON.stringify(usageModels)},usage:{input_tokens:5000,output_tokens:999}});if(quota||${outcome === 'controlled-success-closing-result'}){
     emit({...init,uuid:'late-init'});
     emit({type:'result',subtype:'success',is_error:false,session_id:session,uuid:'closing-result'});
-  }process.exitCode=exhausted||quota?1:0;if(${controlled}){process.stdin.once('end',()=>fs.writeFileSync(${JSON.stringify(join(directory, 'stdin-ended'))},'true'));setInterval(()=>{},1000);process.on('SIGTERM',()=>{if(!${lateCancel})process.exit(143);fs.writeFileSync(${JSON.stringify(join(directory, 'term-received'))},'true');setInterval(()=>{if(fs.existsSync(${JSON.stringify(join(directory, 'allow-exit'))}))process.exit(143)},10)})}};
+  }process.exitCode=exhausted||quota?1:0;if(${controlled}){process.stdin.once('end',()=>fs.writeFileSync(${JSON.stringify(join(directory, 'stdin-ended'))},'true'));setInterval(()=>{},1000);process.on('SIGTERM',()=>{if(!${lateCancel})process.exit(${quotaAfterSigterm ? 1 : 143});fs.writeFileSync(${JSON.stringify(join(directory, 'term-received'))},'true');setInterval(()=>{if(fs.existsSync(${JSON.stringify(join(directory, 'allow-exit'))}))process.exit(143)},10)})}};
   if(${periodic}){
     const waiting=setInterval(()=>{
       if(fs.existsSync(${JSON.stringify(release)})){
@@ -1209,16 +1210,23 @@ const waiting = setInterval(() => {
     if (quotaWithClose) {
       await assert.rejects(pending, (error: unknown) => {
         assert(error instanceof StructuredSessionError)
-        assert.equal(error.code, 'provider_quota_exhausted')
-        assert.equal(error.threadId, execution.threadId)
-        assert.equal(error.turnId, execution.turnId)
+        const terminal = JSON.parse(readFileSync(join(root, 'result.json'), 'utf8'))
+        assert.equal(terminal.uuid, 'original-quota-result')
+        assert.equal(terminal.apiErrorStatus, 429)
+        const { code, signal, stopped } = JSON.parse(readFileSync(join(root, 'exit.json'), 'utf8'))
+        assert.deepEqual({ code, signal, stopped }, { code: 1, signal: null, stopped: true })
+        if (quotaAfterSigterm) {
+          const stop = JSON.parse(readFileSync(join(root, 'terminal-stop.json'), 'utf8'))
+          assert.equal(stop.outcome, 'sent')
+          assert.equal(error.code, 'failed', 'SIGTERM handler exit 1 is not a natural quota exit')
+        } else {
+          assert(!existsSync(join(root, 'terminal-stop.json')))
+          assert.equal(error.code, 'provider_quota_exhausted')
+          assert.equal(error.threadId, execution.threadId)
+          assert.equal(error.turnId, execution.turnId)
+        }
         return true
       })
-      const terminal = JSON.parse(readFileSync(join(root, 'result.json'), 'utf8'))
-      assert.equal(terminal.uuid, 'original-quota-result')
-      assert.equal(terminal.apiErrorStatus, 429)
-      const { code, signal, stopped } = JSON.parse(readFileSync(join(root, 'exit.json'), 'utf8'))
-      assert.deepEqual({ code, signal, stopped }, { code: 1, signal: null, stopped: true })
       assert(!existsSync(join(root, 'completed.json')))
       return
     }

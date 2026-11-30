@@ -639,6 +639,7 @@ def settle(manager: LlmManager, config: HostConfig, request: SettleRequest) -> d
 
     Code Logic（这个函数做什么）:
         只有精确 claim 能结算；同一 claim 保留首次结果。成功写 Manager 回执及用量，额度失败沿 Manager 游标计算后继。
+        Anthropic Messages 的额度只取同租约最后一次正式上游请求的状态。
         只从已确认的原生额度结算接收 HTTP 402，由 Manager 采用真实状态计算冷却。
     """
 
@@ -654,7 +655,9 @@ def settle(manager: LlmManager, config: HostConfig, request: SettleRequest) -> d
         return {"outcome": claim.outcome}
     choice = frozen_choice(binding)
     usage = request.usage
-    outcome = "quota" if request.outcome == "stopped" and claim.upstream_status == 429 else request.outcome
+    outcome = request.outcome
+    if request.route.kind == "anthropic-messages" and outcome != "completed":
+        outcome = "quota" if claim.upstream_status == 429 else "stopped"
     moment = datetime.now(UTC)
     receipt = manager.settle(SettlementRequest(
         settlement_id=f"spex:{sha256(request.sessionId.encode()).hexdigest()}",

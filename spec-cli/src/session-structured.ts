@@ -555,13 +555,16 @@ export async function cancelStructuredSession(id: string, options: { reason?: 'c
         readFileSync(sessionArtifactPath(id, 'launch'), 'utf8'), options.timeoutMs ?? 15_000, manager?.frozenReader ? await loadManagerPersistentCodex() : undefined)
     }
     const pendingQuota = state.cancellation?.pendingManagerQuota
+    let quotaSettled = false
     if (pendingQuota && stop.nativeStopped) {
       if (manager?.routeId !== pendingQuota.routeId || stop.nativeStatus === 'notStarted') {
         stop = { nativeStopped: false, acknowledged: false, error: 'original LLM Manager quota or native stop binding cannot be verified' }
       } else {
         try {
           const outcome = await settleManagedRoute(manager, id, 'quota', state.nativeTokenUsage, pendingQuota.httpStatus)
-          if (outcome !== 'quota') stop = { nativeStopped: false, acknowledged: false, error: 'LLM Manager did not confirm the original quota settlement' }
+          quotaSettled = outcome === 'quota'
+          if (!quotaSettled && !(manager.kind === 'anthropic-messages' && outcome === 'stopped'))
+            stop = { nativeStopped: false, acknowledged: false, error: 'LLM Manager did not confirm the original quota settlement' }
         } catch (error) {
           if (!(error instanceof LlmManagerHostError)) throw error
           stop = { nativeStopped: false, acknowledged: false, error: 'LLM Manager settlement pending' }
@@ -576,8 +579,7 @@ export async function cancelStructuredSession(id: string, options: { reason?: 'c
           nativeStopped: true, acknowledged: pinned.cancellation.acknowledged, nativeStatus: pinned.cancellation.nativeStatus }
       const cancellation = { reason, requestedAt: pinned.cancellation!.requestedAt, ...stop, acknowledged: stop.acknowledged || pinned.cancellation!.acknowledged,
         ...(!stop.nativeStopped && pendingQuota ? { pendingManagerQuota: pendingQuota } : {}) }
-      const quotaSettled = stop.nativeStopped && pendingQuota !== undefined
-      const failed = quotaSettled || options.settleFailure && pinned.errorCode === 'native_rpc_timeout'
+      const failed = (stop.nativeStopped && pendingQuota !== undefined) || options.settleFailure && pinned.errorCode === 'native_rpc_timeout'
       const next = stop.nativeStopped ? failed ? 'failed' : reason : 'cancelling'
       const note = failed ? pinned.error! : stop.nativeStopped ? `structured execution ${reason}; native ${stop.nativeStatus}` : pinned.error ?? `structured cancellation pending: ${stop.error}`
       configuredSessionApplication().transitionSession(id, { status: 'error', proposal: null, note })

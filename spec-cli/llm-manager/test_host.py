@@ -17,6 +17,8 @@ from pathlib import Path
 from threading import Thread
 from typing import Any, cast
 
+from host import HostConfig, record_api_message_status
+
 HOST = Path(__file__).resolve().with_name("host.py")
 SYNTHETIC_KEY = "synthetic-fixture-key-public-71e0"
 
@@ -126,6 +128,11 @@ class HostTests(unittest.TestCase):
     def reserve(self, route: dict[str, str], session: str) -> dict[str, Any]:
         return self.call(action="reserve", route=route, sessionId=session)
 
+    def record_messages_quota(self, route: dict[str, str], session: str) -> None:
+        config = HostConfig.model_validate_json(self.config.read_bytes())
+        ordinal = record_api_message_status(config, route["routeId"], session, None, None)
+        record_api_message_status(config, route["routeId"], session, ordinal, 429)
+
     def run_claude(
         self, route: dict[str, str], session: str, cli: Path, *args: str, sandbox: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -156,6 +163,8 @@ class HostTests(unittest.TestCase):
             self.assertRegex(route["routeId"], r"^[0-9a-f]{64}$")
             session = f"fixture-{index}"
             self.assertTrue(self.reserve(route, session)["ok"])
+            if kind == "anthropic-messages":
+                self.record_messages_quota(route, session)
             self.assertEqual(self.rpc(action="settle", route=route, sessionId=session, outcome="quota"), {"outcome": "quota"})
             route = self.rpc(action="resolve", nextAfter=route)
         self.assertIsNone(route)
@@ -325,6 +334,7 @@ with patch('llm_manager.native_capability.codex_frozen_runtime', return_value=di
         preferred = self.rpc(action="resolve")
         self.assertEqual(preferred["kind"], "anthropic-messages")
         self.assertTrue(self.reserve(preferred, "quota-fixture")["ok"])
+        self.record_messages_quota(preferred, "quota-fixture")
         self.assertEqual(self.rpc(action="settle", route=preferred, sessionId="quota-fixture", outcome="quota"), {"outcome": "quota"})
 
         fallback = self.rpc(action="resolve")
@@ -362,6 +372,7 @@ with patch('llm_manager.native_capability.codex_frozen_runtime', return_value=di
         for session in ("quota-fixture", "already-inflight"):
             self.assertTrue(self.reserve(preferred, session)["ok"])
 
+        self.record_messages_quota(preferred, "quota-fixture")
         self.assertEqual(self.rpc(action="settle", route=preferred, sessionId="quota-fixture", outcome="quota"), {"outcome": "quota"})
         fallback = self.rpc(action="resolve")
         self.assertEqual(fallback["vendor"], "grok")
@@ -479,7 +490,10 @@ sys.exit(19)
         guard = self.root / "guarded-git-config"
         guard.write_text("unchanged", encoding="utf-8")
         sandbox = f"(version 1) (allow default) (deny file-write* (literal {json.dumps(str(guard))}))" if sys.platform == "darwin" else None
-        for session, mode, outcome in [("first", "later-success", "stopped"), ("second", "quota-evidence", "quota")]:
+        for session, mode, reported, outcome in [
+            ("first", "later-success", "quota", "stopped"),
+            ("second", "quota-evidence", "stopped", "quota"),
+        ]:
             self.assertTrue(self.reserve(route, session)["ok"])
             result = self.run_claude(
                 route, session, cli, str(self.root), mode, str(self.config), str(self.database), str(self.master), str(guard),
@@ -489,7 +503,9 @@ sys.exit(19)
             self.assertEqual(result.stderr, "")
             self.assertIn("only a one-time loopback ticket", result.stdout)
             self.assertNotIn(SYNTHETIC_KEY, result.stdout + result.stderr)
-            self.assertEqual(self.rpc(action="settle", route=route, sessionId=session, outcome="stopped"), {"outcome": outcome})
+            self.assertEqual(self.rpc(action="settle", route=route, sessionId=session, outcome=reported), {"outcome": outcome})
+            if outcome == "stopped":
+                self.assertEqual(self.settings("status")["breakers"], [])
         self.assertEqual(self.rpc(action="resolve", nextAfter=route)["vendor"], "grok")
         self.assertEqual(guard.read_text(encoding="utf-8"), "unchanged")
 
