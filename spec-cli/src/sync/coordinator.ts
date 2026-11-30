@@ -3111,6 +3111,7 @@ type HistoricalElaborationAuthor = {
   reviewer?: ElaborationTrace; generation: NonNullable<ReturnType<typeof elaborationGenerationSource>>
   generationInputDigest: string
   comparison?: HistoricalP1Comparison
+  approvalCopy?: SyncAttempt
 }
 type IdenticalP1AuthorProof = Extract<NonNullable<ElaborationResult['rounds'][number]['crossFreezeAuthor']>, { version: 'elaboration-identical-author-v1' }>
 type IdenticalP1Author = ElaborationCrossFreezeAuthor & {
@@ -3124,6 +3125,7 @@ function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource
   const old = source.operation, commonDir = old.input.source.commonDir, key = `partition:${partitionId}:elaboration`
   const provenanceKey = key + ':provenance', attempts = [...source.attempts]
   let copied: { owner: SyncOperation; attempt: SyncAttempt; resultRef: BlobRef; planRef: BlobRef; baselineRef?: BlobRef; readSetDigest: string } | undefined
+  let approvalCopy: SyncAttempt | undefined
   for (let attempt = attempts.pop(); attempt; attempt = copied?.attempt ?? attempts.pop()) {
     const owner = copied?.owner ?? old
     const index = readSyncCheckpointStageIndex(store, owner, attempt)
@@ -3150,13 +3152,14 @@ function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource
           || value.readSetDigest === wrapper.readSetDigest && value.baselineSelectionRef?.sha256 === wrapper.baselineSelectionRef?.sha256))
       if (!provenance || provenance.resultRef.sha256 !== resultRef.sha256 || !hasApprovedElaborationReview(result)) return null
       const sameOperation = provenance.fromOperationId === owner.id
+      const directApproval = !round.crossFreezeAuthor
       let producer = sameOperation ? owner : undefined
-      if (!sameOperation && round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' && verifyRecordedCopy?.(resultRef)) {
+      if (!sameOperation && (directApproval || round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' && verifyRecordedCopy?.(resultRef))) {
         for (const ancestor of crossFreezeRetryOwners(store, owner)) {
-          if (ancestor.id === provenance.fromOperationId) {
-            producer = ancestor
-            break
-          }
+          if (ancestor.id !== provenance.fromOperationId || directApproval && ancestor.policyDigest !== owner.policyDigest) continue
+          producer = ancestor
+          if (directApproval) approvalCopy ??= attempt
+          break
         }
       }
       if (!producer) return null
@@ -3171,7 +3174,7 @@ function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource
     const trace = round.traces.find(item => item.purpose === 'elaboration_generate')
     const reviewer = round.traces.find(item => item.purpose === 'elaboration_review')
     if (!trace) return null
-    const material = { old, bound, attempt, plan: partition.result, result, resultRef, draft: round.draft, trace, receipt: round.output, reviewer }
+    const material = { old, bound, attempt, plan: partition.result, result, resultRef, draft: round.draft, trace, receipt: round.output, reviewer, approvalCopy }
     if (round.crossFreezeAuthor) {
       if (!reviewer || !hasApprovedElaborationReview(result)
         || round.traces.length !== 2
@@ -3196,8 +3199,9 @@ function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource
     const generation = result.reviewPassed
       ? approvedElaborationGeneration(store, bound, attempt, result, { allowDeferredImplementation: true, requireNativeReview: true, reviewInSourceAttempt: true })
       : elaborationGenerationSource(store, bound, attempt, round, result)
-    if (round.draft.sourceInputId !== old.input.id || !generation?.request || generation.owner.id !== old.id
-      || !source.attempts.some(item => item.id === generation.attempt.id)
+    const producerAttempts = owner.id === old.id ? source.attempts : store.listAttempts(owner.id)
+    if (round.draft.sourceInputId !== old.input.id || !generation?.request || generation.owner.id !== owner.id
+      || !producerAttempts.some(item => item.id === generation.attempt.id)
       || generation.request.inputDigest !== elaborationNativeInputDigest(result.inputDigest, generation.request)
       || !authenticatedDraftResult(store, bound, generation.attempt, generation.key, trace.purpose, round.draft, readRecord)) return null
     if (!result.reviewPassed && (round.review || round.reviewOutput || !result.failure)) return null
@@ -3320,8 +3324,8 @@ function crossFreezeP1ImpactInput(
   author: HistoricalElaborationAuthor, seed: StageWorktree, readPaths: readonly string[],
   timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef,
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
-  // v1 直接作者的尝试仍绑定原派发，连续承接则绑定紧邻冻结的批准检查点。
-  const priorAttempt = author.generation.owner.id === author.old.id ? author.generation.attempt : author.attempt
+  // 正式副本仍属于紧邻冻结，Native 作者证据随实际生产者。
+  const priorAttempt = author.approvalCopy ?? (author.generation.owner.id === author.old.id ? author.generation.attempt : author.attempt)
   return {
     operation, attemptId, source, owner: partitionId, stage: 'p1', seed, timeoutMs, readPaths,
     prior: { attemptId: priorAttempt.id, candidateDigest: rawRef.sha256, resultRef: rawRef, author: author.trace,
@@ -3408,9 +3412,8 @@ function authenticateCrossFreezeP1Generation(
 ): HistoricalElaborationAuthor['generation'] | null {
   const marker = round.crossFreezeAuthor!
   if (marker.version === 'elaboration-identical-author-v1') return authenticateIdenticalP1Generation(store, operation, owner, result, round, marker)?.generation ?? null
-  if (result.phase !== undefined) return null
   const source = crossFreezeP1RoundSource(store, operation, result, round)
-  if (!source?.locked.selected.source.legacyImpactEligible) return null
+  if (!source?.locked.selected.source.legacyImpactEligible || result.phase !== source.author.result.phase) return null
   const { locked, author } = source
   const key = `partition:${marker.oldPartitionId}:elaboration`
   for (const { owner: original, prior } of crossFreezeImpactHistory(store, operation, owner, locked.owner)) {
@@ -5878,7 +5881,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest())
           if (identical) return identical
         }
-        if (!selected.source.legacyImpactEligible || input.phase) return null
+        if (!selected.source.legacyImpactEligible || input.phase !== author.result.phase) return null
         const commonDir = operation.input.source.commonDir, { tree } = input.worktree
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
