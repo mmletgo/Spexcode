@@ -3057,20 +3057,20 @@ type IdenticalP1Author = ElaborationCrossFreezeAuthor & {
   authorDigest: string
 }
 
-function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource, partitionId: string): HistoricalElaborationAuthor | null {
+function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource, partitionId: string, verifyRecordedCopy?: (ref: BlobRef) => boolean): HistoricalElaborationAuthor | null {
   const old = source.operation, commonDir = old.input.source.commonDir, key = `partition:${partitionId}:elaboration`
-  const provenanceKey = key + ':provenance'
-  let copied: { attemptId: string; resultRef: BlobRef; planRef: BlobRef; baselineRef?: BlobRef; readSetDigest: string } | undefined
-  for (const attempt of [...source.attempts].reverse()) {
-    if (copied && copied.attemptId !== attempt.id) continue
-    const index = readSyncCheckpointStageIndex(store, old, attempt)
+  const provenanceKey = key + ':provenance', attempts = [...source.attempts]
+  let copied: { owner: SyncOperation; attempt: SyncAttempt; resultRef: BlobRef; planRef: BlobRef; baselineRef?: BlobRef; readSetDigest: string } | undefined
+  for (let attempt = attempts.pop(); attempt; attempt = copied?.attempt ?? attempts.pop()) {
+    const owner = copied?.owner ?? old
+    const index = readSyncCheckpointStageIndex(store, owner, attempt)
     const wrapper = [...index.json].reverse().map(({ value }) => value as Stage).find(value => value.version === 'sync-stage-v1' && value.stage === key)
     if (!wrapper && !copied) continue
     if (!wrapper) return null
     if (!wrapper.readSetDigest || !attempt.composedInput) return null
     const selection = wrapper.baselineSelectionRef
       ? JSON.parse(readEvidence(commonDir, wrapper.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection : undefined
-    const bound = withCheckpointStageBasis(old, wrapper.readSetDigest, selection)
+    const bound = withCheckpointStageBasis(owner, wrapper.readSetDigest, selection)
     const saved = partitionStage<SavedElaboration>(store, bound, attempt, key, selection, index)
     if (!saved) return null
     const { result, resultRef } = saved, round = result.rounds.at(-1)
@@ -3085,10 +3085,24 @@ function historicalElaborationAuthor(store: SyncStore, source: CrossFreezeSource
       const provenance = stage<{ fromOperationId: string; fromAttemptId: string; resultRef: BlobRef }>(store, bound, attempt, provenanceKey, 'automatic', index, value =>
         stageSelectionMatches(store, bound, value, selection) && (!bound.baselineSelection
           || value.readSetDigest === wrapper.readSetDigest && value.baselineSelectionRef?.sha256 === wrapper.baselineSelectionRef?.sha256))
-      const origin = provenance && source.attempts.find(item => item.id === provenance.fromAttemptId && item.number < attempt.number)
-      if (!provenance || !origin || provenance.fromOperationId !== old.id || origin.operationId !== old.id || provenance.resultRef.sha256 !== resultRef.sha256
-        || !hasApprovedElaborationReview(result) || canonical(origin.composedInput) !== canonical(attempt.composedInput)) return null
-      copied = { attemptId: origin.id, resultRef, planRef: partition.resultRef, baselineRef: wrapper.baselineSelectionRef, readSetDigest: wrapper.readSetDigest }
+      if (!provenance || provenance.resultRef.sha256 !== resultRef.sha256 || !hasApprovedElaborationReview(result)) return null
+      const sameOperation = provenance.fromOperationId === owner.id
+      let producer = sameOperation ? owner : undefined
+      if (!sameOperation && round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' && verifyRecordedCopy?.(resultRef)) {
+        for (const ancestor of crossFreezeRetryOwners(store, owner)) {
+          if (ancestor.id === provenance.fromOperationId) {
+            producer = ancestor
+            break
+          }
+        }
+      }
+      if (!producer) return null
+      const { id: producerId } = producer, { number } = attempt
+      const origins = producerId === old.id ? source.attempts : store.listAttempts(producerId)
+      const origin = origins.find(item => item.id === provenance.fromAttemptId && item.operationId === producerId
+        && (!sameOperation || item.number < number) && ['failed', 'superseded', 'settled'].includes(item.status))
+      if (!origin || canonical(origin.composedInput) !== canonical(attempt.composedInput)) return null
+      copied = { owner: producer, attempt: origin, resultRef, planRef: partition.resultRef, baselineRef: wrapper.baselineSelectionRef, readSetDigest: wrapper.readSetDigest }
       continue
     }
     const trace = round.traces.find(item => item.purpose === 'elaboration_generate')
@@ -3270,12 +3284,18 @@ function readCrossFreezeP1Impact(
   return { verdict: evidence.verdict, author: crossFreezeP1Author(author, evidence, sourceRef, local.resultRef) }
 }
 
-function crossFreezeP1RoundSource(store: SyncStore, operation: SyncOperation, result: SavedElaboration, round: ElaborationResult['rounds'][number]) {
+function crossFreezeP1RoundSource(store: SyncStore, operation: SyncOperation, result: SavedElaboration, round: ElaborationResult['rounds'][number], replayAttempt?: SyncAttempt) {
   const marker = round.crossFreezeAuthor!
   if (result.partitionBinding?.partitionId !== marker.oldPartitionId || !round.draft) return null
   const locked = findLockedCrossFreezeSource(store, operation, marker.bindingRef, 'approved-expansion')
   if (!locked) return null
-  const author = historicalElaborationAuthor(store, locked.selected.source, marker.oldPartitionId)
+  // 旧等价标记能指向正式重试的副本，实际审查请求仍属于生产该副本的祖先。
+  const verifyRecordedCopy = replayAttempt && marker.version === 'elaboration-identical-author-v1'
+    && marker.oldOperationId === locked.selected.source.operation.id && hasApprovedElaborationReview(result)
+    ? (ref: BlobRef) => ref.sha256 === marker.oldResultRef.sha256
+      && partitionStage<SavedElaboration>(store, operation, replayAttempt, `partition:${marker.oldPartitionId}:elaboration`)?.resultRef.sha256 === contentHash(JSON.stringify(result))
+    : undefined
+  const author = historicalElaborationAuthor(store, locked.selected.source, marker.oldPartitionId, verifyRecordedCopy)
   if (!author || canonical(round.draft) !== canonical(author.draft) || canonical(round.output) !== canonical(author.receipt)
     || canonical(round.traces[0]) !== canonical(author.trace)) return null
   return { locked, author }
@@ -3285,7 +3305,7 @@ function authenticateIdenticalP1Generation(
   store: SyncStore, operation: SyncOperation, owner: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
   marker: IdenticalP1AuthorProof,
 ): { generation: HistoricalElaborationAuthor['generation']; material: IdenticalP1Author } | null {
-  const source = crossFreezeP1RoundSource(store, operation, result, round)
+  const source = crossFreezeP1RoundSource(store, operation, result, round, owner)
   if (!source) return null
   const { author } = source
   const material = readIdenticalCrossFreezeP1Author(store, operation, owner, result, author, marker)
@@ -5754,8 +5774,15 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         assertMaterialFence()
         const author = historicalElaborationAuthor(store, selected.source, partition.id)
         if (!author && pendingImpact) fail('cross_freeze_native_binding', 'P1 影响续审缺少可核验的原 Git 作者')
-        if (!author) return null
-        const current = store.readAttempt(fence!.attemptId), retryKey = `${key}:cross-freeze-impact-retry`
+        const current = store.readAttempt(fence!.attemptId)
+        if (!author) {
+          if (existing?.version !== 'elaboration-identical-author-v1' || !input.partitionBinding) return null
+          const recorded = partitionElaborationStage(store, operation, current, key, input.partitionBinding, inputDigest)?.result
+          const round = recorded?.rounds.at(-1)
+          if (!recorded || !round || canonical(round.crossFreezeAuthor) !== canonical(existing)) return null
+          return authenticateIdenticalP1Generation(store, operation, current, recorded, round, existing)?.material ?? null
+        }
+        const retryKey = `${key}:cross-freeze-impact-retry`
         const local = { inputDigest, partitionBinding: input.partitionBinding }
         if (existing?.version === 'elaboration-identical-author-v1')
           return readIdenticalCrossFreezeP1Author(store, operation, current, local, author, existing)

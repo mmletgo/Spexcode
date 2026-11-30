@@ -47,6 +47,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role',
   'identical-visible-tree-p2-builder-planning-formal-retry-precise',
   'retained-author-after-equivalence', 'retained-author-after-impact', 'retained-author-after-affected', 'retained-author-after-impact-copy',
+  'retained-author-after-formal-retry-copy',
   'cross-freeze-draft-repair', 'cross-freeze-draft-repair-legacy',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
@@ -67,6 +68,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const retainedAuthor = mode.startsWith('retained-author-')
   const retainedMiddleAffected = mode === 'retained-author-after-affected'
   const retainedMiddleCopy = mode === 'retained-author-after-impact-copy'
+  const retainedFormalCopy = mode === 'retained-author-after-formal-retry-copy'
   const retainedMiddleImpact = mode === 'retained-author-after-impact' || retainedMiddleAffected || retainedMiddleCopy
   const draftRepair = mode.startsWith('cross-freeze-draft-repair')
   const legacyDraftRepair = mode === 'cross-freeze-draft-repair-legacy'
@@ -552,6 +554,26 @@ contract-schema: sync-v1
         fromOperationId: middle.operation.id, fromAttemptId: middleAttempt.id, resultRef: middleRef,
       })
     }
+    if (retainedFormalCopy) {
+      const parent = active
+      const admitted = store.admitAndEnqueue(await prepareSyncAdmission(currentInput, plan, {
+        ingressKey: 'p1-middle-formal-retry', rootCauseId: 'p1-middle-formal-retry', retryOf: parent.id,
+        origin: parent.origin, budget: parent.budget, managedRoot, model: 'claude:default',
+        baselineSelection: store.readBusinessBaselineSelection(parent.id), executionScope: parent.scope, impactDigest: parent.impactDigest,
+      }))
+      active = store.ackDispatch(currentInput.source.repositoryId, admitted.dispatchMessageId)
+      assert.equal(active.retryOf, parent.id)
+      const carried = await runUntilP1()
+      assert.equal(carried.failure?.message, stopBeforeGeneration, JSON.stringify(carried.failure))
+      const [attempt] = store.listAttempts(active.id), copied = stages(attempt)
+      middleCopy = attempt
+      assert.deepEqual(copied.get(localKey), middleRef)
+      assert.deepEqual(read(copied.get(localKey + ':provenance')!), {
+        fromOperationId: parent.id, fromAttemptId: middleAttempt.id, resultRef: middleRef,
+      })
+      assert.deepEqual(attempt.dispatchPlans, [])
+      assert.deepEqual(currentCalls(), [])
+    }
 
     impactPrevious = currentInput
     writeFileSync(join(root, testPath), readFileSync(join(root, testPath), 'utf8') + '\n// test-only freeze change C\n', 'utf8')
@@ -563,6 +585,25 @@ contract-schema: sync-v1
     interruptAfter = localKey
     const third = await runUntilP1()
     assert.equal(third.status, 'recovery_required', JSON.stringify(third.failure))
+    if (retainedFormalCopy) {
+      const binding = read<{ oldOperationId: string; attemptIds: string[] }>(store.readOperation(active.id).crossFreezeBinding!.ref)
+      assert.ok(middleCopy)
+      assert.equal(binding.oldOperationId, middleCopy.operationId)
+      assert.deepEqual(binding.attemptIds, [middleCopy.id])
+      assert.deepEqual(currentCalls(), ['elaboration_generate', 'elaboration_review'])
+      const [attempt] = store.listAttempts(active.id), saved = stages(attempt)
+      const local = read<ElaborationResult>(saved.get(localKey)!), round = local.rounds.at(-1)!
+      assert.equal(saved.has(impactKey), false)
+      assert.equal(local.reviewPassed, true)
+      assert.equal(round.crossFreezeAuthor, undefined)
+      assert.notEqual(round.traces[0].sessionId, oldRound.traces[0].sessionId)
+      interruptAfter = undefined
+      reopen()
+      const replay = await runUntilP1()
+      assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
+      assert.deepEqual(currentCalls(), ['elaboration_generate', 'elaboration_review'])
+      return
+    }
     assert.deepEqual(currentCalls(), [CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review'])
     assert.equal(store.readBudgetUsage(active.id).callsUsed, 2)
     const [thirdAttempt] = store.listAttempts(active.id), thirdStages = stages(thirdAttempt), thirdRef = thirdStages.get(localKey)!
