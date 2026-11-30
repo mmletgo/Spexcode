@@ -321,10 +321,12 @@ export function observeClaudeWorktreeMissingFinal(prompt: string, execution: Str
   return new StructuredSessionError('structured_output_format_invalid', 'Claude worktree success is missing required structured_output', { threadId: plan.sessionId, turnId: plan.userUuid })
 }
 
-/** 已停错误结果只授予未批准Git材料，不冒充缺final格式失败或成功。 */
-export function observeClaudeStoppedWorktreeFailure(prompt: string, execution: StructuredExecution, worktreePath: string): StructuredSessionError | undefined {
+/** 已停错误结果只授予未批准 Git 材料。无封存公开历史的 P0 独审稿不取得承接资格。 */
+export function observeClaudeStoppedWorktreeFailure(prompt: string, execution: StructuredExecution, worktreePath: string): StructuredSessionError | undefined | null {
   assertClaudeStoppedDraftSource(prompt, execution, worktreePath)
-  if (readClaudeStoppedErrorTerminal(execution.claudeNative!)) return undefined
+  const native = execution.claudeNative!
+  if (readClaudeStoppedErrorTerminal(native)) return undefined
+  if (execution.purpose === 'code_behavior_review' && native.version === 2 && !existsSync(join(native.root, 'public-history.json'))) return null
   return observeClaudeWorktreeMissingFinal(prompt, execution, worktreePath)
 }
 

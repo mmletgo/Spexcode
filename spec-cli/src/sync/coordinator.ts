@@ -5528,6 +5528,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
               if (grok || cancelledCommit && proof.record.archived) assertStoppedArchiveTree(commonDir, proof.record.session, witness.headCommit, witness.tree)
               if (grok || cancelledCommit) assertMaterialFence()
               const format = !zcode && !grok && proof.observedFailure ? observeClaudeStoppedWorktreeFailure(prompt, state, proof.record.worktreePath) : undefined
+              if (format === null) {
+                saveStage(store, fence!, `${key}:${purpose}:stopped-physical-material-rejection`, { reason: 'missing-pinned-public-history', fromOperationId: owner.id, fromAttemptId: prior.id, nativePlanRef: resource.plan.planBlob, checkpointRef: resource.checkpointRef })
+                return null
+              }
               const draft = captureStageDraft(operation.input.source.commonDir, native.request.worktree!, { worktree: witness }, binding)
               const source = readStageDraft(operation.input.source.commonDir, draft, binding), observedAt = Date.now()
               const context = completedEventsRpc ? readCodeBehaviorContext(native.request, operation.input.source.commonDir) : undefined
