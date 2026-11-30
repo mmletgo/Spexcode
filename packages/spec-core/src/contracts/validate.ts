@@ -15,6 +15,58 @@ type Value = StaticValue | typeof unknownValue
 const children = (node: Syntax): Syntax[] => Object.values(node).flatMap((value) =>
   (Array.isArray(value) ? value : [value]).filter((child): child is Syntax => child && typeof child.type === 'string'))
 
+export function addedVerificationTargetPaths(before: string, after: string, registeredIds: ReadonlySet<string>): string[] | undefined {
+  type Targets = { id: string; module: string; start: number; end: number; selectors: string[] }
+  const locate = (source: string): { unchanged: string; targets: Targets[] } | undefined => {
+    let root: Syntax
+    try { root = parse(source, { sourceType: 'unambiguous' }) as unknown as Syntax }
+    catch (error) { if (error instanceof SyntaxError) return undefined; throw error }
+    const candidates: Targets[] = []
+    const walk = (node: Syntax): void => {
+      if (node.type === 'ObjectExpression') {
+        const properties = node.properties as Syntax[]
+        const literal = properties.every(property => property.type === 'ObjectProperty' && !property.computed)
+        const entries = literal ? properties.map(property => [property.key.name ?? property.key.value, property.value as Syntax] as const)
+          .filter(([key]) => key === 'id' || key === 'module' || key === 'targets') : []
+        const values = new Map(entries)
+        const id = values.get('id'), module = values.get('module'), targets = values.get('targets')
+        if (entries.length === 3 && id?.type === 'StringLiteral' && registeredIds.has(id.value) && module?.type === 'StringLiteral'
+          && (module.value === '.' || isRepositoryPath(module.value)) && targets?.type === 'ArrayExpression'
+          && targets.elements.every((entry: Syntax | null) => entry?.type === 'StringLiteral')) {
+          candidates.push({ id: id.value, module: module.value, start: targets.start, end: targets.end,
+            selectors: targets.elements.map((entry: Syntax) => entry.value as string) })
+        }
+      }
+      for (const child of children(node)) walk(child)
+    }
+    walk(root)
+    const targets = candidates.sort((a, b) => a.start - b.start)
+    if (new Set(targets.map(target => target.id)).size !== targets.length) return undefined
+    let start = 0, unchanged = ''
+    for (const target of targets) {
+      unchanged += source.slice(start, target.start) + '[]'
+      start = target.end
+    }
+    return { unchanged: unchanged + source.slice(start), targets }
+  }
+  const old = locate(before), current = locate(after)
+  if (!old || !current || old.unchanged !== current.unchanged || old.targets.length !== current.targets.length) return undefined
+  const additions = new Set<string>()
+  for (const [index, { id, module, selectors }] of current.targets.entries()) {
+    const original = old.targets[index]
+    if (original.id !== id || original.module !== module) return undefined
+    let matched = 0
+    for (const selector of selectors) {
+      if (selector === original.selectors[matched]) { matched++; continue }
+      const relative = selector.split('::')[0]
+      if (!isRepositoryPath(relative)) return undefined
+      additions.add(module === '.' ? relative : `${module}/${relative}`)
+    }
+    if (matched !== original.selectors.length) return undefined
+  }
+  return additions.size ? [...additions].sort() : undefined
+}
+
 function testCaseTitles(source: string): string[] {
   let tree: Syntax | undefined
   for (const plugins of [['typescript', 'jsx'], ['typescript']] as const) {

@@ -17,7 +17,7 @@ import { frozenSyncCanonicalBranch } from './settings.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCrossFreezeImpactReview, restoreCrossFreezeImpactReview, verifyCrossFreezeImpactReview, type CrossFreezeImpactEvidence, type CrossFreezeImpactReview } from './cross-freeze-impact-review.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
-import { behaviorApprovalCandidateDigest, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, candidateReviewApprovalDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTestProjection, behaviorApprovalTreeDigest, candidateReviewApprovalDigest } from './cross-freeze-approval.js'
 import { adoptedDeliveryPaths, baselineResourceKey, baselineSelectionDigest, extendsWithUninitializedResources, isUtf8Text, readCompositionEvidence, selectedRetiredIds, verifyBaselineSelection } from './composition.js'
 import { readHistoryRequest, readReceiptHistoryRestorations } from './history-input.js'
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
@@ -38,7 +38,7 @@ import type { FrozenContracts, GenerationContractPolicy } from './frozen-contrac
 import { implementationGenerationDispatch, completeSyncPartitionPlan, analyzeSyncPartitions, elaborateSyncPartitions, generateSyncPartitions, inspectPartitionedElaborationGaps, mappingRepairOwners, semanticRepairOwners, retainedCandidateRepairMatches, retainedCandidateRepairPaths, partitionsWithFileWriters, partitionSealRepairOwners, analysisOnlyPartitionEvidence, P0ApprovalEvidenceError, IMPLEMENTATION_PLAN_SCHEMA } from './partition-execution.js'
 import type { RetainedCandidateRepair, FileWriterPlan, ImplementationPlanBasis, ImplementationPlanInheritance, ImplementationPlanProposal, PartitionCheckpoints, PartitionAnalysisFailure, PartitionAnalysisFailures, P0ApprovalCheck } from './partition-execution.js'
 import { planSyncPartitions } from './partitioning.js'
-import type { SyncPartitionPlan } from './partitioning.js'
+import type { SyncPartition, SyncPartitionPlan } from './partitioning.js'
 import { contractOmissionBound, freezeGenerationInput, generationBuilderApprovalDigest, generationBuilderChangesMatch, generationReviewRequest, generationStageTree, implementationRepairContext, restoreGenerationInput, reviewError, verifyGenerationReviewDraft, runGeneration } from './generation.js'
 import type { GenerationReadCache } from './generation.js'
 import type { RetainedCandidateRepairSource, CandidateReviewInheritance, GenerationBuilderInheritance, GenerationBuilderMaterial, GenerationFinding, GenerationInput, GenerationOptions, GenerationResult, StoppedCandidateReviewDraft } from './generation-types.js'
@@ -2523,8 +2523,10 @@ function* approvedBehaviorPartitionSource(store: SyncStore, operation: SyncOpera
 /** 逐分区冷验原审批，历史文件仅作为尚待当前独审的作者材料。 */
 type HistoricalBehaviorAuthor = {
   approvalOperation: SyncOperation; approvalAttempt: SyncAttempt; approvalRef: BlobRef; approval: CodeBehaviorAnalysis
+  partition: SyncPartition
   draft: ElaborationDraft; authorTrace: ElaborationTrace; authorRequestRef: BlobRef
-  reviewTrace: ElaborationTrace; reviewRequestRef?: BlobRef
+  reviewTrace: ElaborationTrace; reviewRequestRef?: BlobRef; reviewDraft?: ElaborationDraft
+  reviewInput: InputSnapshot; reviewComposedTree: string
 }
 type BehaviorApprovalHistory = Map<string, HistoricalBehaviorAuthor>
 
@@ -2570,10 +2572,10 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
     const originalOwner = source.attempts.some(item => item.id === origin.id)
       ? old
       : lineage.ancestors?.find(ancestor => ancestor.id === origin.operationId && lineage.settled.has(ancestor.id))
-    if (!originalOwner) return null
+    if (!originalOwner || !origin.composedInput) return null
     const originBasis = withCheckpointStageBasis(originalOwner, wrapper.readSetDigest, selection)
     const continuation = partitionStage<CodeBehaviorContinuation>(store, originBasis, origin, `${key}:continuation`, selection, indexFor(origin))?.result
-    const approval = { approvalOperation: originalOwner, approvalAttempt: origin, approvalRef: local.resultRef, approval: local.result }
+    const approval = { approvalOperation: originalOwner, approvalAttempt: origin, approvalRef: local.resultRef, approval: local.result, partition }
     const reviewTrace = local.result.traces[1]
     const inherited = local.result.crossFreezeAuthor
     if (inherited) {
@@ -2582,7 +2584,10 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
       const reviewRequestRef = local.result.inheritedReview ? previous?.reviewRequestRef : continuation?.reviewResult?.requestRef
       if (!previous || !reviewRequestRef || canonical(previous.authorTrace) !== canonical(local.result.traces[0])
         || local.result.inheritedReview && canonical(previous.reviewTrace) !== canonical(reviewTrace)) return null
-      const found = { ...previous, ...approval, reviewTrace, reviewRequestRef }
+      const reviewDraft = local.result.inheritedReview ? previous.reviewDraft : continuation?.drafts.code_behavior_review
+      const found = { ...previous, ...approval, reviewTrace, reviewRequestRef, reviewDraft,
+        reviewInput: local.result.inheritedReview ? previous.reviewInput : originalOwner.input,
+        reviewComposedTree: local.result.inheritedReview ? previous.reviewComposedTree : origin.composedInput.tree }
       history.set(historyKey, found)
       return found
     }
@@ -2591,7 +2596,8 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
         || canonical(ready.trace) !== canonical(local.result.traces[0]) || draft.sourceInputId !== old.input.id
         || !authenticateApprovedBehaviorPartition(store, originBasis, origin, key, local.result, changedPaths, selection, indexFor, draft.schemaDigest, true, undefined, readRecord)) return null
     const found = { ...approval, draft, authorTrace: ready.trace, authorRequestRef: ready.requestRef,
-      reviewTrace, reviewRequestRef: continuation.reviewResult?.requestRef }
+      reviewTrace, reviewRequestRef: continuation.reviewResult?.requestRef, reviewDraft: continuation.drafts.code_behavior_review,
+      reviewInput: originalOwner.input, reviewComposedTree: origin.composedInput.tree }
     history.set(historyKey, found)
     return found
   }
@@ -2961,21 +2967,43 @@ function crossFreezeP0AuthorProof(
 }
 
 function identicalCrossFreezeP0Author(
-  operation: SyncOperation, attempt: SyncAttempt, author: NonNullable<ReturnType<typeof historicalBehaviorAuthor>>,
-  partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs,
+  store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, author: HistoricalBehaviorAuthor,
+  partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs, task?: Record<string, unknown>,
 ): CodeBehaviorCrossFreezeAuthor | null {
   const commonDir = operation.input.source.commonDir
-  if (!author.reviewRequestRef || author.approval.reviewDiagnosticRef
-    || inputs.sourceTree !== operation.input.immutableTree || inputs.sourceTree !== author.approvalOperation.input.immutableTree
-    || inputs.composedTree !== attempt.composedInput?.tree || inputs.composedTree !== author.approvalAttempt.composedInput?.tree
+  const oldTree = author.approvalOperation.input.immutableTree, oldComposedTree = author.approvalAttempt.composedInput?.tree
+  if (!author.reviewRequestRef || author.approval.reviewDiagnosticRef || !oldComposedTree
+    || inputs.sourceTree !== operation.input.immutableTree || inputs.composedTree !== attempt.composedInput?.tree
     || inputs.analysisSchemaDigest !== author.draft.schemaDigest) return null
+  let projection: ReturnType<typeof behaviorApprovalTestProjection>
+  if (inputs.sourceTree !== oldTree || inputs.composedTree !== oldComposedTree || inputs.omittedTestPaths
+    || author.reviewComposedTree !== inputs.composedTree && author.approval.inheritedReview) {
+    if (operation.origin !== 'initial' || author.approvalOperation.origin !== 'initial' || !author.reviewDraft
+      || !task && !inputs.omittedTestPaths) return null
+    const partition = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result.partitions.find(item => item.id === partitionId)
+    if (!partition) return null
+    const reviewedPaths = (JSON.parse(readStageDraft(commonDir, author.reviewDraft, author.reviewDraft)) as { checkedPaths: string[] }).checkedPaths
+    projection = behaviorApprovalTestProjection(author.reviewInput, operation.input, author.partition, partition, author.approval, reviewedPaths)
+    if (!projection
+      || behaviorApprovalTreeDigest(author.reviewComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)
+      || behaviorApprovalTreeDigest(oldComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)) return null
+    const omittedTestPaths = [...projection.paths]
+    if (task) {
+      const taskDigest = behaviorApprovalTaskDigest(task, projection)
+      if (!taskDigest) return null
+      inputs = { ...inputs, taskDigest, omittedTestPaths }
+    } else if (canonical(inputs.omittedTestPaths) !== canonical(omittedTestPaths)) return null
+  }
   const request = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString('utf8')) as ElaborationSessionRequest
   const originalAuthor = request(author.authorRequestRef), originalReview = request(author.reviewRequestRef)
   const authorContext = readCodeBehaviorContext(originalAuthor, commonDir), reviewContext = readCodeBehaviorContext(originalReview, commonDir)
-  if (behaviorApprovalTaskDigest(authorContext.task) !== inputs.taskDigest || behaviorApprovalTaskDigest(reviewContext.task) !== inputs.taskDigest
+  const reviewTree = projection && behaviorApprovalReviewTree(originalReview.prompt)
+  if (projection && (authorContext.task.direction !== 'code_to_spec'
+    || reviewTree && behaviorApprovalTreeDigest(reviewTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection))) return null
+  if (!projection && behaviorApprovalTaskDigest(authorContext.task) !== inputs.taskDigest || behaviorApprovalTaskDigest(reviewContext.task, projection) !== inputs.taskDigest
     || reviewContext.operatorReviewDiagnostic || !reviewContext.pendingAnalysis) return null
   const authorRules = behaviorApprovalRulesDigest(originalAuthor.prompt, originalAuthor.inputDigest)
-  const reviewRules = behaviorApprovalRulesDigest(originalReview.prompt, originalReview.inputDigest, reviewContext.pendingAnalysis.analysisDigest)
+  const reviewRules = behaviorApprovalRulesDigest(originalReview.prompt, originalReview.inputDigest, reviewContext.pendingAnalysis.analysisDigest, reviewTree)
   if (!authorRules || !reviewRules) return null
   const proof: CodeBehaviorIdenticalAuthorProof = { version: 'code-behavior-identical-author-v1', oldOperationId: author.approvalOperation.id,
     oldAttemptId: author.approvalAttempt.id, oldPartitionId: partitionId, oldResultRef: author.approvalRef, oldInputId: author.draft.sourceInputId,
@@ -3024,7 +3052,7 @@ function authenticateCrossFreezeP0Author(
   const author = historicalBehaviorAuthor(store, locked.selected.source, marker.oldPartitionId, changedPaths, history)
   if (!author || canonical(author.authorTrace) !== canonical(local.traces[0])) return false
   if (marker.version === 'code-behavior-identical-author-v1') {
-    const accepted = identicalCrossFreezeP0Author(operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs)
+    const accepted = identicalCrossFreezeP0Author(store, operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs)
     if (!accepted || canonical(accepted.proof) !== canonical(marker) || behaviorApprovalCandidateDigest(local) !== accepted.approvalComparison!.candidate) return false
     const reviewer = local.traces[1]
     return local.inheritedReview ? canonical(reviewer) === canonical(author.reviewTrace)
@@ -5721,8 +5749,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         if (!author) return null
         const commonDir = operation.input.source.commonDir
         const current = store.readAttempt(fence!.attemptId), retryKey = `${key}:cross-freeze-impact-retry`
-        if (!pendingImpact && binding.identicalInputs && (!existing || existing.version === 'code-behavior-identical-author-v1')) {
-          const identical = identicalCrossFreezeP0Author(operation, current, author, partition.id, selected.bindingRef, binding.identicalInputs)
+        const { identicalInputs, equivalenceTask } = binding
+        if (!pendingImpact && identicalInputs && (!existing || existing.version === 'code-behavior-identical-author-v1')) {
+          const identical = withReadonlySnapshotQuery(() => identicalCrossFreezeP0Author(store, operation, current, author,
+            partition.id, selected.bindingRef, identicalInputs, equivalenceTask))
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
         }
         if (!selected.source.legacyImpactEligible) return null

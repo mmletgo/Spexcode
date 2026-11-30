@@ -42,7 +42,10 @@ export function codeBehaviorReviewSchema(inputDigest: string, analysisDigest: st
   }
   return schema
 }
-export type CodeBehaviorApprovalBinding = { analysisSchemaDigest: string; changedPaths: readonly string[]; identicalInputs?: CodeBehaviorApprovalInputs }
+export type CodeBehaviorApprovalBinding = {
+  analysisSchemaDigest: string; changedPaths: readonly string[]; identicalInputs?: CodeBehaviorApprovalInputs
+  equivalenceTask?: Record<string, unknown>
+}
 export const CODE_BEHAVIOR_GUIDANCE_VERSION = 'code-behavior-guidance-v9'
 export const LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION = 'code-behavior-guidance-v7'
 export const CODE_BEHAVIOR_FAILURE_STATUS = 'P0 行为校验未通过'
@@ -693,9 +696,10 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
   let analysisRequest: { requestRef: BlobRef; receipt: unknown } | undefined
   const inputDigest = contentHash(worktree ? JSON.stringify({ context, worktree, logicalInput: contentHash(JSON.stringify(frozen)) }) : context), traces: ElaborationTrace[] = []
   const analysisSchemaDigest = contentHash(JSON.stringify(analysisSchema))
-  const taskDigest = input.contextTransport === 'git-json-v6' && worktree ? behaviorApprovalTaskDigest(JSON.parse(context)) : undefined
+  const equivalenceTask = input.contextTransport === 'git-json-v6' && worktree ? JSON.parse(context) as Record<string, unknown> : undefined
+  const taskDigest = equivalenceTask && behaviorApprovalTaskDigest(equivalenceTask)
   const identicalInputs = taskDigest ? { sourceTree: input.snapshot.immutableTree, composedTree: input.composed.tree, taskDigest, analysisSchemaDigest } : undefined
-  const binding = { analysisSchemaDigest, changedPaths, identicalInputs } satisfies CodeBehaviorApprovalBinding
+  const binding = { analysisSchemaDigest, changedPaths, identicalInputs, equivalenceTask } satisfies CodeBehaviorApprovalBinding
   if (runner === null) return { inputDigest, binding }
   const previous = accepted?.(inputDigest, binding)
   if (previous) return previous
@@ -923,7 +927,9 @@ const duplicateChangeIds = duplicateValues(checkedChangeIds)
 ` : ''}console.log(JSON.stringify({ invalidCheckedPaths${reviewCoverage ? ', missingCheckedPaths, missingChangeIds, unknownChangeIds' : ''}${reviewDuplicates ? ', duplicateCheckedPaths, duplicateChangeIds' : ''} }, null, 2))
 if (invalidCheckedPaths.length${reviewCoverage ? ' || missingCheckedPaths.length || missingChangeIds.length || unknownChangeIds.length' : ''}${reviewDuplicates ? ' || duplicateCheckedPaths.length || duplicateChangeIds.length' : ''}) process.exitCode = 1
 SPEX_P0_REVIEW_PATHS`
-    if (previewRules) return behaviorApprovalRulesDigest(prompt, inputDigest, pendingAnalysis?.analysisDigest)
+    if (previewRules) return behaviorApprovalRulesDigest(prompt, inputDigest, pendingAnalysis?.analysisDigest,
+      purpose === 'code_behavior_review' && crossFreezeAuthor?.proof.version === 'code-behavior-identical-author-v1'
+        && crossFreezeAuthor.proof.inputs.omittedTestPaths ? worktree?.tree : undefined)
     const seed = draftMode ? stageWorktree(commonDir, input.snapshot.headCommit, overlayStageTree(commonDir, base!.tree, [{ path: binding.path.replace(/\.json$/, '.schema.json'), source: JSON.stringify(schema) }, ...(source === undefined ? [] : [{ path: binding.path, source }]), ...(contextSource === undefined ? [] : [{ path: contextPath, source: contextSource }])]), 'edit') : base
     const nativeSchema = draftMode ? DRAFT_RECEIPT_SCHEMA : schema
     const request = { root: input.snapshot.source.canonicalRoot, base: seed?.baseCommit ?? input.snapshot.headCommit, ...(seed ? { worktree: seed } : {}), requestKey, inputDigest, purpose, prompt, schema: nativeSchema, timeoutMs: input.timeoutMs, signal, model: syncModel(input), effort: 'high' as const, ...(frozenEntries?.length ? { frozenEntries } : {}) }
