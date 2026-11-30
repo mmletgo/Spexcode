@@ -1,7 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { detachedRuntimeIsGone, hostProcessAdapter, parseProcStat, processStartToken, verifyDetachedRuntime, type ProcessIdentity } from '@spexcode/spec-core'
 import { StructuredSessionError } from './session-structured-policy.js'
@@ -73,8 +73,22 @@ export const NATIVE_PERIODIC_OBSERVATION_FAILURE = {
 } as const
 
 const observing = new Map<string, Promise<unknown>>()
-const probes = new Map<string, { child: ReturnType<typeof spawn>; closed: boolean }>()
-function observationPending(): StructuredSessionError { return new StructuredSessionError('cancellation_pending', NATIVE_PROCESS_OBSERVATION_PENDING) }
+type ObservationIssue = {
+  reason: 'deadline' | 'probe-deadline' | 'probe-pending' | 'probe-output-limit' | 'probe-spawn' | 'probe-group' | 'probe-exit' | 'unexpected'
+  probe?: 'ps' | 'lsof'
+  exitCode?: number | null
+}
+const probes = new Map<string, { child: ReturnType<typeof spawn>; closed: boolean; name: NonNullable<ObservationIssue['probe']> }>()
+function observationPending(observation: ObservationIssue = { reason: 'deadline' }): StructuredSessionError & { observation: ObservationIssue } {
+  return Object.assign(new StructuredSessionError('cancellation_pending', NATIVE_PROCESS_OBSERVATION_PENDING), { observation })
+}
+function observationDeadlineError(plan: NativeOwnedPlan): StructuredSessionError {
+  const probe = probes.get(plan.root)
+  return observationPending(probe && !probe.closed ? { reason: 'probe-deadline', probe: probe.name } : { reason: 'deadline' })
+}
+function observationIssue(error: unknown): ObservationIssue {
+  return error instanceof StructuredSessionError && 'observation' in error ? error.observation as ObservationIssue : { reason: 'unexpected' }
+}
 function assertObservationDeadline(deadline: number): void { if (Date.now() >= deadline) throw observationPending() }
 function observeSerially<T>(plan: NativeOwnedPlan, observe: (deadline: number) => Promise<T>, deadline = Date.now() + NATIVE_PROCESS_OBSERVATION_LIMIT_MS): Promise<T> {
   const run = (): Promise<T> => { assertObservationDeadline(deadline); return observe(deadline) }
@@ -82,28 +96,29 @@ function observeSerially<T>(plan: NativeOwnedPlan, observe: (deadline: number) =
   observing.set(plan.root, current)
   const settled = current.finally(() => { if (observing.get(plan.root) === current) observing.delete(plan.root) })
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(observationPending()), Math.max(0, deadline - Date.now()))
-    settled.then(value => { clearTimeout(timer); if (Date.now() >= deadline) reject(observationPending()); else resolve(value) }, error => { clearTimeout(timer); reject(error) })
+    const timer = setTimeout(() => reject(observationDeadlineError(plan)), Math.max(0, deadline - Date.now()))
+    settled.then(value => { clearTimeout(timer); if (Date.now() >= deadline) reject(observationDeadlineError(plan)); else resolve(value) }, error => { clearTimeout(timer); reject(error) })
   })
 }
 
-function nativeProcessOutput(plan: NativeOwnedPlan, command: string, args: string[], deadline: number, absentAllowed = false): Promise<string> {
+function nativeProcessOutput(plan: NativeOwnedPlan, command: '/bin/ps' | '/usr/sbin/lsof', args: string[], deadline: number, absentAllowed = false): Promise<string> {
   assertObservationDeadline(deadline)
+  const name: 'ps' | 'lsof' = command === '/bin/ps' ? 'ps' : 'lsof'
   const previous = probes.get(plan.root)
   const gone = (probe: NonNullable<typeof previous>): boolean => probe.closed && (!probe.child.pid || hostProcessAdapter.liveness(-probe.child.pid) === 'absent')
   if (previous) {
-    if (!gone(previous)) return Promise.reject(observationPending())
+    if (!gone(previous)) return Promise.reject(observationPending({ reason: 'probe-pending', probe: previous.name }))
     probes.delete(plan.root)
   }
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    const probe = { child, closed: false }
+    const probe = { child, closed: false, name }
     probes.set(plan.root, probe)
     let stdout = Buffer.alloc(0), bytes = 0, failed = false
-    const stopProbe = (): void => {
+    const stopProbe = (reason: 'probe-deadline' | 'probe-output-limit'): void => {
       if (failed) return
       failed = true
-      const error = observationPending()
+      const error = observationPending({ reason, probe: name })
       reject(error)
       if (child.pid) try { process.kill(-child.pid, 'SIGKILL') } catch (cause) { if ((cause as NodeJS.ErrnoException).code !== 'ESRCH') Object.assign(error, { cause }) }
       child.stdout?.destroy(); child.stderr?.destroy(); child.unref()
@@ -111,18 +126,21 @@ function nativeProcessOutput(plan: NativeOwnedPlan, command: string, args: strin
     const append = (chunk: Buffer, output: boolean): void => {
       if (failed) return
       bytes += chunk.length
-      if (bytes > 1024 * 1024) { stopProbe(); return }
+      if (bytes > 1024 * 1024) { stopProbe('probe-output-limit'); return }
       if (output) stdout = Buffer.concat([stdout, chunk])
     }
     child.stdout!.on('data', (chunk: Buffer) => append(chunk, true))
     child.stderr!.on('data', (chunk: Buffer) => append(chunk, false))
-    const timer = setTimeout(stopProbe, Math.min(NATIVE_PROCESS_OBSERVATION_LIMIT_MS, Math.max(0, deadline - Date.now())))
-    child.once('error', cause => { failed = true; clearTimeout(timer); reject(Object.assign(observationPending(), { cause })) })
+    const timer = setTimeout(() => stopProbe('probe-deadline'), Math.min(NATIVE_PROCESS_OBSERVATION_LIMIT_MS, Math.max(0, deadline - Date.now())))
+    child.once('error', cause => { failed = true; clearTimeout(timer); reject(Object.assign(observationPending({ reason: 'probe-spawn', probe: name }), { cause })) })
     child.once('close', code => {
       clearTimeout(timer); probe.closed = true
       const stopped = gone(probe)
       if (stopped && probes.get(plan.root) === probe) probes.delete(plan.root)
-      if (failed || !stopped || Date.now() >= deadline || code !== 0 && !(absentAllowed && code === 1)) reject(observationPending())
+      if (failed) return
+      if (!stopped) reject(observationPending({ reason: 'probe-group', probe: name }))
+      else if (Date.now() >= deadline) reject(observationPending({ reason: 'probe-deadline', probe: name }))
+      else if (code !== 0 && !(absentAllowed && code === 1)) reject(observationPending({ reason: 'probe-exit', probe: name, exitCode: code }))
       else resolve(stdout.toString('utf8'))
     })
   })
@@ -181,16 +199,28 @@ export function sampleNativeWorktreeProcesses(plan: NativeOwnedPlan, deadline?: 
 
 /** 周期观测失败可在同一轮内复查，启动和最终停止仍各自取得原始证明。 */
 export function periodicNativeWorktreeSampler(plan: NativeOwnedPlan, stopping: () => boolean, onFailure: (error: unknown) => void): () => void {
-  let sampling = false, recovery: { deadline: number; error: StructuredSessionError } | undefined
+  let sampling = false, recovery: { deadline: number; error: StructuredSessionError; last: ObservationIssue } | undefined
+  const reportFailure = (error: unknown, recoveryOverdueMs: number | null): void => {
+    console.warn(`spex native-process-observation ${JSON.stringify({
+      at: new Date().toISOString(), session: basename(plan.root),
+      first: observationIssue(recovery?.error ?? error),
+      last: recoveryOverdueMs === null ? observationIssue(error) : recovery?.last,
+      recoveryOverdueMs, retainedProbeCount: probes.size,
+    })}`)
+    onFailure(error)
+  }
   return () => {
     if (sampling || stopping()) return
-    if (recovery && Date.now() >= recovery.deadline) { onFailure(recovery.error); return }
+    const now = Date.now()
+    if (recovery && now >= recovery.deadline) { reportFailure(recovery.error, now - recovery.deadline); return }
     sampling = true
     void observeSerially(plan, limit => sampleProcesses(plan, limit, true), recovery?.deadline).then(() => { recovery = undefined }, error => {
       if (stopping()) return
-      if (error instanceof StructuredSessionError && error.code === 'cancellation_pending')
-        recovery ??= { deadline: Date.now() + NATIVE_PROCESS_OBSERVATION_LIMIT_MS, error }
-      else onFailure(error)
+      if (error instanceof StructuredSessionError && error.code === 'cancellation_pending') {
+        const last = observationIssue(error)
+        if (recovery) recovery.last = last
+        else recovery = { deadline: Date.now() + NATIVE_PROCESS_OBSERVATION_LIMIT_MS, error, last }
+      } else reportFailure(error, null)
     }).finally(() => { sampling = false })
   }
 }
