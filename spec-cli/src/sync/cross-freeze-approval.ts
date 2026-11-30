@@ -9,9 +9,48 @@ import { contentHash, readObject, readTree, verifySnapshot } from './snapshot.js
 import type { CodeBehaviorAnalysis } from './writeback-types.js'
 import type { CandidateRef, InputSnapshot } from './operation-types.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
-import type { SyncPartition } from './partitioning.js'
+import type { GenerationInput } from './generation-types.js'
+import type { SyncPartition, SyncPartitionPlan } from './partitioning.js'
 
-type TestProjection = { commonDir: string; paths: ReadonlySet<string> }
+export type TestProjection = { commonDir: string; paths: ReadonlySet<string> }
+export type TestDependencyScope = Pick<SyncPartition, 'readPaths' | 'sourcePaths' | 'changedPaths'>
+
+export function generationTestScope(input: GenerationInput): TestDependencyScope {
+  const obligations = input.contracts.flatMap(contract => contract.items.flatMap(item => item.kind === 'AC' ? [item.test.split('#')[0]] : []))
+  return { readPaths: [...input.files.keys(), ...obligations],
+    sourcePaths: [...input.allowedScope.paths, ...input.contracts.flatMap(contract => [...contract.code, ...contract.related].map(path => path.split('#')[0]))],
+    changedPaths: [] }
+}
+
+export function approvalPartitionBasis({ readBytes, oversizedReads, ...owner }: SyncPartition, projection?: TestProjection): unknown {
+  return projection ? { ...owner, oversizedReads: oversizedReads.filter(entry => !projection.paths.has(entry.path)) }
+    : { ...owner, readBytes, oversizedReads }
+}
+
+export function unrelatedReviewSpecPaths(
+  key: string, oldPlan: SyncPartitionPlan, plan: SyncPartitionPlan, oldScope: TestDependencyScope, scope: TestDependencyScope,
+  oldCandidate: CandidateRef, candidate: CandidateRef, projection: TestProjection,
+): string[] {
+  const unit = key.slice('partition:'.length, -':candidate-review'.length)
+  const endpoints = unit.startsWith('edge:') ? unit.split(':').slice(1) : [unit]
+  const protectedOwners = new Set(endpoints)
+  const protectedPaths = [...oldScope.readPaths, ...scope.readPaths, ...oldScope.sourcePaths, ...scope.sourcePaths]
+  for (const basis of [oldPlan, plan]) {
+    for (const edge of basis.dependencies) if (endpoints.includes(edge.from) || endpoints.includes(edge.to)) {
+      protectedOwners.add(edge.from); protectedOwners.add(edge.to)
+      protectedPaths.push(...edge.paths)
+    }
+    for (const owner of basis.partitions) if (endpoints.includes(owner.id)) protectedPaths.push(...owner.readPaths)
+  }
+  const { commonDir } = projection
+  return actualTreeDiff(readTree(commonDir, oldCandidate.tree), readTree(commonDir, candidate.tree))
+    .map(change => change.path).filter(path => {
+      if (!path.startsWith('.spec/') || !path.endsWith('/spec.md') || coveredPath(path, protectedPaths)) return false
+      const ownersOf = (basis: SyncPartitionPlan) => basis.partitions.filter(owner => owner.targets.some(target => target.path === path))
+      const before = ownersOf(oldPlan), after = ownersOf(plan)
+      return before.length === 1 && after.length === 1 && before[0].id === after[0].id && !protectedOwners.has(before[0].id)
+    })
+}
 
 export function behaviorApprovalTreeDigest(tree: string, { commonDir, paths }: TestProjection): string {
   return contentHash(JSON.stringify(readTree(commonDir, tree)
@@ -31,9 +70,9 @@ export function behaviorApprovalTaskDigest(task: Record<string, unknown>, projec
   return contentHash(JSON.stringify({ ...meaning, historicalRoles: roles }))
 }
 
-export function behaviorApprovalTestProjection(
-  before: InputSnapshot, after: InputSnapshot, oldPartition: SyncPartition, partition: SyncPartition, approved: CodeBehaviorAnalysis,
-  reviewedPaths: readonly string[],
+export function approvalTestProjection(
+  before: InputSnapshot, after: InputSnapshot, oldScope: TestDependencyScope, scope: TestDependencyScope, approved: unknown,
+  reviewedPaths: readonly string[] = [],
 ): TestProjection | undefined {
   const previous = verifySnapshot(before), current = verifySnapshot(after)
   const changes = actualTreeDiff(previous, current)
@@ -48,9 +87,9 @@ export function behaviorApprovalTestProjection(
     mandatory.set(test.testPath, ids)
   }
   const { commonDir } = after.source
-  const localPaths = new Set([...oldPartition.readPaths, ...partition.readPaths])
-  const ownedPaths = [...oldPartition.sourcePaths, ...partition.sourcePaths, ...partition.changedPaths, ...oldPartition.changedPaths]
-  const evidence = JSON.stringify({ changes: approved.changes, facts: approved.facts, findings: approved.findings, nodes: approved.newNodes })
+  const localPaths = new Set([...oldScope.readPaths, ...scope.readPaths])
+  const ownedPaths = [...oldScope.sourcePaths, ...scope.sourcePaths, ...scope.changedPaths, ...oldScope.changedPaths]
+  const evidence = JSON.stringify(approved) ?? ''
   const changedPaths = changes.map(({ path }) => path)
   const specClaims = new Set<string>()
   if (changedPaths.some(path => mandatory.has(path))) {
@@ -111,7 +150,9 @@ export function behaviorApprovalRulesDigest(prompt: string, inputDigest: string,
   return contentHash(analysisDigest ? rules.replaceAll(analysisDigest, 'ANALYSIS_DIGEST') : rules)
 }
 
-export function candidateReviewApprovalDigest(request: ElaborationSessionRequest, candidate: CandidateRef, specWritePaths: readonly string[]): string | undefined {
+export function candidateReviewApprovalDigest(request: ElaborationSessionRequest, candidate: CandidateRef, specWritePaths: readonly string[],
+  projection?: TestProjection, unrelatedSpecs: readonly string[] = [],
+): string | undefined {
   if (request.purpose !== 'code_review' || request.worktree?.mode !== 'read' || request.worktree.tree !== candidate.tree) return undefined
   const [rules, taskAndBinding] = request.prompt.split('\n任务:\n')
   const sections = taskAndBinding?.split('\n候选绑定:\n')
@@ -121,5 +162,12 @@ export function candidateReviewApprovalDigest(request: ElaborationSessionRequest
   const { properties, ...schema } = request.schema as { properties: Record<string, unknown> }
   const { inputId: _inputId, candidateDigest: _candidateDigest, ...validation } = properties
   if (typeof inputId !== 'string' || bindingInputId !== inputId || candidateDigest !== candidate.digest) return undefined
+  if (projection) {
+    if (binding.originalTree !== candidate.baseTree || binding.candidateTree !== candidate.tree || !Array.isArray(binding.changedPaths)) return undefined
+    binding.originalTree = behaviorApprovalTreeDigest(candidate.baseTree, projection)
+    const candidateProjection = { ...projection, paths: new Set([...projection.paths, ...unrelatedSpecs]) }
+    binding.candidateTree = behaviorApprovalTreeDigest(candidate.tree, candidateProjection)
+    binding.changedPaths = binding.changedPaths.filter(path => !candidateProjection.paths.has(path as string))
+  }
   return contentHash(JSON.stringify({ rules, task, binding, schema, validation, specWritePaths }))
 }

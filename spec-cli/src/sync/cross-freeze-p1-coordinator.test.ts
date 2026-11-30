@@ -41,6 +41,7 @@ const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 'identical-visible-tree-three-freezes',
   'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
   'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
+  'identical-visible-tree-p2-unrelated-test', 'identical-visible-tree-p2-builder-planning-unrelated-test', 'identical-visible-tree-p2-sibling-test',
   'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
   'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
   'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
@@ -54,6 +55,9 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
 for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
+  const siblingTestChange = mode.endsWith('sibling-test')
+  const scopedTestChange = mode.endsWith('unrelated-test') || siblingTestChange
+  const unrelatedTest = 'tests/another-module.test.mjs'
   const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
   const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
   const builderThreeFreezes = reuseBuilder && mode.endsWith('three-freezes')
@@ -107,7 +111,9 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
     assert.equal(git(root, 'status', '--porcelain'), '')
   }
   const siblingTarget = '.spec/export/import-contract/spec.md', siblingSource = 'src/import.js'
-  if (retryImpactFormat) {
+  const hasSibling = retryImpactFormat || siblingTestChange
+  const siblingTest = 'tests/import.test.mjs', changedTest = siblingTestChange ? siblingTest : unrelatedTest
+  if (hasSibling) {
     for (const [from, to] of [[targetPath, siblingTarget], [sourcePath, siblingSource], ['tests/export.test.mjs', 'tests/import.test.mjs']]) {
       const source = readFileSync(join(root, from), 'utf8').replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT')
         .replaceAll('export-contract', 'import-contract').replaceAll('ExportService', 'ImportService')
@@ -146,7 +152,13 @@ contract-schema: sync-v1
     const leaf = readFileSync(join(root, targetPath), 'utf8').replace(/^code:\n  - src\/export\.js#ExportService\n/m, '')
     writeFileSync(join(root, targetPath), leaf, 'utf8')
   }
-  writeFileSync(join(root, '.spec/spexcode.json'), JSON.stringify({ mainBranch: 'main', harnesses: [] }), 'utf8')
+  const environment = { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
+    memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } as const
+  if (scopedTestChange && !siblingTestChange) writeFileSync(join(root, unrelatedTest), 'export {}\n', 'utf8')
+  writeFileSync(join(root, '.spec/spexcode.json'), JSON.stringify({ mainBranch: 'main', harnesses: [], ...(scopedTestChange ? { sync: {
+    version: 'sync-settings-v1', sourcePaths: ['src'], testPaths: ['tests'], readPaths: [], facts: [], mandatoryTests: [],
+    budget: { mode: 'unlimited' }, verifications: [{ definition: { id: 'VERIFY-EXPORT-01', command: ['node', '--test', testPath], cwd: '.', timeoutMs: 10_000 }, environment }],
+  } } : {}) }), 'utf8')
   git(root, 'init', '-q', '-b', 'main')
   commit('old clean committed initial')
   process.chdir(root)
@@ -159,14 +171,12 @@ contract-schema: sync-v1
     store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
   }
   const targets = [{ nodeId: 'export-contract', path: targetPath, decision: 'EXPORT-POLICY' },
-    ...(retryImpactFormat ? [{ nodeId: 'import-contract', path: siblingTarget, decision: 'IMPORT-POLICY' }] : []),
+    ...(hasSibling ? [{ nodeId: 'import-contract', path: siblingTarget, decision: 'IMPORT-POLICY' }] : []),
     ...(parentInterface ? [{ nodeId: 'export', path: parentPath, decision: 'EXPORT-INTERFACE' }] : [])]
   const targetSources = new Map(targets.map(({ path }) => [path, readFileSync(join(root, path), 'utf8')]))
-  const environment = { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
-    memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } as const
   const verifications = targets.flatMap(({ nodeId, path }) => parseContract({ nodeId, path, source: targetSources.get(path)! }).contract!.items
     .filter(item => item.kind === 'VERIFY').map(({ id, command, cwd, timeoutMs }) => ({ definition: { id, command, cwd, timeoutMs }, environment })))
-  const sourcePaths = retryImpactFormat ? [sourcePath, siblingSource] : [sourcePath]
+  const sourcePaths = hasSibling ? [sourcePath, siblingSource] : [sourcePath]
   let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
     version: 'sync-coordinator-v2', direction: mode === 'identical-visible-tree-p2-builder-combined' ? 'combined' : specToCode || reuseBuilder ? 'spec_to_code' : 'code_to_spec', agentWorkflow: 'native-worktree-v1',
     intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: reuseBuilder || draftRepair ? ['.spec', 'src', 'tests'] : ['.spec'],
@@ -182,7 +192,7 @@ contract-schema: sync-v1
     const selected = operatorChallenge || retryImpactFormat || preciseP2Retry ? store.readBaselineSelection(input.source, [...resources, ...ids]) : undefined
     if (selected && !('selection' in selected)) assert.fail(selected.failure.message)
     const next = store.admitAndEnqueue(await prepareSyncAdmission(input, plan, {
-      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && !reuseBuilder && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
+      ingressKey: name, rootCauseId: name, origin: 'initial', budget: { maxAttempts: acrossAttempt ? 2 : 1, maxCalls: candidateReview && !reuseBuilder && !siblingTestChange && name === 'p1-current-initial' ? 1 : 24, maxRepairs: retryImpactFormat ? 1 : 0, timeoutMs: 120_000 },
       managedRoot, model: 'claude:default', ...(selected ? { baselineSelection: selected.selection, executionScope } : {}),
     }))
     assert.equal(next.retryOf, undefined)
@@ -193,6 +203,7 @@ contract-schema: sync-v1
     return wrapper.stage ? [[wrapper.stage, wrapper.resultRef] as const] : []
   }))
   const calls: { operationId: string; purpose: string; sessionId: string; owner?: string; impact?: 'p0' | 'p1' }[] = []
+  let siblingPartition: string | undefined
   const impactDrafts = new Map<string, Buffer[]>()
   let firstImpactOwner: string | undefined, failedImpactOwner: string | undefined
   const old = await admit(oldInput, 'p1-old-initial')
@@ -219,7 +230,7 @@ contract-schema: sync-v1
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as CrossFreezeImpactEvidence['binding']
             & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[]; approvalFile: string | null }
           impact = material.stage; owner = material.owner
-          const changedPaths = draftRepair ? [targetPath, parentPath] : retainedAuthor ? [testPath] : identical ? [] : sourcePaths
+          const changedPaths = siblingTestChange ? [siblingTest] : draftRepair ? [targetPath, parentPath] : retainedAuthor ? [testPath] : identical ? [] : sourcePaths
           assert.deepEqual(material.changes.map(change => change.path), changedPaths)
           if (changedPaths.length) {
             const patch = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
@@ -227,6 +238,7 @@ contract-schema: sync-v1
               assert.match(patch, /^\+\/\/ test-only freeze change C$/m)
               assert.doesNotMatch(patch, /^\+\/\/ test-only freeze change B$/m)
             } else if (draftRepair) assert.match(patch, new RegExp(currentParentId))
+            else if (siblingTestChange) assert.match(patch, /^\+\/\/ isolated test change$/m)
             else assert.match(patch, retainedAuthor ? /^\+\/\/ test-only freeze change B$/m : /H2 comment only/)
           }
           assert.equal(material.previous.commit, impactPrevious.headCommit)
@@ -265,6 +277,7 @@ contract-schema: sync-v1
           const { task, pendingAnalysis } = readCodeBehaviorContext(request, commonDir)
           const paths = task.requiredChangedPaths as string[]
           owner = (task.partition as { id: string }).id
+          if (paths.includes(siblingSource)) siblingPartition = owner
           const rule = paths.includes(parentPath) ? parentId : paths.includes(siblingSource) ? 'RULE-IMPORT-05' : 'RULE-EXPORT-05'
           draft = pendingAnalysis ? {
             inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept',
@@ -434,7 +447,7 @@ contract-schema: sync-v1
     ...targets.flatMap(() => ['elaboration_generate', 'elaboration_review']),
     ...plannedBuilder ? ['implementation_plan'] : [],
     ...reuseBuilder ? ['code_generate'] : [],
-    ...candidateReview ? plannedBuilder ? ['code_review'] : ['code_review', 'code_review'] : [],
+    ...candidateReview ? Array.from({ length: plannedBuilder ? 1 : siblingTestChange ? 3 : 2 }, () => 'code_review') : [],
   ])
   const [oldAttempt] = store.listAttempts(old.id), oldStages = stages(oldAttempt)
   const oldStage = [...oldStages].find(([key, ref]) => /^partition:[^:]+:elaboration$/.test(key) && (!draftRepair || read<ElaborationResult>(ref).phase === undefined))
@@ -459,6 +472,9 @@ contract-schema: sync-v1
   } else if (changedParallel) {
     plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
     options.plan = plan
+  } else if (scopedTestChange) {
+    writeFileSync(join(root, changedTest), readFileSync(join(root, changedTest), 'utf8') + '\n// isolated test change\n', 'utf8')
+    commit('new initial changes only the unrelated test')
   } else if (identical || retainedAuthor && !retainedMiddleImpact) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
   else if (retainedMiddleImpact) {
     writeFileSync(join(root, testPath), readFileSync(join(root, testPath), 'utf8') + '\n// test-only freeze change B\n', 'utf8')
@@ -713,7 +729,8 @@ contract-schema: sync-v1
     const current = store.listAttempts(active.id)[0], currentStages = stages(current)
     if (builderThreeFreezes) assert.equal(result.failure?.message, stopAfterCandidateReview, JSON.stringify(result.failure))
     else assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
-    const expectedCalls = builderReviewOnly ? ['code_review'] : []
+    const expectedCalls = siblingTestChange ? [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review', CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review', 'code_review']
+      : builderReviewOnly ? ['code_review'] : []
     assert.deepEqual(currentCalls(), expectedCalls, '保留等价实际构建，独审只派缺失分区')
     if (formalP2Retry) {
       const partitionBudget = read<{ minimumCalls: number }>(currentStages.get('partition-budget')!)
@@ -731,7 +748,7 @@ contract-schema: sync-v1
         assert.equal(expanded.readSetDigest, originalCurrent.readSetDigest)
       }
     }
-    if (!reuseBuilder) {
+    if (!reuseBuilder && !siblingTestChange) {
       assert.equal(store.readBudgetUsage(active.id).callsUsed, 0)
       const budget = active.budget
       assert.ok('maxCalls' in budget)
@@ -740,7 +757,10 @@ contract-schema: sync-v1
     const carried = read<GenerationResult>(currentStages.get('generation')!)
     assert.ok(carried.reviewPassed && carried.candidateValidated)
     assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
-    assert.equal(carried.candidate?.tree, previous.candidate?.tree)
+    if (scopedTestChange) {
+      assert.notEqual(carried.candidate?.tree, previous.candidate?.tree)
+      assert.equal(git(root, 'diff', '--name-only', previous.candidate!.tree, carried.candidate!.tree), changedTest)
+    } else assert.equal(carried.candidate?.tree, previous.candidate?.tree)
     if (omitV2Edge) {
       assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.filter(member => !member.partitionId.startsWith('edge:')).map(member => member.partitionId))
       interruptAfter = undefined
@@ -761,7 +781,7 @@ contract-schema: sync-v1
     assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.map(member => member.partitionId))
     for (const member of carried.partitionEvidence!) {
       const original = oldEvidence.find(item => item.partitionId === member.partitionId)!
-      if (builderReviewOnly && member.partitionId === oldEdge.partitionId) {
+      if (builderReviewOnly && member.partitionId === oldEdge.partitionId || siblingTestChange && member.partitionId === siblingPartition) {
         assert.equal(member.inheritedReview, undefined)
         assert.notEqual(member.traces[0].sessionId, original.traces[0].sessionId)
         assert.equal(member.review.candidateDigest, carried.candidate?.digest)

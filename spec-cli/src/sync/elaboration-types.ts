@@ -168,13 +168,13 @@ type ElaborationPriorAuthor = {
 export type ElaborationApprovalRequest = Pick<ElaborationSessionRequest, 'prompt' | 'schema' | 'worktree' | 'requestKey' | 'purpose' | 'inputDigest'>
 export type ElaborationCrossFreezeAuthorProof = ElaborationPriorAuthor & (
   | { version: 'elaboration-cross-freeze-author-v1'; impactReviewRef: BlobRef }
-  | { version: 'elaboration-identical-author-v1'; authorRequestRef: BlobRef; sourceTree: string; composedTree: string }
+  | { version: 'elaboration-identical-author-v1'; authorRequestRef: BlobRef; sourceTree: string; composedTree: string; omittedTestPaths?: readonly string[] }
 )
 /** 仅由协调器认证、现读的原生作者原件及须保持独立的复核身份。 */
 export type ElaborationCrossFreezeAuthor = {
   draft: ElaborationDraft; trace: ElaborationTrace; receipt: unknown; proof: ElaborationCrossFreezeAuthorProof
   independentOf: readonly Pick<ElaborationTrace, 'sessionId' | 'threadId'>[]
-  approval?: { candidate: string; reviewDigest: string; trace: ElaborationTrace; review: ElaborationReview; output: unknown }
+  approval?: { candidate: string; reviewDigest: string; trace: ElaborationTrace; review: ElaborationReview; output: unknown; testProjection?: import('./cross-freeze-approval.js').TestProjection }
 }
 export type ElaborationRound = { draft?: ElaborationDraft; crossFreezeAuthor?: ElaborationCrossFreezeAuthorProof; inheritedReview?: { requestRef: BlobRef }; rejectedOutput?: RejectedStructuredOutput & { ownerInputDigest: string; ownerRequestKey: string }; index: number; output: unknown; candidate: ElaborationCandidate | null; candidateDigest: string | null; findings: ContractFinding[]; reviewOutput: unknown; review: ElaborationReview | null; traces: ElaborationTrace[] }
 export type BlockedElaborationFlow = { flowId: string; blockedStepIds: string[]; gapIds: string[] }

@@ -14,6 +14,8 @@ code:
 
 ## expanded spec
 
+实现构建及局部或跨边独审的等价承接可登记精确区外测试路径。独审可另登记无关的其它 owner 候选 Spec 路径。它们属于 [[cross-freeze-approval]] 的复核证明，原 Native 身份、实际输入与正式候选完整对象照旧。
+
 跨冻结准备结果可保存 `inheritedBuilder`，引用原操作、尝试和 prepared 检查点，以及当前等价证明摘要。最终候选使用 `inheritedBuilders` 记录各实际使用的局部引用，随同候选续审保留。构建者 trace 始终属于实际完成编辑与 Git 提交的原生会话。
 
 GenerationInput可携nativeWorktree:true与明确stageTree；前者只由已冻结新workflow计划派生，后者让各分区继承同一个已审全局Spec overlay。files仍是核真的相关业务数据，不是读取授权；worktree builder结果不返回完整文件补丁，preparedChanges由真实Git diff导入并保持原CandidateChanges结构。无标记输入仅作历史协议和旧纯单测接缝，不改变新生产默认。

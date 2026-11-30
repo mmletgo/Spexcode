@@ -856,11 +856,11 @@ export function retainedCandidateRepairPaths(source: RetainedCandidateRepairSour
 export const IMPLEMENTATION_PLAN_SCHEMA: Record<string, unknown> = { type: 'object', additionalProperties: false, required: ['version', 'paths'], properties: { version: { type: 'string', enum: ['sync-implementation-plan-v1'] }, paths: { type: 'array', items: { type: 'string', minLength: 1 } } } }
 export type ImplementationPlanBasis = {
   request: Omit<ElaborationSessionRequest, 'signal'>
-  context: Record<string, unknown> & { partitionId: string; inputId: string; policy: GenerationInput['policy'] }
+  context: Record<string, unknown> & { partitionId: string; inputId: string; policy: GenerationInput['policy']; files: [string, string][] }
   sourceTree: string
   composedTree: string
 }
-export type ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1'; bindingRef: BlobRef; fromOperationId: string; fromAttemptId: string; resultRef: BlobRef }
+export type ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1'; bindingRef: BlobRef; fromOperationId: string; fromAttemptId: string; resultRef: BlobRef; omittedTestPaths?: readonly string[] }
 export type ImplementationPlanProposal = { paths: string[]; trace: ElaborationTrace; inheritedPlan?: ImplementationPlanInheritance }
 export type FileWriterPlan = {
   version: 'sync-file-writers-v1'

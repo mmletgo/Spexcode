@@ -17,7 +17,7 @@ import { frozenSyncCanonicalBranch } from './settings.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCrossFreezeImpactReview, restoreCrossFreezeImpactReview, verifyCrossFreezeImpactReview, type CrossFreezeImpactEvidence, type CrossFreezeImpactReview } from './cross-freeze-impact-review.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
-import { behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTestProjection, behaviorApprovalTreeDigest, candidateReviewApprovalDigest } from './cross-freeze-approval.js'
+import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, unrelatedReviewSpecPaths, type TestProjection } from './cross-freeze-approval.js'
 import { adoptedDeliveryPaths, baselineResourceKey, baselineSelectionDigest, extendsWithUninitializedResources, isUtf8Text, readCompositionEvidence, selectedRetiredIds, verifyBaselineSelection } from './composition.js'
 import { readHistoryRequest, readReceiptHistoryRestorations } from './history-input.js'
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
@@ -1166,19 +1166,39 @@ function inheritedImplementationPlan(
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const prompt = request.prompt.split('\n任务:\n')
-  if (old.input.immutableTree !== basis.sourceTree || prompt.length !== 2
+  if (prompt.length !== 2
     || objectGit(commonDir, ['rev-list', '--parents', '-n', '1', request.worktree.baseCommit]).toString().trim() !== `${request.worktree.baseCommit} ${operation.input.headCommit}`
     || objectGit(commonDir, ['rev-parse', `${request.worktree.baseCommit}^{tree}`]).toString().trim() !== request.worktree.tree) return null
   const task = JSON.parse(prompt[1]) as Record<string, unknown>
   if (task.inputId !== operation.input.id || task.partitionId !== context.partitionId || key !== `partition:${context.partitionId}:implementation-plan`) return null
   const expectedPrompt = [prompt[0], JSON.stringify({ ...task, inputId: old.input.id })].join('\n任务:\n')
-  const oldContext = { ...context, inputId: old.input.id, policy: { ...context.policy, digest: old.policyDigest } }
   for (const prior of [...locked.source.attempts].reverse()) {
     const checkpoints = readSyncCheckpointStageIndex(store, old, prior)
     const candidate = stage<SavedGeneration>(store, old, prior, 'generation', 'automatic', checkpoints)
     const proposal = stage<ImplementationPlanProposal>(store, old, prior, key, 'automatic', checkpoints)
-    if (!candidate?.candidateValidated || !candidate.reviewPassed || !candidate.candidate || !candidate.fileWriterPlanRef
-      || !proposal || prior.composedInput?.tree !== basis.composedTree) continue
+    const composed = prior.composedInput?.tree
+    if (!candidate?.candidateValidated || !candidate.reviewPassed || !candidate.candidate || !candidate.fileWriterPlanRef || !proposal || !composed) continue
+    const treeChanged = old.input.immutableTree !== basis.sourceTree || composed !== basis.composedTree
+    const oldPartition = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result.partitions.find(item => item.id === context.partitionId)
+    const scope = { readPaths: context.files.map(([path]) => path), sourcePaths: proposal.paths, changedPaths: [] }
+    const projection = treeChanged && oldPartition && old.origin === 'initial' && operation.origin === 'initial'
+      ? approvalTestProjection(old.input, operation.input, oldPartition, scope, { specs: context.specs, contracts: context.contracts }) : undefined
+    const sameTree = (before: string, after: string): boolean => before === after || !!projection
+      && behaviorApprovalTreeDigest(before, projection) === behaviorApprovalTreeDigest(after, projection)
+    if (treeChanged && (!projection || !sameTree(composed, basis.composedTree))) continue
+    const files = [...context.files]
+    if (projection) {
+      const entries = new Map(readTree(commonDir, composed).map(entry => [entry.path, entry]))
+      for (const [index, [path]] of files.entries()) {
+        if (!projection.paths.has(path)) continue
+        const entry = entries.get(path)
+        if (!entry || entry.mode === '120000') return null
+        const bytes = readObject(commonDir, entry.oid)
+        if (!isUtf8Text(bytes)) return null
+        files[index] = [path, bytes.toString('utf8')]
+      }
+    }
+    const oldContext = { ...context, files, inputId: old.input.id, policy: { ...context.policy, digest: old.policyDigest } }
     const writerPlan = JSON.parse(readEvidence(commonDir, candidate.fileWriterPlanRef).toString()) as FileWriterPlan
     const index = writerPlan.writers.findIndex(writer => writer.partitionId === context.partitionId)
     if (index < 0 || writerPlan.writers.filter(writer => writer.partitionId === context.partitionId).length !== 1
@@ -1186,13 +1206,14 @@ function inheritedImplementationPlan(
       || canonical(proposal.trace) !== canonical(writerPlan.traces[index])) return null
     const nativeKey = `sync:${prior.id}:generation:partition:${context.partitionId}:implementation_plan`
     const proof: ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1', bindingRef: locked.bindingRef,
-      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: writeEvidence(commonDir, proposal) }
+      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: writeEvidence(commonDir, proposal),
+      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}) }
     if (marker && canonical(marker) !== canonical(proof)) return null
     if (proposal.inheritedPlan) {
       const previous = stage<ImplementationPlanBasis>(store, old, prior, `${key}:input`, 'automatic', checkpoints)
       if (!previous || previous.request.requestKey !== nativeKey || previous.request.prompt !== expectedPrompt
-        || canonical(previous.request.schema) !== canonical(request.schema) || previous.request.worktree?.tree !== request.worktree.tree
-        || previous.sourceTree !== basis.sourceTree || previous.composedTree !== basis.composedTree || canonical(previous.context) !== canonical(oldContext)
+        || canonical(previous.request.schema) !== canonical(request.schema) || !previous.request.worktree || !sameTree(previous.request.worktree.tree, request.worktree.tree)
+        || previous.sourceTree !== old.input.immutableTree || previous.composedTree !== composed || canonical(previous.context) !== canonical(oldContext)
         || !writerPlan.inheritedPlans?.some(item => item.partitionId === context.partitionId && item.resultRef.sha256 === proof.resultRef.sha256)) return null
       const original = inheritedImplementationPlan(store, old, key, previous, proposal.inheritedPlan)
       return original && canonical(original.trace) === canonical(proposal.trace) ? { ...original, proof } : null
@@ -1201,7 +1222,7 @@ function inheritedImplementationPlan(
     if (!resource) return null
     const native = JSON.parse(readEvidence(commonDir, resource.plan.planBlob).toString()) as NativeRunPlan
     const worktree = native.request.worktree
-    if (worktree?.mode !== 'read' || worktree.tree !== request.worktree.tree || native.request.root !== old.input.source.canonicalRoot
+    if (worktree?.mode !== 'read' || !sameTree(worktree.tree, request.worktree.tree) || native.request.root !== old.input.source.canonicalRoot
       || native.request.base !== worktree.baseCommit || native.request.frozenContext || native.request.purpose !== request.purpose
       || !matchesAttemptNativeModel(old, prior, native.request) || native.request.prompt !== expectedPrompt
       || canonical(native.request.schema) !== canonical(request.schema) || canonical(request.schema) !== canonical(IMPLEMENTATION_PLAN_SCHEMA)
@@ -1259,8 +1280,6 @@ async function inheritedGenerationBuilder(
     const source = input.composed && sealedWriterRetrySource(store, operation, origin, input.composed)
     return source ? preparedRetryBuilder(store, source, key, plan, input, request, readPreparedRecord, marker) : null
   }
-  const projection = generationBuilderApprovalDigest(input, request)
-  if (!projection) return null
   const partitionId = key.slice('partition:'.length, -':generation'.length)
   const local = plan.partitions.find(partition => partition.id === partitionId)
   if (!local) return null
@@ -1268,27 +1287,33 @@ async function inheritedGenerationBuilder(
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const reviewKey = `partition:${partitionId}:candidate-review`
-  const localPlan = (plan: SyncPartitionPlan) => ({ partition: plan.partitions.find(partition => partition.id === partitionId),
-    dependencies: plan.dependencies.filter(edge => edge.from === partitionId || edge.to === partitionId) })
+  const localPlan = (plan: SyncPartitionPlan, partition: SyncPartition, projection?: TestProjection) =>
+    ({ partition: approvalPartitionBasis(partition, projection), dependencies: plan.dependencies.filter(edge => edge.from === partitionId || edge.to === partitionId) })
   for (const prior of [...locked.source.attempts].reverse()) {
     const aggregate = stage<SavedGeneration>(store, old, prior, 'generation')
     const oldPlan = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result
     const oldBuilder = partitionStage<SavedGeneration>(store, old, prior, key)
     const oldReviewInput = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, old, prior, `${reviewKey}:input`)?.result
-    if (!aggregate?.candidateValidated || !aggregate.reviewPassed || !aggregate.candidate || !oldPlan || !oldBuilder || !oldReviewInput
-      || canonical(localPlan(oldPlan)) !== canonical(localPlan(plan))) continue
+    const oldLocal = oldPlan?.partitions.find(partition => partition.id === partitionId)
+    if (!aggregate?.candidateValidated || !aggregate.reviewPassed || !aggregate.candidate || !oldPlan || !oldLocal || !oldBuilder || !oldReviewInput) continue
     const { result } = oldBuilder, trace = result.traces[0]
     if (result.status !== 'prepared' || result.failure || !result.preparedChanges || trace?.purpose !== 'code_generate'
       || result.traces.length !== 1 || aggregate.traces.filter(item => canonical(item) === canonical(trace)).length !== 1) return null
     const oldReview = restoreGenerationInput(oldReviewInput), { reviewRepair: _reviewRepair, ...builder } = oldReview
     const builderInput = { ...builder, requestKey: `sync:${prior.id}:generation:partition:${partitionId}` }
+    const treeChanged = old.input.immutableTree !== input.snapshot.immutableTree
+    const projection = treeChanged && old.origin === 'initial' && operation.origin === 'initial'
+      ? approvalTestProjection(old.input, input.snapshot, generationTestScope(oldReview), generationTestScope(input),
+        { oldReview: oldReview.elaboratedSpecs, current: input.elaboratedSpecs, changes: result.preparedChanges.changes }) : undefined
+    const projectionDigest = generationBuilderApprovalDigest(input, request, projection)
+    if (!projectionDigest || treeChanged && !projection || canonical(localPlan(oldPlan, oldLocal, projection)) !== canonical(localPlan(plan, local, projection))) continue
     if (canonical(oldReview.snapshot) !== canonical(old.input) || canonical(oldReview.composed) !== canonical(prior.composedInput)
       || oldReview.policy.digest !== old.policyDigest || oldReview.model !== syncModel(old)
       || !completedCandidateReviewSource(store, old, prior, reviewKey, aggregate.candidate, oldPlan, oldReview, undefined, false, undefined, readRecord)) return null
     let native: ElaborationSessionResult | null = null, original: ElaborationSessionRequest | undefined
     const replay = await runGeneration(builderInput, {
       ...(result.inheritedBuilder ? { loadBuilder: async (frozen, request) => {
-        if (generationBuilderApprovalDigest(frozen, request) !== projection) return null
+        if (generationBuilderApprovalDigest(frozen, request, projection) !== projectionDigest) return null
         const inherited = await inheritedGenerationBuilder(store, old, key, oldPlan, frozen, request, result.inheritedBuilder)
         if (inherited) { native = inherited.native; original = inherited.request }
         return inherited
@@ -1296,7 +1321,7 @@ async function inheritedGenerationBuilder(
       prepareOnly: true, validateCandidate: async () => [], runner: async request => {
         if (result.inheritedBuilder || !store.findResource(prior.id, request.requestKey)
           || !matchesAttemptNativeModel(old, prior, request)
-          || generationBuilderApprovalDigest(builderInput, request) !== projection)
+          || generationBuilderApprovalDigest(builderInput, request, projection) !== projectionDigest)
           throw new Error('旧构建请求和当前等价任务不匹配')
         original = request
         native = completedNativeStageResult(store, old, prior, request, trace, result.output, aggregate.candidate!.digest, undefined, readRecord)
@@ -1307,7 +1332,8 @@ async function inheritedGenerationBuilder(
       || canonical(replay.inheritedBuilder) !== canonical(result.inheritedBuilder) || canonical(replay.preparedChanges) !== canonical(result.preparedChanges)
       || !generationBuilderChangesMatch(aggregate.candidate, commonDir, result.preparedChanges)) return null
     const proof: GenerationBuilderInheritance = { version: 'generation-builder-inheritance-v1', bindingRef: locked.bindingRef,
-      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: oldBuilder.resultRef, projectionDigest: projection }
+      fromOperationId: old.id, fromAttemptId: prior.id, resultRef: oldBuilder.resultRef, projectionDigest,
+      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}) }
     if (marker && canonical(proof) !== canonical(marker)) return null
     return { proof, request: original, native, trace }
   }
@@ -1609,7 +1635,7 @@ function completedCandidateReviewSource(store: SyncStore, operation: SyncOperati
       const writePaths = aggregate?.p2SpecWritePaths ?? result.p2SpecWritePaths
       if (!accepted || !writePaths || canonical(reviewPlanStage(store, operation, origin, 'candidate-partition-plan', undefined, readIndex)?.result) !== canonical(plan)) return null
       const builders = origin.dispatchPlans.flatMap(dispatch => dispatch.purpose !== 'code_review' && dispatch.session ? [dispatch.session] : [])
-      const inherited = inheritedCandidateReview(store, operation, key, sourceInput, candidate, writePaths, builders, cache, result.inheritedReview)
+      const inherited = inheritedCandidateReview(store, operation, key, plan, sourceInput, candidate, writePaths, builders, cache, result.inheritedReview)
       return inherited && canonical(inherited.result) === canonical(result) ? { ...source, attempt: origin, operation, request: inherited.request } : null
     }
     if (result.review.inputId !== operation.input.id || result.review.candidateDigest !== candidate.digest || trace.inputDigest !== result.inputDigest) return null
@@ -1655,7 +1681,7 @@ function completedCandidateReviewSource(store: SyncStore, operation: SyncOperati
 }
 
 function inheritedCandidateReview(
-  store: SyncStore, operation: SyncOperation, key: string, input: GenerationInput, candidate: CandidateRef,
+  store: SyncStore, operation: SyncOperation, key: string, plan: SyncPartitionPlan, input: GenerationInput, candidate: CandidateRef,
   specWritePaths: readonly string[], builders: readonly NativeSessionRef[], cache?: GenerationReadCache,
   marker?: CandidateReviewInheritance,
 ): { result: SavedGeneration; request: ElaborationSessionRequest } | null {
@@ -1672,16 +1698,24 @@ function inheritedCandidateReview(
     const oldReview = partitionStage<SavedGeneration>(store, old, prior, key)?.result
     const oldCandidate = aggregate?.candidate ?? partitionStage<CandidateRef>(store, old, prior, 'partition:candidate')?.result
     const oldWritePaths = aggregate?.p2SpecWritePaths ?? oldReview?.p2SpecWritePaths ?? (canInferReadOnly ? [] : undefined)
-    if (!oldInput || !oldPlan || !oldCandidate || !oldWritePaths || oldCandidate.tree !== candidate.tree || oldCandidate.baseTree !== candidate.baseTree
-      || canonical(oldWritePaths) !== canonical(specWritePaths)) continue
+    if (!oldInput || !oldPlan || !oldCandidate || !oldWritePaths || canonical(oldWritePaths) !== canonical(specWritePaths)) continue
     if (oldReview?.review?.verdict === 'repair' || oldReview?.review?.verdict === 'needs_input') return null
-    const approved = completedCandidateReviewSource(store, old, prior, key, oldCandidate, oldPlan, restoreGenerationInput(oldInput), undefined, false, cache, readRecord)
+    const previousInput = restoreGenerationInput(oldInput)
+    const oldScope = generationTestScope(previousInput), scope = generationTestScope(input)
+    const sameTree = oldCandidate.tree === candidate.tree && oldCandidate.baseTree === candidate.baseTree
+    const projection = !sameTree && old.origin === 'initial' && operation.origin === 'initial'
+      ? approvalTestProjection(old.input, input.snapshot, oldScope, scope,
+        { previous: previousInput.elaboratedSpecs, current: input.elaboratedSpecs }) : undefined
+    if (!sameTree && !projection) continue
+    const approved = completedCandidateReviewSource(store, old, prior, key, oldCandidate, oldPlan, previousInput, undefined, false, cache, readRecord)
     if (!approved || approved.result.traces.some(trace => builders.some(builder => builder.sessionId === trace.sessionId || builder.threadId === trace.threadId || builder.turnId === trace.turnId))) continue
-    const currentRequest = generationReviewRequest(input, candidate, true, specWritePaths, cache, approved.request.worktree).request
-    const projectionDigest = candidateReviewApprovalDigest(currentRequest, candidate, specWritePaths)
-    if (!projectionDigest || projectionDigest !== candidateReviewApprovalDigest(approved.request, oldCandidate, oldWritePaths)) continue
+    const currentRequest = generationReviewRequest(input, candidate, true, specWritePaths, cache, sameTree ? approved.request.worktree : undefined).request
+    const unrelatedSpecs = projection ? unrelatedReviewSpecPaths(key, oldPlan, plan, oldScope, scope, oldCandidate, candidate, projection) : []
+    const projectionDigest = candidateReviewApprovalDigest(currentRequest, candidate, specWritePaths, projection, unrelatedSpecs)
+    if (!projectionDigest || projectionDigest !== candidateReviewApprovalDigest(approved.request, oldCandidate, oldWritePaths, projection, unrelatedSpecs)) continue
     const inheritance: CandidateReviewInheritance = { version: 'candidate-review-inheritance-v1', bindingRef: locked.bindingRef,
-      fromOperationId: approved.operation.id, fromAttemptId: approved.attempt.id, resultRef: approved.resultRef, projectionDigest }
+      fromOperationId: approved.operation.id, fromAttemptId: approved.attempt.id, resultRef: approved.resultRef, projectionDigest,
+      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}), ...(unrelatedSpecs.length ? { omittedUnrelatedSpecPaths: unrelatedSpecs } : {}) }
     if (marker && canonical(inheritance) !== canonical(marker)) continue
     return { result: { ...approved.result, candidate, inputId: input.snapshot.id, inputDigest: currentRequest.inputDigest,
       inheritedReview: inheritance, p2SpecWritePaths: [...specWritePaths] }, request: currentRequest }
@@ -2975,7 +3009,7 @@ function identicalCrossFreezeP0Author(
   if (!author.reviewRequestRef || author.approval.reviewDiagnosticRef || !oldComposedTree
     || inputs.sourceTree !== operation.input.immutableTree || inputs.composedTree !== attempt.composedInput?.tree
     || inputs.analysisSchemaDigest !== author.draft.schemaDigest) return null
-  let projection: ReturnType<typeof behaviorApprovalTestProjection>
+  let projection: TestProjection | undefined
   if (inputs.sourceTree !== oldTree || inputs.composedTree !== oldComposedTree || inputs.omittedTestPaths
     || author.reviewComposedTree !== inputs.composedTree && author.approval.inheritedReview) {
     if (operation.origin !== 'initial' || author.approvalOperation.origin !== 'initial' || !author.reviewDraft
@@ -2983,7 +3017,8 @@ function identicalCrossFreezeP0Author(
     const partition = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result.partitions.find(item => item.id === partitionId)
     if (!partition) return null
     const reviewedPaths = (JSON.parse(readStageDraft(commonDir, author.reviewDraft, author.reviewDraft)) as { checkedPaths: string[] }).checkedPaths
-    projection = behaviorApprovalTestProjection(author.reviewInput, operation.input, author.partition, partition, author.approval, reviewedPaths)
+    const { changes, facts, findings, newNodes } = author.approval
+    projection = approvalTestProjection(author.reviewInput, operation.input, author.partition, partition, { changes, facts, findings, newNodes }, reviewedPaths)
     if (!projection
       || behaviorApprovalTreeDigest(author.reviewComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)
       || behaviorApprovalTreeDigest(oldComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)) return null
@@ -3189,7 +3224,7 @@ function elaborationApprovalP0(store: SyncStore, operation: SyncOperation, attem
 
 function historicalP1ReviewDigest(
   store: SyncStore, owner: SyncOperation, attempt: SyncAttempt, result: SavedElaboration, round: ElaborationResult['rounds'][number],
-  reviewer: ElaborationTrace, p0: CodeBehaviorEvidence | undefined, draft: ElaborationDraft, reviewInSourceAttempt = false,
+  reviewer: ElaborationTrace, p0: CodeBehaviorEvidence | undefined, draft: ElaborationDraft, reviewInSourceAttempt = false, projection?: TestProjection,
 ): string | null {
   if (round.review?.verdict !== 'accept' || !result.candidateDigest
     || canonical(round.review) !== canonical({ ...(round.reviewOutput as object), inputDigest: result.inputDigest, candidateDigest: result.candidateDigest })
@@ -3208,7 +3243,7 @@ function historicalP1ReviewDigest(
   const native = completedNativeStageResult(store, owner, reviewed, request, reviewer, round.reviewOutput, result.candidateDigest, undefined, readRecord)
   if (!native) return null
   verifyStageResult(commonDir, request.worktree, native)
-  return elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, owner.input, result.partitionBinding!, p0, draft)
+  return elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, owner.input, result.partitionBinding!, p0, draft, projection)
 }
 
 function identicalCrossFreezeP1Author(
@@ -3221,14 +3256,24 @@ function identicalCrossFreezeP1Author(
   const currentBaseline = store.readBusinessBaselineSelection(operation.id), oldBaseline = store.readBusinessBaselineSelection(author.old.id)
   if (!binding || !reviewer || !round.review || round.review.verdict !== 'accept' || !round.candidate || old.rounds.length !== 1
     || old.readonlySpecRepair || old.gapRepair || old.repairDiagnostics || !composedTree
-    || sourceTree !== author.old.input.immutableTree || composedTree !== author.attempt.composedInput?.tree
     || attempt.composedInput?.previousBaselinePairId !== author.attempt.composedInput?.previousBaselinePairId
     || canonical(currentBaseline) !== canonical(oldBaseline)) return null
-  const partition = (source: SyncPartitionPlan) => ({
-    owner: source.partitions.find(item => item.id === binding.partitionId),
+  const previousComposed = author.attempt.composedInput?.tree
+  if (!previousComposed) return null
+  const local = plan.partitions.find(item => item.id === binding.partitionId)
+  const previousLocal = author.plan.partitions.find(item => item.id === oldBinding.partitionId)
+  if (!local || !previousLocal) return null
+  const treeChanged = sourceTree !== author.old.input.immutableTree || composedTree !== previousComposed
+  const previousPaths = round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' && round.crossFreezeAuthor.omittedTestPaths
+  const projection = treeChanged ? operation.origin === 'initial' && author.old.origin === 'initial'
+    ? approvalTestProjection(author.old.input, operation.input, previousLocal, local, { candidate: round.candidate, review: round.review }) : undefined
+    : previousPaths ? { commonDir: operation.input.source.commonDir, paths: new Set(previousPaths) } : undefined
+  if (treeChanged && (!projection || behaviorApprovalTreeDigest(composedTree, projection) !== behaviorApprovalTreeDigest(previousComposed, projection))) return null
+  const partition = (source: SyncPartitionPlan, owner: SyncPartition) => ({
+    owner: approvalPartitionBasis(owner, treeChanged ? projection : undefined),
     dependencies: source.dependencies.filter(edge => edge.from === binding.partitionId || edge.to === binding.partitionId),
   })
-  if (canonical(partition(plan)) !== canonical(partition(author.plan))) return null
+  if (canonical(partition(plan, local)) !== canonical(partition(author.plan, previousLocal))) return null
   const { generation } = author
   const commonDir = operation.input.source.commonDir
   readStageDraft(commonDir, author.draft, author.draft)
@@ -3239,16 +3284,24 @@ function identicalCrossFreezeP1Author(
       || currentP0.analysis.crossFreezeAuthor?.version !== 'code-behavior-identical-author-v1'
       || currentP0.analysis.crossFreezeAuthor.oldOperationId !== author.old.id) return null
   }
-  const authorDigest = elaborationApprovalRequestDigest(commonDir, authorRequest, result.inputDigest, operation.input, binding, currentP0, author.draft)
-  const oldAuthorDigest = author.comparison?.authorDigest ?? elaborationApprovalRequestDigest(commonDir, generation.request!, old.inputDigest, author.old.input, oldBinding, oldP0, author.draft)
-  const reviewDigest = author.comparison?.reviewDigest ?? historicalP1ReviewDigest(store, author.bound, author.attempt, old, round, reviewer, oldP0, author.draft)
+  const authorDigest = elaborationApprovalRequestDigest(commonDir, authorRequest, result.inputDigest, operation.input, binding, currentP0, author.draft, projection)
+  const lastAuthor = projection && round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1'
+    ? JSON.parse(readEvidence(commonDir, round.crossFreezeAuthor.authorRequestRef).toString('utf8')) as ElaborationApprovalRequest : generation.request!
+  const lastReview = projection && round.inheritedReview
+    ? JSON.parse(readEvidence(commonDir, round.inheritedReview.requestRef).toString('utf8')) as ElaborationApprovalRequest : undefined
+  const oldAuthorDigest = (!projection ? author.comparison?.authorDigest : undefined)
+    ?? elaborationApprovalRequestDigest(commonDir, lastAuthor, old.inputDigest, author.bound.input, oldBinding, oldP0, author.draft, projection)
+  const reviewDigest = (!projection ? author.comparison?.reviewDigest : undefined)
+    ?? (lastReview ? elaborationApprovalRequestDigest(commonDir, lastReview, old.inputDigest, author.bound.input, oldBinding, oldP0, author.draft, projection)
+      : historicalP1ReviewDigest(store, author.bound, author.attempt, old, round, reviewer, oldP0, author.draft, false, projection))
   if (!authorDigest || oldAuthorDigest !== authorDigest || !reviewDigest) return null
   return { draft: author.draft, trace: author.trace, receipt: author.receipt, p0: currentP0, authorDigest,
     proof: { version: 'elaboration-identical-author-v1', oldOperationId: author.old.id, oldAttemptId: generation.attempt.id,
       oldPartitionId: binding.partitionId, oldResultRef: author.resultRef, oldInputId: generation.owner.input.id, oldInputDigest: author.generationInputDigest,
-      oldAuthorRequestDigest: author.trace.inputDigest, bindingRef, authorRequestRef: writeEvidence(commonDir, authorRequest), sourceTree, composedTree },
+      oldAuthorRequestDigest: author.trace.inputDigest, bindingRef, authorRequestRef: writeEvidence(commonDir, authorRequest), sourceTree, composedTree,
+      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}) },
     independentOf: [reviewer], approval: { candidate: elaborationApprovalCandidateDigest(round.candidate), reviewDigest,
-      trace: reviewer, review: round.review, output: round.reviewOutput } }
+      trace: reviewer, review: round.review, output: round.reviewOutput, ...(projection ? { testProjection: projection } : {}) } }
 }
 
 function readIdenticalCrossFreezeP1Author(
@@ -3346,7 +3399,7 @@ function authenticateIdenticalP1Generation(
   const request = JSON.parse(readEvidence(commonDir, round.inheritedReview.requestRef).toString('utf8')) as ElaborationApprovalRequest
   return canonical(material.approval.trace) === canonical(currentReviewer) && canonical(material.approval.review) === canonical(round.review)
     && canonical(material.approval.output) === canonical(round.reviewOutput)
-    && material.approval.reviewDigest === elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, operation.input, result.partitionBinding!, material.p0, author.draft)
+    && material.approval.reviewDigest === elaborationApprovalRequestDigest(commonDir, request, result.inputDigest, operation.input, result.partitionBinding!, material.p0, author.draft, material.approval.testProjection)
     ? verified : null
 }
 
@@ -4146,19 +4199,20 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
     if (inherited.length) {
       const source = reviewSource ?? { operation, attempt }, cache: GenerationReadCache = { textByRepository: new Map() }
       const checkpoints = readSyncCheckpointStageIndex(store, source.operation, source.attempt)
+      const plan = reviewPlanStage(store, source.operation, source.attempt, 'candidate-partition-plan', undefined, () => checkpoints)?.result
       const budget = stage<{ requiredKeys: string[] }>(store, source.operation, source.attempt, 'partition-generation-budget', 'automatic', checkpoints)
       const prefix = `sync:${source.attempt.id}:generation:final:`
       const required = budget?.requiredKeys.filter(key => key.startsWith(prefix) && key.endsWith(':code_review'))
         .map(key => key.slice(prefix.length, -':code_review'.length)) ?? []
       const members = generated.partitionEvidence!
-      if (!required.length || new Set(required).size !== members.length || canonical([...required].sort()) !== canonical(members.map(member => member.partitionId).sort())
+      if (!plan || !required.length || new Set(required).size !== members.length || canonical([...required].sort()) !== canonical(members.map(member => member.partitionId).sort())
         || canonical(members.flatMap(member => member.traces)) !== canonical(generated.traces.filter(trace => trace.purpose === 'code_review'))) fail('accepted_review_binding', 'V2 缺少当前已冻结的完整分区及依赖边独审清单')
       const builders = generated.traces.filter(trace => trace.purpose !== 'code_review')
       for (const member of inherited) {
         const key = `partition:${member.partitionId}:candidate-review`
         const saved = partitionStage<SavedGeneration>(store, source.operation, source.attempt, key, undefined, checkpoints)?.result
         const input = partitionStage<ReturnType<typeof freezeGenerationInput>['inputEvidence']>(store, source.operation, source.attempt, `${key}:input`, undefined, checkpoints)?.result
-        const approved = input && generated.p2SpecWritePaths && inheritedCandidateReview(store, source.operation, key, restoreGenerationInput(input), candidate, generated.p2SpecWritePaths, builders, cache, member.inheritedReview)
+        const approved = input && generated.p2SpecWritePaths && inheritedCandidateReview(store, source.operation, key, plan, restoreGenerationInput(input), candidate, generated.p2SpecWritePaths, builders, cache, member.inheritedReview)
         if (!approved || canonical(approved.result) !== canonical(saved) || member.candidateDigest !== candidate.digest
           || canonical(member.review) !== canonical(approved.result.review) || canonical(member.traces) !== canonical(approved.result.traces)) fail('accepted_review_binding', `V2 缺少 ${member.partitionId} 的原批准或等价输入`)
         builders.push(...member.traces)
@@ -5881,7 +5935,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           verifyCandidate(operation.input.source.commonDir, candidate, cache.trees)
           const currentAttempt = store.readAttempt(attempt!.id)
           const carry = (marker?: CandidateReviewInheritance) => {
-            const inherited = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache, marker)
+            const inherited = inheritedCandidateReview(store, operation, key, plan, input, candidate, specWritePaths, builders, cache, marker)
             if (!inherited && marker) fail('accepted_review_binding', '跨冻结候选独审缺少等价任务或原候选、Git及Native批准原件')
             if (!inherited) return null
             partitionCheckpoints.save(`${key}:input`, freezeGenerationInput(input).inputEvidence)
@@ -5889,7 +5943,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             return inherited.result
           }
           if (current?.inheritedReview) {
-            const source = inheritedCandidateReview(store, operation, key, input, candidate, specWritePaths, builders, cache, current.inheritedReview)
+            const source = inheritedCandidateReview(store, operation, key, plan, input, candidate, specWritePaths, builders, cache, current.inheritedReview)
             if (!source || canonical(source.result) !== canonical(current)) fail('accepted_review_binding', '跨冻结候选独审缺少等价任务或原候选、Git及Native批准原件')
             return source.result
           }
