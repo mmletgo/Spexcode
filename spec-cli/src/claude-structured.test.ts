@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, cpSync, existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import fs, { chmodSync, cpSync, existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import childProcess, { spawn, type SpawnOptions } from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
@@ -1048,7 +1048,7 @@ test('native CLI configuration accepts opaque selections and omits --model for d
   for (const model of ['claude:', 'claude:   ', 'claude:a\0b', 'codex:model']) assert.throws(() => claudeNativeModel(model, 'cli-config-v1'))
 })
 
-for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], ['default', 'empty', 'success'], ['sonnet', 'explicit', 'success'], ['provider/opaque[1m]', 'explicit', 'success'], ['provider/opaque[1m]', 'manager-relative', 'success'], ['provider/opaque[1m]', 'manager-relative', 'controlled-success-late-init'], ['provider/opaque[1m]', 'explicit', 'controlled-success-143'], ['provider/opaque[1m]', 'explicit', 'controlled-missing-final-143'], ['provider/opaque[1m]', 'explicit', 'controlled-cancel-after-term'], ['provider/opaque[1m]', 'explicit', 'periodic-recovered'], ['provider/opaque[1m]', 'explicit', 'periodic-expired'], ['provider/opaque[1m]', 'explicit', 'periodic-cancelled'], ['provider/opaque[1m]', 'explicit', 'periodic-final-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error'], ['provider/opaque[1m]', 'explicit', 'periodic-error-stop-unknown'], ['provider/opaque[1m]', 'explicit', 'periodic-result-first'], ['any/alias + context', 'explicit', 'schema-exhaustion']] as const) test(`native CLI configuration fixture preserves configuration and model observations for ${selected}/${configMode}/${outcome}`, async t => {
+for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], ['default', 'empty', 'success'], ['sonnet', 'explicit', 'success'], ['provider/opaque[1m]', 'explicit', 'success'], ['provider/opaque[1m]', 'manager-relative', 'success'], ['provider/opaque[1m]', 'manager-relative', 'controlled-success-late-init'], ['provider/opaque[1m]', 'explicit', 'controlled-success-143'], ['provider/opaque[1m]', 'explicit', 'controlled-missing-final-143'], ['provider/opaque[1m]', 'explicit', 'controlled-cancel-after-term'], ['provider/opaque[1m]', 'explicit', 'periodic-single-census'], ['provider/opaque[1m]', 'explicit', 'periodic-recovered'], ['provider/opaque[1m]', 'explicit', 'periodic-expired'], ['provider/opaque[1m]', 'explicit', 'periodic-cancelled'], ['provider/opaque[1m]', 'explicit', 'periodic-timeout'], ['provider/opaque[1m]', 'explicit', 'periodic-final-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error'], ['provider/opaque[1m]', 'explicit', 'periodic-error-after-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error-stop-unknown'], ['provider/opaque[1m]', 'explicit', 'periodic-result-first'], ['any/alias + context', 'explicit', 'schema-exhaustion']] as const) test(`native CLI configuration fixture preserves configuration and model observations for ${selected}/${configMode}/${outcome}`, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'spex-claude-native-config-')), bin = join(directory, 'bin'), config = selected === 'default' ? join(directory, 'home', '.claude') : join(directory, 'native-config'), workspace = join(directory, 'worktree'), realm = join(directory, 'realm'), root = join(realm, 'native')
   const identityKeys = [...new Set(['SPEXCODE_SESSION_ID', ...HARNESS_IDENTITIES.map(harness => harness.sessionEnvVar)])].filter(Boolean)
   const environmentKeys = [...identityKeys, 'PATH', 'HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'CLAUDE_CODE_USE_BEDROCK', 'ANTHROPIC_MODEL', 'ANTHROPIC_BASE_URL', 'PUBLIC_CLAUDE_FIXTURE_LOG', 'SPEX_LLM_MANAGER_CONFIG', 'SPEX_LLM_MANAGER_PYTHON'] as const
@@ -1120,46 +1120,79 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     process.env.PATH = `${bin}:${before.PATH}`; process.env.HOME = join(directory, 'home'); if (configOption === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = configOption; process.env.CLAUDECODE = '1'; process.env.CLAUDE_CODE_USE_BEDROCK = '1'; process.env.ANTHROPIC_MODEL = 'native-user-default'; process.env.ANTHROPIC_BASE_URL = 'https://public-provider.invalid/arbitrary-route'; process.env.PUBLIC_CLAUDE_FIXTURE_LOG = log
     for (const key of identityKeys) process.env[key] = `PUBLIC_PARENT_${key}`
     const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false }
-    let execution: StructuredExecution = { ...structuredExecutionPolicy({ schema, inputDigest: 'fixture', purpose: 'native-config-fixture', timeoutMs: controlled || periodic ? null : 10000, model: `claude:${selected}`, worktree: { baseCommit: 'a'.repeat(40), tree: 'b'.repeat(40), mode: 'read' } }), nativeConfiguration: 'cli-config-v1' }
+    const timeoutMs = outcome === 'periodic-timeout' ? 1500 : controlled || periodic ? null : 10000
+    let execution: StructuredExecution = { ...structuredExecutionPolicy({ schema, inputDigest: 'fixture', purpose: 'native-config-fixture', timeoutMs, model: `claude:${selected}`, worktree: { baseCommit: 'a'.repeat(40), tree: 'b'.repeat(40), mode: 'read' } }), nativeConfiguration: 'cli-config-v1' }
     const callbacks = { signal: controller.signal, onThread: async (threadId: string) => { execution = { ...execution, threadId } }, onTurn: async (turnId: string) => { execution = { ...execution, turnId } }, onNative: async (claudeNative: NonNullable<StructuredExecution['claudeNative']>) => { fixtureNative = claudeNative; execution = { ...execution, claudeNative } } }
-    let rejectedProbes = 0, finalProbes = 0, heldForResult = false
+    let rejectedProbes = 0, finalProbes = 0, resultProbeClosed = false
+    let startupCensusSettled = false, runningCensuses = 0, firstCensusCount: number | undefined
     const samplingError = new Error('fixture periodic observer exception')
     const observations: { status: string; elapsedMs: number }[] = []
+    type ProbeIssue = { reason: string; probe?: string; exitCode?: number }
+    const failures: { first: ProbeIssue; last: ProbeIssue; recoveryOverdueMs: number | null }[] = []
     if (periodic) {
       const spawnOriginal = spawn
       const censusColumns = process.platform === 'linux' ? 'uid=,pid=' : 'uid=,pid=,ppid=,lstart='
       t.mock.method(childProcess, 'spawn', (file: string, args: readonly string[], options: SpawnOptions) => {
-        if (file === '/bin/ps' && args[0] === '-axo' && args[1] === censusColumns && execution.turnId) {
+        if (file === '/bin/ps' && args[0] === '-axo' && args[1] === censusColumns) {
           const resultPath = join(root, 'result.json')
-          const expired = observations.some(({ status }) => status === 'expired')
-          if (outcome !== 'periodic-result-first' && existsSync(resultPath)) finalProbes++
-          if (outcome === 'periodic-result-first' && !heldForResult) {
-            heldForResult = true
-            // 只用空 census 固定时序。真实宿主 census 可能先失败，导致下一探针已经属于正式停止。
+          if (outcome === 'periodic-single-census') {
+            if (startupCensusSettled && firstCensusCount === undefined) runningCensuses++
+            if (existsSync(resultPath)) finalProbes++
+            return spawnOriginal(file, args, options)
+          }
+          if (!execution.turnId) return spawnOriginal(file, args, options)
+          if (existsSync(resultPath)) {
+            if (outcome === 'periodic-result-first') assert(resultProbeClosed, 'terminal stop must await the original in-flight census')
+            finalProbes++
+          }
+          if (outcome === 'periodic-result-first' && !rejectedProbes) {
+            rejectedProbes++
             writeFileSync(release, 'true')
-            return spawnOriginal(process.execPath, ['-e', `
+            const child = spawnOriginal(process.execPath, ['-e', `
 const { existsSync } = require('node:fs')
 const waiting = setInterval(() => {
   if (!existsSync(process.argv[1])) return
   clearInterval(waiting)
+  process.exitCode = 7
 }, 5)
 `, resultPath], options)
+            child.once('close', () => { resultProbeClosed = true })
+            return child
           }
-          if (!rejectedProbes || outcome === 'periodic-expired' && !expired || outcome === 'periodic-final-pending' || outcome === 'periodic-error-stop-unknown') {
+          const expired = observations.some(({ status }) => status === 'expired')
+          if (!rejectedProbes || outcome === 'periodic-expired' && !expired || outcome === 'periodic-final-pending' || outcome === 'periodic-error-stop-unknown'
+            || outcome === 'periodic-error-after-pending' && rejectedProbes === 1 || outcome === 'periodic-timeout' && !existsSync(join(root, 'interrupt-request.json'))) {
             rejectedProbes++
             if (outcome === 'periodic-error-stop-unknown' && rejectedProbes > 1) throw new Error('fixture later stop observation exception')
-            if (outcome === 'periodic-error' || outcome === 'periodic-error-stop-unknown' || outcome === 'periodic-result-first') throw samplingError
+            if (outcome === 'periodic-error' || outcome === 'periodic-error-stop-unknown' || outcome === 'periodic-error-after-pending' && rejectedProbes === 2) throw samplingError
             return spawnOriginal(process.execPath, ['-e', 'process.exit(7)'], options)
           }
-          if (outcome === 'periodic-result-first' && existsSync(resultPath)) finalProbes++
         }
         return spawnOriginal(file, args, options)
       })
+      if (outcome === 'periodic-single-census') {
+        const writeOriginal = writeFileSync, observationPath = join(root, 'unattributed-processes.json')
+        t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof writeFileSync>) => {
+          writeOriginal(...args)
+          if (args[0] !== observationPath || firstCensusCount !== undefined) return
+          if (!startupCensusSettled) { startupCensusSettled = true; return }
+          firstCensusCount = runningCensuses
+          writeOriginal(release, 'true')
+        })
+      }
       syncBuiltinESMExports()
       const warn = console.warn
-      t.mock.method(console, 'warn', (label: string, data: string) => {
-        if (label !== 'spex claude periodic observation') { warn(label, data); return }
-        const observation = JSON.parse(data) as { status: string; elapsedMs: number }
+      t.mock.method(console, 'warn', (label: string, ...data: string[]) => {
+        const prefix = 'spex native-process-observation '
+        if (label.startsWith(prefix)) {
+          assert(!label.includes(directory) && !label.includes(samplingError.message))
+          const diagnostic = JSON.parse(label.slice(prefix.length)) as typeof failures[number]
+          assert.deepEqual(Object.keys(diagnostic).sort(), ['at', 'first', 'last', 'recoveryOverdueMs', 'retainedProbeCount', 'session'])
+          failures.push(diagnostic)
+          return
+        }
+        if (label !== 'spex claude periodic observation') { warn(label, ...data); return }
+        const observation = JSON.parse(data[0]) as { status: string; elapsedMs: number }
         assert.deepEqual(Object.keys(observation).sort(), ['elapsedMs', 'status'])
         observations.push(observation)
         if (observation.status === 'pending' && outcome === 'periodic-cancelled') controller.abort()
@@ -1167,21 +1200,32 @@ const waiting = setInterval(() => {
       })
     }
     const pending = claudeStructuredTurn(realm, 'native', 'public native config task', execution, callbacks, workspace)
-    if (periodic && outcome !== 'periodic-recovered' && outcome !== 'periodic-result-first') {
+    if (periodic && outcome !== 'periodic-single-census' && outcome !== 'periodic-recovered' && outcome !== 'periodic-result-first') {
       if (outcome === 'periodic-expired') {
         await assert.rejects(pending, { code: 'failed', message: 'native worktree process observation remains unproven' })
         assert(rejectedProbes > 1)
         assert.deepEqual(observations.map(({ status }) => status), ['pending', 'expired'])
         assert(observations[1].elapsedMs >= 10_000 && observations[1].elapsedMs < 12_000)
-      } else if (outcome === 'periodic-cancelled') {
-        await assert.rejects(pending, { code: 'cancelled' })
+        assert.equal(failures.length, 1)
+        assert.deepEqual(failures[0].first, { reason: 'probe-exit', probe: 'ps', exitCode: 7 })
+        assert(failures[0].recoveryOverdueMs !== null && failures[0].recoveryOverdueMs >= 0)
+      } else if (outcome === 'periodic-cancelled' || outcome === 'periodic-timeout') {
+        await assert.rejects(pending, { code: outcome === 'periodic-timeout' ? 'timeout' : 'cancelled' })
         assert.deepEqual(observations.map(({ status }) => status), ['pending'])
+        assert.deepEqual(failures, [])
         assert(existsSync(join(directory, 'fixture-interrupted')))
       } else if (outcome === 'periodic-final-pending') {
         await assert.rejects(pending, { code: 'cancellation_pending' })
         assert.deepEqual(observations.map(({ status }) => status), ['pending'])
+        assert.deepEqual(failures, [])
         assert(existsSync(join(root, 'result.json')))
         assert(finalProbes > 0, 'the final stop must take a fresh observation')
+      } else if (outcome === 'periodic-error-after-pending') {
+        await assert.rejects(pending, { code: 'failed', message: 'native worktree process observation remains unproven' })
+        assert.deepEqual(observations.map(({ status }) => status), ['pending'])
+        assert.deepEqual(failures.map(({ first, last }) => ({ first, last })), [
+          { first: { reason: 'probe-exit', probe: 'ps', exitCode: 7 }, last: { reason: 'unexpected' } },
+        ])
       } else if (outcome === 'periodic-error-stop-unknown') {
         await assert.rejects(pending, { code: 'cancellation_pending', message: samplingError.message })
         assert(rejectedProbes > 1)
@@ -1190,13 +1234,13 @@ const waiting = setInterval(() => {
         await assert.rejects(pending, { code: 'failed', message: samplingError.message, cause: samplingError })
         assert.deepEqual(observations, [])
       }
-      assert.equal(existsSync(join(root, 'interrupt-request.json')), outcome === 'periodic-cancelled')
+      assert.equal(existsSync(join(root, 'interrupt-request.json')), outcome === 'periodic-cancelled' || outcome === 'periodic-timeout')
       assert(!existsSync(join(root, 'completed.json')))
-      if (outcome === 'periodic-expired' || outcome === 'periodic-error') {
+      if (outcome === 'periodic-expired' || outcome === 'periodic-error' || outcome === 'periodic-error-after-pending') {
         const { code, signal, stopped } = JSON.parse(readFileSync(join(root, 'exit.json'), 'utf8')) as { code: number | null; signal: string; stopped: boolean }
         assert.deepEqual({ code, signal, stopped }, { code: null, signal: 'SIGTERM', stopped: true })
       }
-      console.log(JSON.stringify({ scenario: outcome, observations, rejectedProbes, finalProbes }))
+      console.log(JSON.stringify({ scenario: outcome, observations, failures, rejectedProbes, finalProbes }))
       return
     }
     if (lateCancel) {
@@ -1256,10 +1300,17 @@ const waiting = setInterval(() => {
       return
     }
     const result = await pending
-    if (periodic) {
+    if (outcome === 'periodic-single-census') {
+      assert.equal(firstCensusCount, 1, 'owned capture and orphan classification must share one actual process census')
+      assert(finalProbes > 0, 'terminal result must take a fresh stop observation')
+      const exit = JSON.parse(readFileSync(join(root, 'exit.json'), 'utf8')) as { code: number; signal: string | null; stopped: boolean }
+      assert.deepEqual({ code: exit.code, signal: exit.signal, stopped: exit.stopped }, { code: 0, signal: null, stopped: true })
+      console.log(JSON.stringify({ scenario: outcome, firstCensusCount, finalProbes, exit: { code: exit.code, signal: exit.signal, stopped: exit.stopped } }))
+    } else if (periodic) {
       assert.equal(rejectedProbes, 1)
       assert(finalProbes > 0)
       assert.deepEqual(observations.map(({ status }) => status), outcome === 'periodic-result-first' ? [] : ['pending', 'recovered'])
+      assert.deepEqual(failures, [])
       assert(!existsSync(join(directory, 'fixture-interrupted')))
       assert(!existsSync(join(root, 'interrupt-request.json')))
       console.log(JSON.stringify({ scenario: outcome, observations, rejectedProbes, finalProbes }))
