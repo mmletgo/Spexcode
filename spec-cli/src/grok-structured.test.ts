@@ -11,6 +11,7 @@ import { assertGrokRejectedFinalSource, grokStructuredTurn, stopGrokStructuredTu
 import { managedModel } from './llm-manager-route.js'
 import { NATIVE_PROCESS_OBSERVATION_LIMIT_MS, nativeWorktreePrompt, nativeWorktreeResult } from './native-worktree-runtime.js'
 import { StructuredSessionError, structuredExecutionPolicy } from './session-structured-policy.js'
+import { CROSS_FREEZE_IMPACT_PURPOSE } from './sync/cross-freeze-impact-review.js'
 
 const schema = { type: 'object', properties: { marker: { type: 'string' } }, required: ['marker'], additionalProperties: false }
 const finalText = '{"marker":"终态"}'
@@ -125,7 +126,7 @@ const cwd = option('--cwd'), sessionId = option('--session-id'), promptFile = op
 assert.equal(option('--output-format'), 'streaming-json')
 assert.equal(option('--permission-mode'), ${JSON.stringify(mode)} === 'read' ? 'plan' : 'bypassPermissions')
 if (${JSON.stringify(mode)} === 'read') {
-  assert.equal(option('--disallowed-tools'), 'enter_plan_mode,exit_plan_mode')
+  if (scenario !== 'native-schema-success') assert.equal(option('--disallowed-tools'), 'enter_plan_mode,exit_plan_mode')
   assert.equal(process.env.GROK_TELEMETRY_TRACE_UPLOAD, 'false')
 }
 assert.equal(cwd, process.cwd())
@@ -162,7 +163,7 @@ function finish() {
   if (scenario === 'duplicate-terminal') emit(terminal)
   if (scenario === 'native-schema-trailing') emit({ type: 'text', data: 'LATE_TEXT_CANARY' })
 }
-if (nativeSchema || ['success', 'wrong-format', 'bad-schema'].includes(scenario)) {
+if (${JSON.stringify(mode)} === 'edit' && (nativeSchema || ['success', 'wrong-format', 'bad-schema'].includes(scenario))) {
   writeFileSync(join(cwd, 'draft.json'), ${JSON.stringify(finalText)})
   for (const argv of [['add', 'draft.json'], ['commit', '-qm', 'native draft']]) execFileSync('git', argv, { stdio: 'ignore' })
 }
@@ -796,6 +797,54 @@ test('Grok read uses native plan mode, removes plan exit and leaves the original
   rmSync(planPath)
   writeFileSync(planPath, JSON.stringify({ ...JSON.parse(originalPlan), readGuidance: 'direct-git-read-v1' }))
   await assert.rejects(f.run(f.state(), replayCallbacks), { code: 'stale_result' })
+})
+
+test('Grok cross-freeze impact reads the frozen attachments without a terminal tool', async t => {
+  const f = fixture(t, 'native-schema-success', 'grok:default', CROSS_FREEZE_IMPACT_PURPOSE, [], 'read')
+  const git = (...args: string[]) => f.git('-C', f.workspace, ...args)
+  const previous = { commit: f.worktree.baseCommit, tree: f.worktree.tree }
+  writeFileSync(join(f.workspace, 'seed.txt'), 'updated frozen source\n')
+  git('commit', '-qam', 'current frozen source')
+  const current = { commit: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}') }
+  const folder = '.spex-sync-drafts/cross-freeze-impact-fixture'
+  const attachments = {
+    'review.json': Buffer.from(JSON.stringify({ previous, current, changes: [{ path: 'seed.txt' }], candidateFile: 'candidate.json', approvalFile: 'approval.json' })),
+    'changes.diff': execFileSync('git', ['diff', '--no-ext-diff', previous.commit, current.commit], { cwd: f.workspace }),
+    'candidate.json': Buffer.from('{"result":"旧候选"}\n'),
+    'approval.json': Buffer.from('{"verdict":"approve"}\n'),
+  }
+  mkdirSync(join(f.workspace, folder), { recursive: true })
+  for (const [name, bytes] of Object.entries(attachments)) writeFileSync(join(f.workspace, folder, name), bytes)
+  git('add', folder); git('commit', '-qm', 'frozen impact evidence')
+  const worktree = { baseCommit: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), mode: 'read' as const }
+  const original = nativeWorktreePrompt(`读取 ${folder}/review.json、同目录 changes.diff 以及原候选与原批准。\n\n保留每条变更的事实证据。 \t `, worktree)
+  f.update({ worktree })
+
+  const result = await f.run(f.state(), f.callbacks, original)
+  const invocation = JSON.parse(readFileSync(f.started, 'utf8')) as { args: string[]; prompt: string }
+  const promptFile = join(f.sessionRoot, 'prompt.txt')
+  assert.deepEqual(invocation.args, ['--cwd', f.workspace, '--session-id', result.threadId, '--prompt-file', promptFile,
+    '--output-format', 'streaming-json', '--permission-mode', 'plan', '--disallowed-tools', 'enter_plan_mode,exit_plan_mode,run_terminal_command',
+    '--json-schema', JSON.stringify(schema)])
+  const stored = readFileSync(promptFile, 'utf8')
+  const originalEnvelope = `Return exactly one JSON value matching this JSON Schema, without prose or Markdown: ${JSON.stringify(schema)}\n\n${original}\n\n`
+  assert.equal(invocation.prompt, stored)
+  assert.ok(stored.startsWith(originalEnvelope))
+  const guidance = stored.slice(originalEnvelope.length)
+  assert.match(guidance, /read_file, grep, and list_dir/)
+  assert.match(guidance, /historical Git identifiers and the exact Git diff/)
+  assert.match(guidance, /Do not invoke a terminal, run tests/)
+  const plan = JSON.parse(readFileSync(join(f.sessionRoot, 'plan.json'), 'utf8'))
+  assert.equal(plan.readGuidance, 'native-frozen-files-read-v6')
+  assert.equal(plan.promptDigest, sha256(stored))
+  assert.deepEqual(JSON.parse(result.text), nativeSchemaValue)
+  assert.deepEqual(nativeWorktreeResult(f.workspace, worktree), {
+    baseCommit: worktree.baseCommit, baseTree: worktree.tree, headCommit: worktree.baseCommit, tree: worktree.tree, worktreePath: f.workspace,
+  })
+  for (const [name, bytes] of Object.entries(attachments)) assert.deepEqual(readFileSync(join(f.workspace, folder, name)), bytes)
+  renameSync(f.cli, f.cli + '.unavailable')
+  assert.deepEqual(await f.run(f.state(), replayCallbacks, original), result)
+  await assert.rejects(f.run(f.state(), replayCallbacks, original + '\n'), { code: 'stale_result' })
 })
 
 for (const purpose of ['elaboration_review', 'code_review']) {
