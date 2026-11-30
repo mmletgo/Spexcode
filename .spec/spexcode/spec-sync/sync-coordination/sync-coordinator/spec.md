@@ -225,7 +225,7 @@ P1的whole缓存沿[[sync-elaboration]]同时核身份与当前owner范围。分
 
 新P0按attempt显式冻结code-behavior-draft-v1，已有code_behavior reserved派发不补签。whole与partition的临时草稿continuation沿原stage/input/readSet/selection保存，分区另核原plan digest；来源由当前operation及正式retryOf祖先的已终结attempt统一枚举；续修材料跨operation不携readyAnalysis或批准，前述局部批准复用单独按原件认证；加载时记录原resultRef provenance，沿精确continuation-provenance核已校验分析及当前独审的原请求、summary回执、Native身份与真实Git draft path/OID/schema/seed/resultCommit/resultTree。业务摘要不包含非权威修复诊断，但真实prompt/request仍包含；格式失败沿原预算新attempt续原JSON，review格式失败保留此前已校验分析，业务拒绝仍重新分析与独审。已有只读Native格式拒绝沿authenticateNativeRejectedFinal核原请求/精确schema/input、canonical Native错误及已停止removed资源；旧累计诊断仅从原/当前任务的可复算结构化表示移除顶层repairDiagnostics，其余指令、业务字段、待审分析与只读seed、selection/composed及精确schema完全一致才迁接，认证仍使用原inputDigest；不因最新schema不符默退旧材料。只将原CAS文本和真实错误投影为下一真实临时输入，保plan/checkpoint provenance，不补历史draft或accept。
 
-P0已校验分析准备独审时，正式认证及停止的历史独审物理稿若因精确Git状态发现授权范围外修改，记录拒绝原因及原plan/checkpoint，跳过整份来源，不从该工作树捕获Git稿或沿用批准。继续查找其他合格材料或发起当前独审，当前已校验分析保持。身份、停止、Git/IO、索引或竞态失败仍按原方式报错，P0分析和P1的材料门不变。
+P0已校验分析准备独审时，正式认证及停止的历史独审物理稿发现精确 Git 状态越界，或 v2 Claude 的原公开历史快照缺席时，记录拒绝原因及原 plan/checkpoint，跳过整份来源，不从该工作树捕获Git稿或沿用批准。继续查找其他合格材料或发起当前独审，当前已校验分析保持。身份、停止、Git/IO、索引或竞态失败仍按原方式报错，P0分析和P1的材料门不变。
 
 Grok P0 独审达到原生退出期限后，按 [[sync-native-run]] 认证失败原件及本轮资源已结算，沿当前 operation、预算与冻结输入开启下一 attempt。使用同一已校验分析的原 Native/Git 证据，只重派有此失败的独审；同批已批准分区保留，其他并发失败仍各自判定。失败独审保持未批准，完成 P0 需要新的独立会话通过复审。
 

@@ -97,6 +97,8 @@ v6 Claude 原生工作树在登记实际启动意图之前完成强制的同 UID
 
 原生 worktree 缺少必需的 structured_output 时，原计划、请求、session/user、init、回显、公开 history、success/is_error:false 和完整停止仍须认证。自然 exit0 和同一终态清理已实际发送 SIGTERM 的 143/null 或 null/SIGTERM 均返回 structured_output_format_invalid 及原 thread/turn。走既有失败稿入口保留已核验的 Git 材料与原诊断，后续仅续原失败阶段。无原生输出时保留字段缺席及真实退出，不生成 final、rejectedOutput 或 completed。已 canonical completed 或完成缓存被删改、错绑定、未知停止以及其他退出形态仍沿原拒绝路径。当前执行的冷读取复验原结果和原终态控制，不新开会话。既有历史缺字段观察继续按自然退出、原计划和已停止的 owned cwd 核验，旧原件与旧权限保持。
 
+观察 v2 Claude 的已停止 P0 独审失败工作树时，若原计划、原请求与停止归属均已核真，原公开历史快照缺席，则该审查稿不能作为新一轮的材料。保留原结果、真实退出、Git 稿及错误，交由 [[sync-coordinator]] 在同一已校验分析上续审。显式 missing-final 和完成原件仍要求封存历史，存在但不匹配的历史仍报错。
+
 正式已停owned edit的实际错误投影（type=result/subtype=success/is_error:true、无structured_output、原session/user集合精确匹配、exit1/signal:null/stopped）可仅作为新attempt未批准Git材料；不要求本次原生失败前尚未封存的public-history，不给予success、格式码、raw或业务批准。原exit0/is_error:false精准missing-final仍须完整sealed认证，未知形状和身份差异仍拒绝。新观察只读原件，旧record/plan/结果与缺席字段不追补。
 
 Canonical failed 的 P0 分析可仅供物理草稿承接。正史错误须等于执行器在完整消费原生事件、优先处理协议与停止异常后写出的精确非零退出投影，并与原 exit1 / signal:null / stopped:true、同一 session 与唯一 user 的 is_error:true 终态逐值一致。原计划、选择模型、回显、owned cwd 和已知进程组停止均须核对。缺少 structured_output 且无完成原件时，停止认证可以在公开 history 尚未封存的情况下进行。provider 响应正文与可选协议诊断日志不授草稿资格。

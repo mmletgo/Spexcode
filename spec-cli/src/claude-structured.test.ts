@@ -1463,6 +1463,20 @@ test('native configuration schema exhaustion authenticates per-request wire mode
     assert.throws(() => observeClaudeWorktreeMissingFinal(prompt, stopped, workspace), { code: 'stale_result' })
     assert.equal(existsSync(join(root, 'public-history.json')), false, '缺sealed history不得补封存旧原件')
     assert.deepEqual(readFileSync(join(root, 'plan.json')), before[0]); assert.equal(existsSync(join(root, 'completed.json')), false)
+
+    const stoppedReview: StructuredExecution = { ...stopped, purpose: 'code_behavior_review' }
+    const reviewPolicy = structuredExecutionPolicy(stoppedReview)
+    const reviewPlan = { ...editPlan, historyDigest: undefined, policyDigest: hash(reviewPolicy), requestDigest: hash({ prompt, policy: reviewPolicy }) }
+    writeFileSync(join(root, 'plan.json'), JSON.stringify(reviewPlan))
+    writeFileSync(join(root, 'result.json'), JSON.stringify({ ...result, subtype: 'success', is_error: false, structured_output: { summary: 'original review result' } }))
+    writeFileSync(join(root, 'exit.json'), JSON.stringify({ code: 143, signal: null, stopped: true }))
+    const originalReviewResult = readFileSync(join(root, 'result.json'))
+    assert.equal(observeClaudeStoppedWorktreeFailure(prompt, stoppedReview, workspace), null)
+    assert.deepEqual(readFileSync(join(root, 'result.json')), originalReviewResult)
+    assert.equal(existsSync(join(root, 'public-history.json')), false)
+    assert.equal(existsSync(join(root, 'completed.json')), false)
+    writeFileSync(join(root, 'plan.json'), JSON.stringify(editPlan))
+
     const errorResult = { ...result, subtype: 'success', is_error: true }
     writeFileSync(join(root, 'result.json'), JSON.stringify(errorResult)); writeFileSync(join(root, 'exit.json'), JSON.stringify({ code: 1, signal: null, stopped: true }))
     const beforeFailureObservation = ['plan.json', 'init.json', 'user-echo.json', 'result.json', 'exit.json'].map(name => readFileSync(join(root, name)))
