@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { behaviorApprovalRulesDigest, candidateReviewApprovalDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalRulesDigest, candidateReviewApprovalDigest, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
 import type { CandidateRef } from './operation-types.js'
+import type { SyncPartition, SyncPartitionPlan } from './partitioning.js'
 
 function candidateReview(inputId: string, candidateDigest: string, requiredIds: string[], tree = 'candidate-tree') {
   const candidate: CandidateRef = {
@@ -39,4 +44,53 @@ test('P0 批准的规则摘要包括 Git 草稿和审查预检指令', () => {
   const original = behaviorApprovalRulesDigest(prompt('input-old', 'analysis-old', 'verify every changed path'), 'input-old', 'analysis-old')
   assert.equal(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify every changed path'), 'input-new', 'analysis-new'), original)
   assert.notEqual(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify caller and test assertions'), 'input-new', 'analysis-new'), original)
+})
+
+test('测试改动带来外区 Spec 候选变化时，P2 的独立依赖边保留原审', t => {
+  const root = mkdtempSync(join(tmpdir(), 'scope-review-candidate-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim()
+  git('init', '-q')
+  const pathFor = (id: string) => `.spec/example/${id}/spec.md`
+  const testPath = 'tests/b.test.mjs', changedSpec = pathFor('b')
+  const write = (path: string, source: string) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), source)
+  }
+  const tree = () => { git('add', '-A'); return git('write-tree') }
+  for (const id of ['a', 'b', 'c']) write(pathFor(id), `# ${id}\n`)
+  write(testPath, 'old test')
+  const oldBase = tree()
+  write(pathFor('a'), '# Ready a\n')
+  const oldTree = tree()
+  write(pathFor('a'), '# a\n')
+  write(testPath, 'new test')
+  const base = tree()
+  write(pathFor('a'), '# Ready a\n')
+  write(changedSpec, '# Ready b\n')
+  const currentTree = tree()
+  const old = candidateReview('old-input', 'old-candidate', ['REQ-A', 'REQ-C'], oldTree)
+  const current = candidateReview('new-input', 'new-candidate', ['REQ-A', 'REQ-C'], currentTree)
+  const bind = ({ request, candidate }: ReturnType<typeof candidateReview>, baseTree: string, changes: string[]) => {
+    candidate.baseTree = baseTree
+    const prefix = request.prompt.split('\n候选绑定:\n')[0]
+    request.prompt = prefix + '\n候选绑定:\n' + JSON.stringify({ inputId: candidate.sourceInputId,
+      candidateDigest: candidate.digest, requiredIds: ['REQ-A', 'REQ-C'], actualIds: ['REQ-A', 'REQ-C'],
+      originalTree: baseTree, candidateTree: candidate.tree, changedPaths: changes })
+  }
+  bind(old, oldBase, [pathFor('a')]); bind(current, base, [pathFor('a'), changedSpec])
+  const partition = (id: string): SyncPartition => ({ id, intentNodeId: 'example', targets: [{ nodeId: id, path: pathFor(id) }],
+    readPaths: [pathFor(id)], writePaths: [pathFor(id)], sourcePaths: [], changedPaths: [], contextNodeIds: [], contractIds: [],
+    flowIds: [], readBytes: 0, readLimitBytes: 1024, oversizedReads: [] })
+  const plan: SyncPartitionPlan = { version: 'sync-partitions-v1', digest: 'fixture', expectedPaths: [],
+    partitions: ['a', 'b', 'c'].map(partition), dependencies: [{ from: 'a', to: 'c', contractIds: ['REQ-A', 'REQ-C'], paths: [pathFor('a'), pathFor('c')] }] }
+  const scope = { readPaths: [pathFor('a'), pathFor('c')], sourcePaths: [], changedPaths: [] }
+  const projection = { commonDir: join(root, '.git'), paths: new Set([testPath]) }
+  const neighbor = unrelatedReviewSpecPaths('partition:edge:a:c:candidate-review', plan, plan, scope, scope, old.candidate, current.candidate, projection)
+  assert.deepEqual(neighbor, [changedSpec])
+  const prior = candidateReviewApprovalDigest(old.request, old.candidate, [], projection, neighbor)
+  assert.equal(candidateReviewApprovalDigest(current.request, current.candidate, [], projection, neighbor), prior)
+  const connected = { ...plan, dependencies: [...plan.dependencies, { from: 'a', to: 'b', contractIds: ['REQ-A', 'REQ-B'], paths: [pathFor('a'), changedSpec] }] }
+  assert.deepEqual(unrelatedReviewSpecPaths('partition:edge:a:c:candidate-review', plan, connected, scope, scope, old.candidate, current.candidate, projection), [])
+  assert.notEqual(candidateReviewApprovalDigest(current.request, current.candidate, [], projection), prior)
 })

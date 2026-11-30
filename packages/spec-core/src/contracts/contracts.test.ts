@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import test from 'node:test'
 import { parseFrontmatter, parseParts } from '../spec-source.js'
-import { buildContractGraph, contractDigest, contractImpact, parseContract, projectContractCoverage, validateContractGraph } from './index.js'
+import { addedVerificationTargetPaths, buildContractGraph, contractDigest, contractImpact, parseContract, projectContractCoverage, validateContractGraph } from './index.js'
 import type { Contract, ContractFinding, ContractKind } from './types.js'
 
 const fixtureRoot = resolve(import.meta.dirname, '../../../..', 'spec-cli/test/fixtures/spec-sync/export-repo')
@@ -19,6 +19,25 @@ const parse = (source = baseline, nodeId = 'export-contract'): Contract => {
   return result.contract
 }
 const errors = (findings: ContractFinding[]): ContractFinding[] => findings.filter((finding) => finding.severity === 'error')
+
+test('静态必验入口只定位已登记数组的追加选择器', () => {
+  const ids = new Set(['VERIFY-A'])
+  const program = (targets: string, ending = 'run(suites)'): string =>
+    `const suites = [{ id: 'VERIFY-A', module: 'backend', targets: [${targets}] }]; ${ending}`
+  const originals = "'tests/test_a.py::test_old', 'tests/test_b.py'"
+  const before = program(originals)
+  const after = program(originals + ", 'tests/test_a.py::test_new', 'tests/test_c.py::test_c'")
+  assert.deepEqual(addedVerificationTargetPaths(before, after, ids), ['backend/tests/test_a.py', 'backend/tests/test_c.py'])
+  for (const changed of [
+    program("'tests/test_b.py'"),
+    program("'tests/test_b.py', 'tests/test_a.py::test_old'"),
+    program(originals + ', ...dynamic'),
+    program(originals + ", '../outside.py'"),
+    program(originals + ", 'tests/test_c.py'", 'skip(suites)'),
+    after.replace('VERIFY-A', 'VERIFY-B'),
+  ]) assert.equal(addedVerificationTargetPaths(before, changed, ids), undefined)
+})
+
 const variant = (name: string): { source: string; files: Map<string, string> } => {
   const root = mkdtempSync(resolve(tmpdir(), 'contract-fixture-'))
   try {

@@ -14,7 +14,7 @@ import { CANDIDATE_RESPONSE_SCHEMA, freezeCandidate, isHostPrivatePath, verifyCa
 import type { CandidateChanges } from './candidate.js'
 import type { StageDraftBinding, StageWorktree } from './stage-worktree.js'
 import { isUtf8Text } from './composition.js'
-import { behaviorApprovalCandidateDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalCandidateDigest, behaviorApprovalTreeDigest, type TestProjection } from './cross-freeze-approval.js'
 import type { CandidateRef } from './operation-types.js'
 import type { ElaborationSessionRequest, ElaborationSessionResult } from './elaboration-types.js'
 import type { GenerationInput, GenerationOptions, GenerationResult, GenerationReview, StoppedCandidateReviewDraft } from './generation-types.js'
@@ -251,7 +251,7 @@ export function generationBrief(input: GenerationInput) {
   return { inputId: input.snapshot.id, intent: input.intent, relatedSpecs: input.contracts.map(contract => contract.path), approvedSpecs: input.elaboratedSpecs.map(spec => spec.path), readyIds: input.readyIds, blockedIds: input.blockedIds, retiredIds: input.retiredIds, nodeChanges: input.nodeChanges, direction: input.direction, allowedScope: input.allowedScope, facts: input.facts, readonlyTests: input.mandatoryTests, verifications: input.verifications, authorChanges: input.analysis?.analysis.authorChanges, decisionAuthorities: input.analysis?.analysis.decisionAuthorities, repairContext: input.repairContext && { diagnostics: input.repairContext.diagnostics }, priorRefs: input.priorContext?.map(prior => ({ role: prior.role, pairId: prior.pairId, snapshotId: prior.snapshot.id, ...stageWorktree(input.snapshot.source.commonDir, prior.snapshot.headCommit, prior.snapshot.immutableTree) })) }
 }
 
-export function generationBuilderApprovalDigest(input: GenerationInput, request: ElaborationSessionRequest): string | undefined {
+export function generationBuilderApprovalDigest(input: GenerationInput, request: ElaborationSessionRequest, projection?: TestProjection): string | undefined {
   if (request.purpose !== 'code_generate' || request.worktree?.mode !== 'edit' || input.priorContext?.length
     || input.analysisEvidence || input.repairContext || input.reviewRepair
     || request.inputDigest !== freezeGenerationInput(input, false).inputDigest) return undefined
@@ -261,10 +261,12 @@ export function generationBuilderApprovalDigest(input: GenerationInput, request:
   const { signal: _signal, requestKey: _requestKey, model: _model, effort: _effort, timeoutMs: _timeoutMs, snapshot, composed,
     stageTree: _stageTree, policy, analysis, files, priorContext: _priorContext, ...business } = input
   if (analysis && (!analysis.analysis.reviewPassed || contentHash(JSON.stringify(analysis.analysis)) !== analysis.ref.sha256)) return undefined
-  return contentHash(JSON.stringify({ rules: sections[0], task, schema: request.schema, tree: request.worktree.tree, source: snapshot.source,
-    sourceTree: snapshot.immutableTree, composedTree: composed?.tree, baseline: composed?.baselineSelectionDigest ?? composed?.previousBaselinePairId,
-    policyVersion: policy.version, business, analysis: analysis && behaviorApprovalCandidateDigest(analysis.analysis),
-    files: [...files].sort(([a], [b]) => a.localeCompare(b)) }))
+  const tree = (oid: string): string => projection ? behaviorApprovalTreeDigest(oid, projection) : oid
+  const scopedBusiness = projection ? { ...business, manifest: { ...business.manifest, entries: business.manifest.entries.filter(entry => !projection.paths.has(entry.path)) } } : business
+  return contentHash(JSON.stringify({ rules: sections[0], task, schema: request.schema, tree: tree(request.worktree.tree), source: snapshot.source,
+    sourceTree: tree(snapshot.immutableTree), composedTree: composed && tree(composed.tree), baseline: composed?.baselineSelectionDigest ?? composed?.previousBaselinePairId,
+    policyVersion: policy.version, business: scopedBusiness, analysis: analysis && behaviorApprovalCandidateDigest(analysis.analysis),
+    files: [...files].filter(([path]) => !projection?.paths.has(path)).sort(([a], [b]) => a.localeCompare(b)) }))
 }
 
 export function generationBuilderChangesMatch(candidate: CandidateRef, commonDir: string, prepared: CandidateChanges): boolean {

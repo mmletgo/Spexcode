@@ -132,6 +132,8 @@ export type CandidateReviewInheritance = {
   version: 'candidate-review-inheritance-v1'; bindingRef: import('./operation-types.js').BlobRef
   fromOperationId: string; fromAttemptId: string; resultRef: import('./operation-types.js').BlobRef
   projectionDigest: string
+  omittedTestPaths?: readonly string[]
+  omittedUnrelatedSpecPaths?: readonly string[]
 }
 
 export type GenerationBuilderInheritance = {
@@ -141,6 +143,7 @@ export type GenerationBuilderInheritance = {
   fromAttemptId: string
   resultRef: BlobRef
   projectionDigest: string
+  omittedTestPaths?: readonly string[]
 }
 
 export type CandidateMappingRepairSource = {
