@@ -350,6 +350,30 @@ with patch('llm_manager.native_capability.codex_frozen_runtime', return_value=di
         self.assertEqual(recovered["kind"], "anthropic-messages")
         self.assertEqual(recovered, self.rpc(action="resolve"))
 
+    def test_concurrent_success_keeps_api_429_cooldown_until_revalidation(self) -> None:
+        config = json.loads(self.config.read_bytes())
+        config["catalog"][0]["max_concurrency"] = 2
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.add_api_with_fixture()
+        self.add_native("grok", "account")
+        self.group("api", "grok")
+        preferred = self.rpc(action="resolve")
+        self.assertEqual(preferred["kind"], "anthropic-messages")
+        for session in ("quota-fixture", "already-inflight"):
+            self.assertTrue(self.reserve(preferred, session)["ok"])
+
+        self.assertEqual(self.rpc(action="settle", route=preferred, sessionId="quota-fixture", outcome="quota"), {"outcome": "quota"})
+        fallback = self.rpc(action="resolve")
+        self.assertEqual(fallback["vendor"], "grok")
+        self.assertEqual(self.rpc(action="settle", route=preferred, sessionId="already-inflight", outcome="completed"), {"outcome": "completed"})
+        self.assertEqual(self.rpc(action="resolve", sameGroupAs=preferred), fallback)
+        self.assertEqual(self.rpc(action="resolve", nextAfter=preferred, failedSessionId="quota-fixture"), fallback)
+        self.assertEqual(len(self.settings("status")["breakers"]), 1)
+
+        self.expire_api_cooldown()
+        self.assertEqual(self.rpc(action="resolve", sameGroupAs=fallback), preferred)
+        self.assertEqual(self.settings("status")["breakers"], [])
+
     def test_native_402_uses_same_group_successor_then_recovers_original_priority(self) -> None:
         self.add_native("grok", "account")
         self.add_native("claude", "auto")
