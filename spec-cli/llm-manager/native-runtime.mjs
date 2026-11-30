@@ -3310,13 +3310,10 @@ function inspectGrokStructuredCli({ command, args, cwd }, mode, schemaArgument) 
   const cliVersion = version.stdout?.trim();
   if (version.status !== 0 || !cliVersion) return void 0;
   const schemaHelp = Buffer.byteLength(schemaArgument) <= GROK_MAX_SCHEMA_ARGUMENT_BYTES ? probe(["--help"]) : void 0;
-  const acpHelp = mode === "edit" ? probe(grokAcpProbeArguments()) : void 0;
+  const streamingSchema = schemaHelp?.status === 0 && grokSupportsStreamingSchema(schemaHelp.stdout);
+  const acpHelp = mode === "edit" && !streamingSchema ? probe(grokAcpProbeArguments()) : void 0;
   const useAcp = acpHelp?.status === 0 && grokSupportsAcp(acpHelp.stdout);
-  return {
-    cliVersion,
-    useAcp,
-    nativeSchema: useAcp || schemaHelp?.status === 0 && grokSupportsStreamingSchema(schemaHelp.stdout)
-  };
+  return { cliVersion, useAcp, nativeSchema: streamingSchema || useAcp };
 }
 function grokAcpArguments() {
   return ["--no-auto-update", "--permission-mode", "bypassPermissions", "agent", "--no-leader", "stdio"];

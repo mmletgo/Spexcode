@@ -56,7 +56,7 @@ if (args[0] === '--help') {
   process.exit(0)
 }
 if (args.join(' ') === '--no-auto-update agent --help') {
-  if (acp || scenario === 'read') console.log('  stdio     Run the agent over stdio\n      --no-leader')
+  if (acp || nativeSchema || scenario === 'read') console.log('  stdio     Run the agent over stdio\n      --no-leader')
   process.exit(0)
 }
 if (acp) {
@@ -369,7 +369,7 @@ test('Grok runs once in the exact worktree and replays original result and stop 
   await assert.rejects(f.run(f.state(), replayCallbacks), { code: 'stale_result' })
 })
 
-test('Grok native schema uses the split terminal value and replays it without the CLI', async t => {
+test('Grok prefers streaming native schema when ACP is also available and replays it without the CLI', async t => {
   const f = fixture(t, 'native-schema-success', 'grok:grok-4.7-build')
   const result = await f.run()
   assert.equal(result.threadId, f.state().grokNative?.sessionId)
