@@ -29,7 +29,10 @@ type CodeBehaviorPriorAuthor = {
   oldOperationId: string; oldAttemptId: string; oldPartitionId: string; oldResultRef: BlobRef
   oldInputId: string; oldInputDigest: string; bindingRef: BlobRef
 }
-export type CodeBehaviorApprovalInputs = { sourceTree: string; composedTree: string; taskDigest: string; analysisSchemaDigest: string }
+export type CodeBehaviorApprovalInputs = {
+  sourceTree: string; composedTree: string; taskDigest: string; analysisSchemaDigest: string
+  omittedTestPaths?: readonly string[]
+}
 export type CodeBehaviorIdenticalAuthorProof = CodeBehaviorPriorAuthor & {
   version: 'code-behavior-identical-author-v1'; inputs: CodeBehaviorApprovalInputs; oldReviewInputDigest?: string
 }

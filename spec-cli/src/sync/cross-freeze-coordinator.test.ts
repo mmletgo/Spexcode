@@ -31,6 +31,7 @@ const exportSpec = '.spec/export/export-contract/spec.md'
 const importSpec = '.spec/export/import-contract/spec.md'
 const importSource = 'src/import.js'
 const importTest = 'tests/import.test.mjs'
+const verificationRegistry = 'verify/mandatory.test.mjs'
 const boundary = 'fixture reached P0 whole before P1'
 const digest = (value: unknown): string => contentHash(JSON.stringify(value))
 
@@ -77,6 +78,7 @@ for (const scenario of scenarios) test(
   const sameCommitPolicy = 'sameCommitPolicy' in scenario
   const scopedOracle = 'scopedOracle' in scenario
   const newReviewRule = 'newReviewRule' in scenario
+  const scopedTestDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor === 'equivalent'
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -107,7 +109,20 @@ for (const scenario of scenarios) test(
   write(importSpec, renamed(exportSpec))
   write(importSource, 'export class ImportService {}\n')
   write(importTest, 'import assert from "node:assert/strict"\nimport test from "node:test"\nimport { ImportService } from "../src/import.js"\ntest("import-oracle", () => assert.equal(ImportService.name, "ImportService"))\n')
-  write('.spec/spexcode.json', JSON.stringify({ mainBranch, harnesses: [] }))
+  const registry = (selectors: string[]): string => 'export const suites = [{ id: "VERIFY-IMPORT-01", module: ".", targets: '
+    + JSON.stringify(selectors) + ' }]\n'
+  if (scopedTestDelta) write(verificationRegistry, registry([importTest]))
+  write('.spec/spexcode.json', JSON.stringify({ mainBranch, harnesses: [],
+    ...(scopedTestDelta ? { sync: {
+      version: 'sync-settings-v1', sourcePaths: ['src'], testPaths: ['tests'], readPaths: [verificationRegistry], facts: [],
+      mandatoryTests: [{ verificationId: 'VERIFY-IMPORT-01', testId: 'VERIFY-IMPORT-01', testPath: verificationRegistry }],
+      budget: { mode: 'unlimited' }, verifications: [{
+        definition: { id: 'VERIFY-IMPORT-01', command: ['node', '--test', verificationRegistry], cwd: '.', timeoutMs: 10_000 },
+        environment: { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
+          memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 },
+      }],
+    } } : {}),
+  }))
   git(root, 'init', '-q', '-b', mainBranch)
   const commit = (message: string) => {
     git(root, 'add', '-A')
@@ -171,7 +186,7 @@ for (const scenario of scenarios) test(
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as
             CrossFreezeImpactEvidence['binding'] & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[] }
           owner = material.owner
-          const changedPaths = testDeltaAfter ? [importTest] : unchangedTree ? [] : [importSource, importTest]
+          const changedPaths = testDeltaAfter ? [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])] : unchangedTree ? [] : [importSource, importTest]
           assert.deepEqual(material.changes.map(change => change.path), changedPaths)
           const diff = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
           if (testDeltaAfter) {
@@ -639,9 +654,11 @@ for (const scenario of scenarios) test(
       ? 'code-behavior-cross-freeze-author-v1' : 'code-behavior-identical-author-v1')
     testDeltaAfter = currentInput
     write(importTest, readFileSync(join(root, importTest), 'utf8') + 'test("import-instance-oracle", () => assert.ok(new ImportService() instanceof ImportService))\n')
+    if (scopedTestDelta) write(verificationRegistry, registry([importTest, `${importTest}::import-instance-oracle`]))
     commit('third freeze changes only a business test')
     const finalInput = await captureInputSnapshot(root, { committed: true })
-    assert.deepEqual(git(root, 'diff', '--name-only', currentInput.headCommit, finalInput.headCommit).split('\n'), [importTest])
+    assert.deepEqual(git(root, 'diff', '--name-only', currentInput.headCommit, finalInput.headCommit).split('\n'),
+      [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])])
     reopen()
     active = await admit(finalInput, 'third-initial')
     interruptAfterWhole = true
@@ -651,36 +668,45 @@ for (const scenario of scenarios) test(
     const lastStages = stages(lastAttempt)
     const lastCalls = calls.filter(call => call.freeze === active.id)
     assert.deepEqual(lastCalls.filter(call => call.owner === unaffected).map(call => call.purpose),
-      [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
+      scenario.retainedAuthor === 'equivalent' ? [] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
     assert.deepEqual(lastCalls.filter(call => call.owner === affected).map(call => call.purpose),
       [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_analyze', 'code_behavior_review'])
     const whole = read<CodeBehaviorAnalysis>(lastStages.get('analysis')!.resultRef)
     const retained = whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysis
     assert.ok(retained?.reviewPassed)
-    assert.equal(retained.inheritedReview, undefined)
     assert.deepEqual(retained.traces[0], original.traces[0])
-    assert.equal(retained.traces[1].inputDigest, retained.inputDigest)
-    assert.notEqual(retained.traces[1].sessionId, middleLocal.traces[1].sessionId)
-    assert.equal(retained.crossFreezeAuthor?.version, 'code-behavior-cross-freeze-author-v1')
+    assert.ok(retained.crossFreezeAuthor)
     assert.equal(retained.crossFreezeAuthor.oldOperationId, middle.id)
     assert.equal(retained.crossFreezeAuthor.oldAttemptId, currentAttempt.id)
     assert.deepEqual(retained.crossFreezeAuthor.oldResultRef, currentStages.get(carriedKey)!.resultRef)
     assert.equal(retained.crossFreezeAuthor.oldInputId, oldInput.id)
     assert.equal(retained.crossFreezeAuthor.oldInputDigest, original.inputDigest)
-    assert.deepEqual(retained.crossFreezeAuthor.impactReviewRef, lastStages.get(impactKey)!.resultRef)
-    const impact = read<{ evidence: CrossFreezeImpactEvidence }>(retained.crossFreezeAuthor.impactReviewRef).evidence
-    assert.equal(impact.binding.prior.operationId, middle.id)
-    assert.equal(impact.binding.prior.attemptId, currentAttempt.id)
-    assert.equal(impact.binding.prior.inputId, currentInput.id)
-    assert.deepEqual(impact.binding.prior.approvalRef, currentStages.get(carriedKey)!.resultRef)
-    assert.deepEqual(impact.binding.prior.author, original.traces[0])
-    assert.deepEqual(impact.binding.prior.reviewer, middleLocal.traces[1])
-    assert.notEqual(retained.traces[1].sessionId, impact.trace.sessionId)
-    assert.equal(impact.output.history.previousCommit, currentInput.headCommit)
-    assert.equal(impact.output.history.currentCommit, finalInput.headCommit)
-    assert.equal(impact.verdict, 'reuse')
-    const originalDraft = oldContinuation.drafts.code_behavior_analyze!
-    assert.deepEqual(impactMaterials.get(impact.trace.sessionId), Buffer.from(readStageDraft(commonDir, originalDraft, originalDraft)))
+    if (scenario.retainedAuthor === 'equivalent') {
+      assert.equal(retained.inheritedReview, true)
+      assert.deepEqual(retained.traces[1], middleLocal.traces[1])
+      assert.equal(retained.crossFreezeAuthor.version, 'code-behavior-identical-author-v1')
+      assert.deepEqual(retained.crossFreezeAuthor.inputs.omittedTestPaths, [importTest, verificationRegistry])
+      assert.equal(lastStages.has(impactKey), false)
+    } else {
+      assert.equal(retained.inheritedReview, undefined)
+      assert.equal(retained.traces[1].inputDigest, retained.inputDigest)
+      assert.notEqual(retained.traces[1].sessionId, middleLocal.traces[1].sessionId)
+      assert.equal(retained.crossFreezeAuthor.version, 'code-behavior-cross-freeze-author-v1')
+      assert.deepEqual(retained.crossFreezeAuthor.impactReviewRef, lastStages.get(impactKey)!.resultRef)
+      const impact = read<{ evidence: CrossFreezeImpactEvidence }>(retained.crossFreezeAuthor.impactReviewRef).evidence
+      assert.equal(impact.binding.prior.operationId, middle.id)
+      assert.equal(impact.binding.prior.attemptId, currentAttempt.id)
+      assert.equal(impact.binding.prior.inputId, currentInput.id)
+      assert.deepEqual(impact.binding.prior.approvalRef, currentStages.get(carriedKey)!.resultRef)
+      assert.deepEqual(impact.binding.prior.author, original.traces[0])
+      assert.deepEqual(impact.binding.prior.reviewer, middleLocal.traces[1])
+      assert.notEqual(retained.traces[1].sessionId, impact.trace.sessionId)
+      assert.equal(impact.output.history.previousCommit, currentInput.headCommit)
+      assert.equal(impact.output.history.currentCommit, finalInput.headCommit)
+      assert.equal(impact.verdict, 'reuse')
+      const originalDraft = oldContinuation.drafts.code_behavior_analyze!
+      assert.deepEqual(impactMaterials.get(impact.trace.sessionId), Buffer.from(readStageDraft(commonDir, originalDraft, originalDraft)))
+    }
 
     reopen()
     interruptBeforeP1 = true

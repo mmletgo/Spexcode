@@ -64,6 +64,12 @@ export function frozenSyncCanonicalBranch(snapshot: InputSnapshot): string {
   return `refs/heads/${typeof branch === 'string' ? branch.trim() || 'main' : 'main'}`
 }
 
+export function frozenSyncTestRoles(snapshot: InputSnapshot): Pick<SyncSettings, 'sourcePaths' | 'testPaths' | 'mandatoryTests'> | null {
+  if (readFrozenProjectConfig(snapshot)?.config.sync === undefined) return null
+  const { sourcePaths, testPaths, mandatoryTests } = readSyncSettings(snapshot).settings
+  return { sourcePaths, testPaths, mandatoryTests }
+}
+
 /** 只读取不可变输入内的版本化授权；不猜宿主命令，也不合入本机凭据配置。 */
 export function readSyncSettings(snapshot: InputSnapshot): { settings: SyncSettings; configDigest: string } {
   const frozen = readFrozenProjectConfig(snapshot)

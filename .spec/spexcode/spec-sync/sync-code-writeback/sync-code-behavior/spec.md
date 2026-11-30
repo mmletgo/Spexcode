@@ -17,6 +17,8 @@ related:
 
 跨冻结当前常规 P0 独审的会话和线程也与原独审及影响复核隔离。当前审批和历史适用性分别以各自实际回复绑定。
 
+按 [[cross-freeze-approval]] 已证实差量仅涉及区外测试时，现行审查规则比较可用已核等价的组合树身份替代预检命令内的树实参。正式 Native 请求仍使用当前精确组合树和精确预检命令。
+
 新原生 v6 P0 attempt 冻结 [[sync-code-behavior-author-evidence]] 资格，保持原业务摘要、草稿 schema 与独审请求身份。程序在校验作者稿结构之后、预约独审之前核对证据，旧稿须用同一冻结计划及源码重验。作者证据失败沿原 Git 稿返修，保留其他分区有效批准。
 
 [[sync-p0-review-challenge]] 的非权威诊断仅绑定指定 owner 的新独审 Git context。原业务 inputDigest、待审分析及分析/独审 schema 不因诊断变化。真实独审可驳回质疑并 accept，也可依冻结原件给具体 repair。裁决与 findings 相互矛盾时仅续原候选独审。

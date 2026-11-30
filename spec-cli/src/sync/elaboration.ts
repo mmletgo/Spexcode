@@ -13,7 +13,7 @@ import { contractOmissionBound } from './candidate-review.js'
 import type { GenerationFinding } from './generation-types.js'
 import type { FrozenContracts } from './frozen-contracts.js'
 import { historicalCoverageFinding } from './frozen-contracts.js'
-import { behaviorApprovalCandidateDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalCandidateDigest, behaviorApprovalTreeDigest, type TestProjection } from './cross-freeze-approval.js'
 import type { CodeBehaviorEvidence } from './writeback-types.js'
 import type { HistoricalCoverageCheck } from './historical-coverage.js'
 import { posix } from 'node:path'
@@ -44,6 +44,7 @@ export function elaborationApprovalCandidateDigest({ inputDigest: _inputDigest, 
 export function elaborationApprovalRequestDigest(
   commonDir: string, request: ElaborationApprovalRequest, inputDigest: string, history: NonNullable<ElaborationInput['historyInput']>,
   partitionBinding: ElaborationPartitionBinding, analysis: CodeBehaviorEvidence | undefined, draft: Pick<StageDraftBinding, 'path' | 'ownerDigest' | 'schemaDigest'>,
+  projection?: TestProjection,
 ): string | null {
   const { worktree } = request
   if (!worktree || Boolean(partitionBinding.analysisRef) !== Boolean(analysis)
@@ -94,13 +95,14 @@ export function elaborationApprovalRequestDigest(
       return { ...scope, parent: parent.phase === 'interface_seed' && parent.structurePassed && parent.reviewPassed && candidate
         ? elaborationApprovalCandidateDigest(candidate) : parentResultRef }
     }
-    editor = { ...values, seed: { tree: inputTree.tree, mode: inputTree.mode }, authorizedChanges: normalizeAuthorization(authorizedChanges),
+    editor = { ...values, seed: { tree: projection ? behaviorApprovalTreeDigest(inputTree.tree, projection) : inputTree.tree, mode: inputTree.mode }, authorizedChanges: normalizeAuthorization(authorizedChanges),
       inheritedAuthoredParentScope: inheritedAuthoredParentScope?.map(normalizeParent) }
     prefix = prefix.replace(/(草稿由程序写入。运行 [^\n]+) inspect /, (_, command: string) => `${command.replace(`'${worktree.baseCommit}'`, "'SEED_COMMIT'")} inspect `)
   }
   taskAndInstructions = [JSON.stringify({ ...task, partitionBinding: partition, analysis: analysis && behaviorApprovalCandidateDigest(analysis.analysis),
     authorizedChanges: normalizeAuthorization(task.authorizedChanges) }), ...instructions].join('\n')
-  const objects = entries.filter(entry => entry.path !== analysisPath && entry.path !== editorEntry?.path).map(({ path, oid, mode }) => ({ path, oid, mode }))
+  const objects = entries.filter(entry => entry.path !== analysisPath && entry.path !== editorEntry?.path && !projection?.paths.has(entry.path))
+    .map(({ path, oid, mode }) => ({ path, oid, mode }))
   return digest({ purpose: request.purpose, mode: worktree.mode, schema: request.schema, prompt: [prefix, taskAndInstructions], editor, objects })
 }
 
@@ -1479,7 +1481,7 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
           const inherited = reviewRequest && originalApproval
             && originalApproval.candidate === elaborationApprovalCandidateDigest(round.candidate)
             && originalApproval.reviewDigest === elaborationApprovalRequestDigest(input.historyInput!.source.commonDir, reviewRequest,
-              inputDigest, input.historyInput!, input.partitionBinding!, input.analysis, draftBinding)
+              inputDigest, input.historyInput!, input.partitionBinding!, input.analysis, draftBinding, originalApproval.testProjection)
             && originalApproval.trace.sessionId !== round.traces[0].sessionId && originalApproval.trace.threadId !== round.traces[0].threadId
             && !input.analysis?.analysis.traces.some(trace => trace.sessionId === originalApproval.trace.sessionId || trace.threadId === originalApproval.trace.threadId)
             ? originalApproval : undefined
