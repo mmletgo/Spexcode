@@ -513,7 +513,7 @@ function checkInput(input: ElaborationInput): void {
 }
 
 function incrementalDraftPlan(input: ElaborationInput, inputDigest: string, binding: StageDraftBinding): string {
-  const { signal: _signal, files: _files, model: _model, effort: _effort, incrementalDraft: _incrementalDraft,
+  const { signal: _signal, files: _files, model: _model, effort: _effort, incrementalDraft: _incrementalDraft, crossFreezeDraftRepair: _crossFreezeDraftRepair,
     maxRepairs: _maxRepairs, maxCalls: _maxCalls, totalTimeoutMs: _totalTimeoutMs, timeoutMs: _timeoutMs, ...frozen } = input
   return JSON.stringify({ version: 'incremental-elaboration-draft-v1', inputDigest, binding, input: frozen })
 }
@@ -1275,8 +1275,11 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
   const reviewRejection = rejected ?? (settledBindingRejection ? undefined : settledReview?.previousRejection)
   const operatorDiagnostic = settledReview?.operatorDiagnostic
   const operatorReview = settledReview?.kind === 'operator-challenge'
+  let crossFreezeRepairSeed = false
   const generationPrompt = (): string => {
-        const nativeGenerationInstructions = draftMode ? `${draftMaterial?.sourceKind === 'physical_draft' ? '已认证停止的旧工作树中明确未批准的物理草稿已按原字节复制；它未提交，不是历史Git稿、Native final或批准，须在原文件续修、正常提交并重新独审。' : draftMaterial?.sourceKind === 'stopped_git_draft' ? '已认证停止的旧工作树中，唯一授权草稿的真实Git提交已按原字节复制；该稿未批准，不是Native成功回执，须在原文件续修、正常提交并重新独审。' : draftMaterial?.sourceKind === 'native_output' ? '旧只读Native成功结构化输出已认证并序列化为当前临时材料；它不是历史Git草稿或新批准，须沿该文件核实并续修。' : ''}细化本区规格，草稿文件=${draftBinding.path} 。${draftSource === undefined ? '首次实际创建该文件。' : '已有草稿已复制到当前seed；在原文件上继续编辑修复，不从零重答。'}文件正文使用elaboration-target-rows-v3业务行JSON，由程序渲染Markdown。只可修改此草稿，Spec、源码、全部测试及其他owner文件保持不变。正常git add和git commit并保持clean；核实无需改正文时允许正常git commit --allow-empty，hooks保留，不要造业务diff。旧草稿仅是非权威材料，须以当前raw、祖先接口、代码及授权重新核实，旧accept不继承。` : '只读细化本区规格，按elaboration-target-rows-v3返回目标targetIndex的业务行差量，由程序渲染完整Markdown，不直接改文件。'
+    const crossFreezeRepairInstructions = crossFreezeRepairSeed && !draft
+      ? '本轮从经独立影响复核的非权威历史稿原字节续稿。按当前已审父接口和冻结授权核实下列悬空引用并定向修复，保留其余业务行、稳定ID及已有源码和测试绑定。' : ''
+    const nativeGenerationInstructions = draftMode ? `${crossFreezeRepairInstructions}${draftMaterial?.sourceKind === 'physical_draft' ? '已认证停止的旧工作树中明确未批准的物理草稿已按原字节复制；它未提交，不是历史Git稿、Native final或批准，须在原文件续修、正常提交并重新独审。' : draftMaterial?.sourceKind === 'stopped_git_draft' ? '已认证停止的旧工作树中，唯一授权草稿的真实Git提交已按原字节复制；该稿未批准，不是Native成功回执，须在原文件续修、正常提交并重新独审。' : draftMaterial?.sourceKind === 'native_output' ? '旧只读Native成功结构化输出已认证并序列化为当前临时材料；它不是历史Git草稿或新批准，须沿该文件核实并续修。' : ''}细化本区规格，草稿文件=${draftBinding.path} 。${draftSource === undefined ? '首次实际创建该文件。' : '已有草稿已复制到当前seed；在原文件上继续编辑修复，不从零重答。'}文件正文使用elaboration-target-rows-v3业务行JSON，由程序渲染Markdown。只可修改此草稿，Spec、源码、全部测试及其他owner文件保持不变。正常git add和git commit并保持clean；核实无需改正文时允许正常git commit --allow-empty，hooks保留，不要造业务diff。旧草稿仅是非权威材料，须以当前raw、祖先接口、代码及授权重新核实，旧accept不继承。` : '只读细化本区规格，按elaboration-target-rows-v3返回目标targetIndex的业务行差量，由程序渲染完整Markdown，不直接改文件。'
     const verificationRepair = (nativeGenerationGuidance === ELABORATION_GENERATION_GUIDANCE_V4 || nativeGenerationGuidance === ELABORATION_GENERATION_GUIDANCE) && draftSource !== undefined && !input.readonlySpecRepair
       ? sharedVerificationRepairInstructions(input, targetBindings, verificationRepairErrors) : ''
     const applicabilityInstructions = draftMode && input.applicabilityGuidance === 'root-summary-v1'
@@ -1316,11 +1319,20 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
         const candidate = renderElaboration(input, generated, inputDigest)
         const checked = checkCandidate(input, candidate, inputDigest, { partitionSealFiles })
         const coverage = projectContractCoverage(checked.graph)
+        const blocking = checked.findings.filter(issue => repairRequired(issue, coverage))
         if ((!crossFreezeAuthor.approval || crossFreezeAuthor.approval.candidate === elaborationApprovalCandidateDigest(candidate))
-          && !checked.findings.some(issue => repairRequired(issue, coverage))) {
+          && !blocking.length) {
           retryReview = { output, errors: [], round: { index: 0, draft: crossFreezeAuthor.draft, crossFreezeAuthor: crossFreezeAuthor.proof,
             output: crossFreezeAuthor.receipt, candidate, candidateDigest: digest(candidate), findings: [], reviewOutput: null, review: null, traces: [crossFreezeAuthor.trace] } }
           draftSource = crossFreezeSource
+        } else if (ordinaryCrossFreezeAuthor && input.crossFreezeDraftRepair === 'dangling-reference-v1' && input.phase === undefined
+          && crossFreezeAuthor.proof.version === 'elaboration-cross-freeze-author-v1' && blocking.length
+          && (editor || draftVerificationOwnershipMatches(input, output as GeneratedTargetElaboration))
+          && blocking.every(issue => issue.code === 'dangling-reference' && input.targets.some(target =>
+            target.path === issue.path && target.nodeId === issue.nodeId && targetHasCurrentChanges(input, target)))) {
+          crossFreezeRepairSeed = true
+          draftSource = crossFreezeSource
+          repairContext = JSON.stringify(blocking)
         }
       }
     }
@@ -1482,6 +1494,7 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
           const reviewer = round.traces[1]
           const previousTraces = [round.traces[0], ...result.rounds.slice(0, -1).flatMap(previous => previous.traces),
             ...runtimeDiagnostics?.round.traces ?? [], ...(inherited ? [] : crossFreezeAuthor?.independentOf ?? []), ...prior?.traces ?? [],
+            ...(crossFreezeRepairSeed && crossFreezeAuthor ? [crossFreezeAuthor.trace] : []),
             ...input.analysis?.analysis.traces ?? [], ...(settledReview ? [runtimeDiagnostics!.failure] : []),
             ...gapRepair ? [...gapRepair.reviewTraces, ...gapRepair.aggregate.rounds.flatMap(round => round.traces)] : []]
           if (previousTraces.some(trace => trace.sessionId === reviewer.sessionId || trace.threadId === reviewer.threadId)) {

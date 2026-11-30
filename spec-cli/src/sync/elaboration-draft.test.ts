@@ -640,6 +640,7 @@ ${f.input.intent.rawSource}
 
 test('跨冻结P1只派发当前只读独审并保持旧Git原稿、回执、trace和影响引用', async t => {
   const f = await crossFreezeAuthorFixture(t)
+  f.current.crossFreezeDraftRepair = 'dangling-reference-v1'
   const old = JSON.stringify(f.old)
   const result = await elaborate(f.current, {
     loadCrossFreezeAuthor: (inputDigest, binding) => {
@@ -676,6 +677,7 @@ test('跨冻结P1只派发当前只读独审并保持旧Git原稿、回执、tra
 
 test('跨冻结P1的原稿缺少当前必建目标时从正常作者开始', async t => {
   const f = await crossFreezeAuthorFixture(t, true)
+  f.current.crossFreezeDraftRepair = 'dangling-reference-v1'
   const run = f.run((_request, workspace, draftPath) => {
     assert.throws(() => readFileSync(join(workspace, draftPath), 'utf8'), { code: 'ENOENT' })
     const fullDraft = draftRows(f.input.targets[0].source!)

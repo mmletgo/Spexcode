@@ -32,6 +32,8 @@ writer92 追加无 DDL 标记，保护 [[sync-coordinator]] 的 `verified-delive
 
 writer93 追加无 DDL 标记，保护 [[cross-freeze-approval]] 在连续冻结之间承接原作者稿的影响复核证明。升级先停写并结算资源，保存一致 writer92 的 SQLite online backup 和配套 enabled、Git、CAS。既有单跳影响审查及原 Native 身份按原件核验。回滚先结算新版资源，再恢复整套一致备份和原检查点。
 
+writer94 追加无 DDL 标记，保护 [[sync-elaboration]] 的跨冻结悬空引用续稿方式。仅在新 Native attempt 的草稿协议中冻结该字段，字段缺席时重放原请求和原 Git 材料。升级先停写并结算资源，保存与实际旧 writer 一致的 SQLite online backup 和配套 enabled、Git、CAS，按顺序应用缺少的版本围栏。回滚先结算新版资源，再恢复整套一致备份和原检查点。
+
 writer84 追加无 DDL 标记，保护 [[sync-coordinator]] 从已结算正式重试祖先认证的跨冻结 P0 原作者证据。升级先停写并结算旧会话，保存一致 writer83 SQLite online backup 及配套 enabled 和 Git/CAS，沿原冻结检查点恢复。回滚先结算新版，再恢复升级前整套备份和原检查点。
 
 writer83 追加无 DDL 标记，保护 [[sync-elaboration]] 的精简原生请求协议与只读分析附件。升级先停写并结算旧会话，保存一致 writer82 SQLite online backup 及配套 enabled 和 Git/CAS。回滚先结算新版，再恢复原备份及检查点。
