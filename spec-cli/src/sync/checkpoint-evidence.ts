@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { assertRejectedOutput, isManagedReservationRejection, structuredDispatchUnstarted, structuredExecutionPolicy, type RejectedStructuredOutput, type StructuredExecution } from '../session-structured-policy.js'
 import { nativeWorktreePrompt } from '../native-worktree-runtime.js'
-import { assertGrokRejectedFinalSource, assertGrokUnpublishedExitSource, isGrokNativeExitFailure } from '../grok-structured.js'
+import { assertGrokRejectedFinalSource, assertGrokUnpublishedExitSource, isGrokNativeExitFailure, isGrokPeriodicObservationFailure } from '../grok-structured.js'
 import { assertCursorRejectedFinalSource } from '../cursor-structured.js'
 import { assertCodexRejectedFinalSource } from '../codex-native-worktree-structured.js'
 import { readSessionCreateTermination, sessionIdForCreateKey } from '../sessions.js'
@@ -166,16 +166,29 @@ export function authenticateNativeFailure(store: SyncStore, operation: SyncOpera
   const unpublishedGrokQuota = allowStoppedSource && request.purpose === 'elaboration_review' && request.worktree?.mode === 'read'
     && managedRoute(request.model)?.vendor === 'grok' && failure.code === 'provider_quota_exhausted'
     && failure.threadId === undefined && failure.turnId === undefined
-  const unpublishedGrok = interruptedGrokReview || unpublishedGrokQuota || allowStoppedSource && request.model?.startsWith('grok:') && isGrokNativeExitFailure(failure)
+  const periodicGrokReview = allowStoppedSource && request.purpose === 'elaboration_review' && request.worktree?.mode === 'read'
+    && request.model?.startsWith('grok:') === true && isGrokPeriodicObservationFailure(failure)
+    && failure.threadId === undefined && failure.turnId === undefined
+  const unpublishedGrok = interruptedGrokReview || unpublishedGrokQuota || periodicGrokReview || allowStoppedSource && request.model?.startsWith('grok:') && isGrokNativeExitFailure(failure)
     && (request.worktree?.mode === 'edit' && (request.purpose === 'code_behavior_analyze' || request.purpose === 'elaboration_generate')
       || request.worktree?.mode === 'read' && request.purpose === 'elaboration_review')
   const sameIdentity = (slot: string | null, expected?: string): boolean => slot === expected || !!unpublishedGrok && slot === null && expected === undefined
   const bound = (item: NativeRunCheckpoint): boolean => item.operationId === operation.id && item.attemptId === origin.id && item.inputId === operation.input.id && item.candidateDigest === plan.candidateDigest && item.candidateDigest === resource.plan.candidateDigest && item.requestDigest === plan.requestDigest && item.expectedSessionId === plan.expectedSessionId && item.session.sessionId === plan.expectedSessionId && sameIdentity(item.session.threadId, failure.threadId) && sameIdentity(item.session.turnId, failure.turnId)
-  const observedFailure = resource.checkpoints.some(item => {
-    const observed = read<NativeRunCheckpoint>(item.checkpointRef)
+  const unpublishedObservation = (observed: NativeRunCheckpoint): boolean => observed.phase === 'created' && observed.schemaVersion === 1
+    && observed.nativeCallRequested === true && observed.nativeStarted === false && observed.status === undefined
+    && !observed.result && !observed.failure && !observed.stop && !observed.creationTermination
+  const failedIndex = resource.checkpoints.findIndex(({ phase, checkpointRef }) => {
+    const observed = read<NativeRunCheckpoint>(checkpointRef)
     return bound(observed) && observed.nativeState === 'failed'
-      && (!unpublishedGrokQuota || item.phase === 'created' && observed.phase === 'created' && observed.nativeCallRequested)
+      && (!unpublishedGrokQuota || phase === 'created' && observed.phase === 'created' && observed.nativeCallRequested)
+      && (!periodicGrokReview || phase === 'created' && unpublishedObservation(observed))
   })
+  const observedFailure = failedIndex >= 0
+  if (periodicGrokReview && (!observedFailure || !resource.checkpoints.slice(0, failedIndex).some(({ phase, checkpointRef }) => {
+    if (phase !== 'created') return false
+    const observed = read<NativeRunCheckpoint>(checkpointRef)
+    return bound(observed) && observed.nativeState === 'running' && unpublishedObservation(observed)
+  }))) fail('Grok 周期观测失败缺少原未发布独审的运行及失败观察')
   if (interruptedReview && !resource.checkpoints.some(({ phase, checkpointRef }) => {
     if (phase !== 'created') return false
     const observed = read<NativeRunCheckpoint>(checkpointRef)
@@ -193,6 +206,8 @@ export function authenticateNativeFailure(store: SyncStore, operation: SyncOpera
   if (allowStoppedSource && state.cancellation?.nativeStopped && resource.phase === 'removed' && !isDeepStrictEqual(checkpoint.stop, { sessionId: plan.expectedSessionId, state: state.state, ...(!unpublishedGrok || state.threadId !== undefined ? { threadId: state.threadId } : {}), ...(!unpublishedGrok || state.turnId !== undefined ? { turnId: state.turnId } : {}), nativeStopped: true, acknowledged: state.cancellation.acknowledged, nativeStatus: state.cancellation.nativeStatus, ...(state.cancellation.error ? { error: state.cancellation.error } : {}) })) fail('失败的checkpoint与canonical停止原值不一致')
   if (allowStoppedSource && dispatch.session && (dispatch.session.sessionId !== checkpoint.session.sessionId || dispatch.session.threadId !== null && dispatch.session.threadId !== checkpoint.session.threadId || dispatch.session.turnId !== null && dispatch.session.turnId !== checkpoint.session.turnId)) fail('停止来源缺少原派发的精确 Native 身份')
   if (allowStoppedSource && (state.state !== 'cancelled' && !(state.state === 'failed' && observedFailure) || resource.phase !== 'removed' || state.cancellation?.nativeStopped !== true)) fail('停止来源须有原正式取消或已认证失败及资源停止证明')
+  if (periodicGrokReview && (!record.stopped || checkpoint.nativeCallRequested !== true || checkpoint.nativeStarted !== false))
+    fail('Grok 周期观测失败缺少原独审的正式停止登记')
   if (interruptedGrokReview || unpublishedGrokQuota) {
     if (checkpoint.nativeStarted !== false || record.harness !== 'grok-structured' || !record.stopped || resource.checkpoints.some(({ checkpointRef }) => {
       const observed = read<NativeRunCheckpoint>(checkpointRef)

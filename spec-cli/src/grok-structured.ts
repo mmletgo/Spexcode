@@ -63,6 +63,8 @@ const replay = grokReplay as {
 }
 const { stopMs: STOP_MS, nativeShutdownGraceMs: NATIVE_SHUTDOWN_GRACE_MS } = replay.grokSettlementTiming
 export const { isGrokNativeExitFailure } = replay
+export const isGrokPeriodicObservationFailure = (failure: { code?: string; message?: string }): boolean =>
+  failure.code === 'failed' && failure.message === NATIVE_PERIODIC_OBSERVATION_FAILURE.grok
 const sha256 = (bytes: string | Buffer): string => createHash('sha256').update(bytes).digest('hex')
 const digest = (value: unknown): string => sha256(JSON.stringify(value))
 const pending = (message: string): StructuredSessionError => new StructuredSessionError('cancellation_pending', message)
@@ -183,8 +185,11 @@ export function assertGrokUnpublishedExitSource(id: string, prompt: string, exec
   const byControl = terminal !== 'failed'
   const state = terminal === 'cancelled' ? 'cancelled' : 'failed'
   const code = terminal === 'quota' ? 'provider_quota_exhausted' : undefined
+  const failure = { code: 'failed', message: execution.error }
+  const observedFailure = isGrokNativeExitFailure(failure)
+    || purpose === 'elaboration_review' && isGrokPeriodicObservationFailure(failure)
   if (!realm || !native || native.root !== join(realm, id) || execution.state !== state || execution.errorCode !== code
-    || (byControl ? mode !== 'read' || execution.cancellation?.reason !== 'cancelled' : !isGrokNativeExitFailure({ code: 'failed', message: execution.error }))
+    || (byControl ? mode !== 'read' || execution.cancellation?.reason !== 'cancelled' : !observedFailure)
     || execution.worktree?.mode !== mode || execution.purpose !== purpose || !execution.turnStartRequested
     || execution.threadId !== undefined || execution.turnId !== undefined || native.turnId !== undefined || execution.rejectedOutput || execution.resultWorktree || execution.failedWorktree
     || execution.output !== undefined || execution.resultDigest !== undefined || execution.cancellation?.nativeStopped !== true

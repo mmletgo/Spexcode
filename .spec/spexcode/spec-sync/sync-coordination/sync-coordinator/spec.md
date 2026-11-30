@@ -71,6 +71,8 @@ P1 局部结构已通过，独审在原生会话启动前失败时，沿 [[sync-
 
 原 P1 Grok 只读独审在公开回合前达到正式额度结算时，沿 [[sync-checkpoint-evidence]] 认证原失败、空槽、停止和同树归档，再用实际失败会话向 Manager 取得同组后继。只续原 Git 候选的独审。
 
+Grok 精确周期进程观测故障须以原 `failed` 类型、实际启动、正式停止和未发布身份通过 [[sync-checkpoint-evidence]] 与 [[grok-structured-runtime]]。只读归档提交的唯一直接父为原审查 seed，整树相同。原候选通过结构且原作者、JSON 稿及冻结输入全部匹配时，只重新独审该候选。缺证、未知停止或归档失配阻止派发，原失败继续留存。
+
 [[sync-p1-review-challenge]] 核验当前暂停操作的冻结读集、局部阶段、原分区计划、结构已通过的 candidate、原 Git 作者和已完成的真实独立拒绝。复审证据路径须存在于原候选只读树。恢复时重新绑定当前分区的输入摘要和授权，指定分区从同一候选的只读独审开始。
 
 P1 只读独审的托管额度失败按各分区的正式失败与停止记录处理。可自动恢复的尝试完成资源结算后，由同一 operation 的新尝试重核结构已通过的原 Git 草稿、候选摘要、只读 seed、schema 及业务范围，再派发不同会话的独审。[[sync-native-run]] 只给该独审使用实际失败会话的后继。其他分区及其已通过阶段继续沿原结果。组内无可用后继或 Manager 暂不可达时保留原候选及失败原因，后续正式恢复沿同一原稿与额度记录续审。其他分区阻断整个 operation 时，正式恢复仍按本分区原记录认定续审资格。 普通正式重试遇到组内没有后继或 Manager 暂不可达且该 owner 未派发时，下一次正式重试沿祖先保留的原额度失败 resultRef、候选和作者身份继续。原件失配时阻止该 owner 派发。
@@ -238,6 +240,8 @@ new tagged whole current/latestApproved接受先核原source协议；单体用�
 格式拒稿收尾附带的可选 `failedWorktree` 继续作为失败原件。只读请求的见证须与 canonical Native、正式 checkpoint 及原会话路径逐值一致，并通过既有 Git seed 校验，证明实际 HEAD/tree 未变化。同一候选仅续独审继续保留该见证、完整拒稿及原失败；原历史无见证保持缺席。见证失配、源码或候选变化、未知停止及非格式失败仍由原认证门拒绝。
 
 分区 P1 的整轮曾因 `cancellation_pending` 归为 `unsupported` 时，正式结算全部资源后，可恢复同 operation 内已经完成独审但只因 `review_scope` 或 `review_binding` 被拒的局部候选。沿原仅续审入口核同一分区、冻结输入、P0、候选、较新生成及两份原 Native 追踪，原独审须有正式已完成只读请求见证。新独审前保留同一 Git 稿和原失败原件。尚未结算、已重新生成、结构错误或合法业务发现不取得该项续审资格。
+
+普通 Native P1 叶按 [[sync-elaboration]] 判定为纯 `review_implementation_binding` 拒绝后，同 operation 后继尝试与同冻结的正式 retryOf 仅派新独审。核对原冻结分区计划、P0、基线、组合输入、候选摘要、原作者 Git 提交及 canonical Native 生成与完整只读审查，须有正式结算资源和原审查实际 Git 树见证。证据缺失以 `review_retry_binding` 阻止派发。保留原候选、作者、审查与失败；新结论照原结构和业务门禁。已启用 scope-v2 的父接口共用原件认证，历史父接口策略沿原冻结协议。
 
 新Native P1在首次实际派发前冻结`elaboration-draft-v1`阶段标记；已冻结或仅reserved的旧P1请求没有该标记时保持原prompt/schema/模式，不补签新协议。草稿loader与原严格accept/repairSeed loader分离：只从当前operation或正式retryOf祖先、已结算attempt、原stage/readSet/selection的对应owner读取Git草稿引用或旧认证原件的临时材料，父context导致的局部inputDigest变化不丢草稿，但不能复用旧批准。非权威材料优先保原精确partitionStage；只有完整baseline/readSet/selection原件经既有stageSelectionMatches证明同source、旧binding逐字保留且新增资源全null时，才可跨合法P1扩域继承正式草稿。无baseline的旧路径仍精确匹配，不向缺席字段补签；纯控制attempt没有正式draft时跳过，advisory不能补权。原owner/schema/path/ref/Git与写范围重验后，仅将原JSON字节overlay到当前seed，不迁旧树、旧摘要或accept。原件及Native身份、失败/候选/review字段不改写；当前fence只登记provenance。新草稿正文不成为JSON checkpoint artifact，不进入raw role；新增持久字段的上线须配套sync writer v22围栏拒绝旧v21 writer、停稳资源和完整备份，回滚恢复一致旧库及原Git/evidence/CAS字段，不靠删除marker。
 

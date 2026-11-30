@@ -266,6 +266,25 @@ test('Native完整P1独审逐项核对冻结VERIFY实际执行并覆盖AC断言'
   assert.doesNotMatch(f.requests[1].prompt, /TR.from、TR.event/)
 })
 
+test('Native完整P1的真实只读实现缺口保持返修', async t => {
+  const f = await fixture(t)
+  const input = { ...f.input, files: new Map([['tests/export.test.mjs', readFileSync(join(f.root, 'tests/export.test.mjs'), 'utf8')]]) }
+  const output = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{
+    code: 'implementation-review', kind: 'repair', affectedIds: ['AC-EXPORT-03'], message: '导出结果与验收不符',
+    evidence: 'tests/export.test.mjs#AC-EXPORT-03 对重复完成后查询首次结果的断言失败', decision: '保留验收，修复导出结果',
+  }] }
+  const run = f.run(() => JSON.stringify(rows))
+  const result = await elaborate(input, { runner: async request => {
+    const session = await run(request)
+    return request.purpose === 'elaboration_review' ? { ...session, output, resultDigest: contentHash(JSON.stringify(output)) } : session
+  } })
+  assert.equal(result.structurePassed, true)
+  assert.equal(result.reviewPassed, false)
+  assert.equal(result.failure?.code, 'repair_budget_exhausted')
+  assert.deepEqual(result.rounds[0].findings.filter(issue => issue.severity === 'error').map(issue => issue.code), ['readonly_implementation_gap'])
+  assert.deepEqual(f.requests.map(request => request.purpose), ['elaboration_generate', 'elaboration_review', 'elaboration_generate', 'elaboration_review'])
+})
+
 for (const inherited of [false, true]) test(`Native完整P1的VERIFY冻结登记按只读父接口决定是否声明 inherited=${inherited}`, async t => {
   const f = await fixture(t), [target] = f.input.targets
   const verification = { id: 'VERIFY-EXPORT-01', command: ['node', '--test', 'tests/export.test.mjs'], cwd: '.', timeoutMs: 10000 }
@@ -1064,7 +1083,7 @@ for (const variant of ['scope-only', 'mixed'] as const) test(`Native纯父接口
   }
   const { prompt, schema, worktree } = originalReviewRequest
   const completedReviewDiagnostics = {
-    ...repairDiagnostics, settledReview: { kind: 'parent-implementation-binding' as const, prompt, schema, worktree },
+    ...repairDiagnostics, settledReview: { kind: 'implementation-binding' as const, prompt, schema, worktree },
   }
   const next = { ...input, requestKey: 'parent-interface-scope-v2', parentInterfaceReview: 'scope-v2' as const }
   const newText = JSON.stringify(draftRows(built.replace('保留已有导出结果', '重复请求时保留首次结果且不得覆盖')))

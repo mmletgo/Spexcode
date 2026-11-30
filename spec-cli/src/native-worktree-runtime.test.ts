@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { hostProcessAdapter, processStartToken, writeDetachedRuntimeReceipt } from '@spexcode/spec-core'
-import { assertNativeWorktreeSeed, assertNativeWorktreeResult, nativeWorktreeResult, nativeWorktreePrompt, sampleNativeWorktreeProcesses, nativeWorktreeProcessesStopped, classifyNativeWorktreeOrphans } from './native-worktree-runtime.js'
+import { assertNativeWorktreeSeed, assertNativeWorktreeResult, nativeWorktreeResult, nativeWorktreePrompt, sampleNativeWorktreeProcesses, nativeWorktreeProcessesStopped, classifyNativeWorktreeOrphans, periodicNativeWorktreeSampler } from './native-worktree-runtime.js'
 import { loadClaudeNativeAdapter, claudeStructuredTurn, observeClaudeWorktreeMissingFinal, stopClaudeStructuredTurn } from './claude-structured.js'
 import { zcodeWorktreePermission, loadZCodeNativeAdapter, zcodeStructuredTurn, zcodeCapability, zcodeNativeSelection, type ZCodeStructuredExecution } from './zcode-structured.js'
 import { spawnSync } from 'node:child_process'
@@ -142,6 +142,32 @@ test('cwd deadline rejects without close and keeps probe debt until the actual c
   f.groupGone()
   assert.equal((await classifyNativeWorktreeOrphans(f.plan)).pending.length, 1, '自有probe整组确证gone后可以重新真实观察')
   assert.equal(f.state().maximum, 1)
+})
+
+test('periodic observation reports the timed-out probe and the expired recovery window', async t => {
+  const f = controlledCwdProbe(t, false)
+  const warnings: string[] = []
+  t.mock.method(console, 'warn', (line: string) => { warnings.push(line) })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  let failure: unknown
+  const sample = periodicNativeWorktreeSampler({ ...f.plan, pid: 999992 }, () => false, error => { failure = error })
+  sample()
+  await f.ready
+  t.mock.timers.tick(10_000)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  t.mock.timers.tick(10_020)
+  sample()
+  assert.ok(failure instanceof StructuredSessionError)
+  assert.equal(failure.code, 'cancellation_pending')
+  const [warning] = warnings
+  assert.equal(warnings.length, 1)
+  assert.match(warning, /^spex native-process-observation /)
+  const body = JSON.parse(warning.slice('spex native-process-observation '.length))
+  assert.equal(body.first.reason, 'probe-deadline')
+  assert.equal(body.first.probe, 'lsof')
+  assert.equal(body.last.reason, 'probe-deadline')
+  assert.equal(body.recoveryOverdueMs, 20)
+  assert.equal(warning.includes(f.plan.root), false)
 })
 
 test('same-root sampling, classification and final stop serialize and preserve sticky evidence', async t => {

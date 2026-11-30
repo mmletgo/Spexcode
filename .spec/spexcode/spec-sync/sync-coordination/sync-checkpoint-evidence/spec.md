@@ -70,3 +70,5 @@ Codex 的原生工作树格式拒绝沿 [[codex-native-worktree-structured]] 冷
 同一新Git材料观察接缝接受有原failed资源观察的canonical failed，或已正式cancelled的历史记录；两者均强核原完整绑定、removed及stop全字段一致。failed 不得用 allowStoppedSource 绕过原 failed 观察；cancelled允许原失败未被旧版观察，不回签旧failed。具体ZCode任务/原公开终态认证及材料选择仍由adapter/coordinator负责，该认证不授格式、raw、output、成功或自动重试。
 
 Grok P0 分析、完整 P1 细化生成及 P1 只读独审在未公开线程或回合时逾期退出，原派发与资源中的空槽和 canonical record 中的缺席表示同一身份状态。已停止的编辑任务材料和已停止独审的继续资格均要求原 failed 观察、正式 removed、精确停止和完整身份。成功结果及不可信 final 仍各有独立认证。
+
+Grok P1 只读独审的精确周期进程观测故障按原派发核对 `created/running`、`created/failed` 和 `removed/failed`。原回合未公布，canonical Native 启动与停止、正式资源和原失败逐值对应。前两条观察必须属于同一未发布调用，后续结算独自不能替代原运行或失败观察。
