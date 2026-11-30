@@ -1368,7 +1368,7 @@ function interpretClaudeStreamEvent(event, options) {
   }
 }
 function connectClaudeStructuredStream({ stdin, stdout }, options, callbacks) {
-  let matchedEcho = false, matchedTerminal = false, ordinal = 0, work = Promise.resolve();
+  let matchedEcho = false, matchedTerminal = false, closingInit = false, ordinal = 0, work = Promise.resolve();
   const policy = { ...options, allowedTools: options.worktree ? void 0 : CLAUDE_FROZEN_TOOLS };
   let initObservation;
   let interruptId;
@@ -1382,7 +1382,17 @@ function connectClaudeStructuredStream({ stdin, stdout }, options, callbacks) {
       const observation = claudeProtocolObservation(event, observed);
       if (observation) callbacks.onObservation(observation);
       const rootEvent = event.parent_tool_use_id === void 0 || event.parent_tool_use_id === null;
-      if (matchedTerminal && rootEvent && initObservation?.toolsDigest && observation?.kind === "init" && observation.uuid && observation.sessionId === initObservation.sessionId && observation.modelDigest === initObservation.modelDigest && observation.toolsDigest === initObservation.toolsDigest) return;
+      if (matchedTerminal && rootEvent && initObservation?.toolsDigest && observation?.kind === "init" && observation.uuid && observation.sessionId === initObservation.sessionId && observation.modelDigest === initObservation.modelDigest && observation.toolsDigest === initObservation.toolsDigest) {
+        closingInit = true;
+        return;
+      }
+      if (matchedTerminal && observation?.kind === "result") {
+        if (closingInit && rootEvent && observation.sessionId === options.sessionId && observation.uuid && observation.subtype === "success" && observation.isError === false && !observation.structuredOutputOwn && !Object.hasOwn(event, "user_message_uuid") && !Object.hasOwn(event, "user_message_uuids")) {
+          closingInit = false;
+          return;
+        }
+        throw new ClaudeNativeProtocolError("stale_result", "Claude emitted an unexpected result after the exact original terminal");
+      }
       const projection = interpretClaudeStreamEvent(event, { ...policy, hasInit: initObservation !== void 0, interruptId });
       if (!projection) return;
       if (projection.kind === "init") initObservation = observation;
