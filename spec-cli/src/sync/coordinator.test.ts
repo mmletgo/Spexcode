@@ -53,7 +53,7 @@ import { prepareSpecBodyEdit } from '../spec-body-edit.js'
 import { adaptElaborationNativeOutput } from '../../test/elaboration-native-output.js'
 import { pinZCodeToolPolicy, rejectedFinalOutput, StructuredSessionError, structuredExecutionPolicy, structuredRealmRoot } from '../session-structured-policy.js'
 import { stopClaudeStructuredTurn } from '../claude-structured.js'
-import { nativeWorktreePrompt, nativeWorktreeResult, sampleNativeWorktreeProcesses } from '../native-worktree-runtime.js'
+import { NATIVE_PERIODIC_OBSERVATION_FAILURE, nativeWorktreePrompt, nativeWorktreeResult, sampleNativeWorktreeProcesses } from '../native-worktree-runtime.js'
 import { cancelStructuredSession, SettledSessionCreateTimeoutError } from '../session-structured.js'
 import { FROZEN_READ_MAX_BYTES, FROZEN_READ_TOOL, freezeContext, prepareFrozenPrompt, proveFrozenReads, readFrozenManifest, readFrozenRange, type FrozenNativeItem } from '../frozen-context.js'
 import { readStageDraft, stageDraftEditorPath, stageWorktree } from './stage-worktree.js'
@@ -2218,10 +2218,13 @@ function committedDraftFixture(f: Awaited<ReturnType<typeof fixture>>, request: 
   return nativeWorktreeResult(workspace, seed)
 }
 
-for (const scenario of ['exit-timeout', 'missing-launch', 'preterminal', 'preterminal-missing-stop', 'preterminal-foreign-cancel', 'preterminal-published'] as const) test(`Grok P1 独审结算后只重审原Git候选 ${scenario}`, async t => {
+for (const scenario of ['exit-timeout', 'missing-launch', 'preterminal', 'preterminal-missing-stop', 'preterminal-foreign-cancel', 'preterminal-published',
+  'periodic-observer', 'periodic-missing-stop', 'periodic-foreign-archive', 'periodic-missing-observation'] as const) test(`Grok P1 独审结算后只重审原Git候选 ${scenario}`, async t => {
   const preterminal = scenario.startsWith('preterminal'), missingLaunch = scenario === 'missing-launch'
-  const invalidEvidence = scenario !== 'exit-timeout' && scenario !== 'preterminal'
-  const failureMessage = preterminal ? 'Grok native stream closed without its original terminal' : 'Grok native exit was not observed before the settlement deadline'
+  const periodic = scenario.startsWith('periodic-')
+  const invalidEvidence = scenario !== 'exit-timeout' && scenario !== 'preterminal' && scenario !== 'periodic-observer'
+  const failureMessage = preterminal ? 'Grok native stream closed without its original terminal'
+    : periodic ? NATIVE_PERIODIC_OBSERVATION_FAILURE.grok : 'Grok native exit was not observed before the settlement deadline'
   const failureCode = preterminal ? 'cancellation_pending' : 'failed'
   const budget = { maxAttempts: 2, maxCalls: 8, maxRepairs: 1, timeoutMs: 120_000 }
   const f = await fixture(t, budget, false, original, 'project', original, {
@@ -2237,6 +2240,20 @@ for (const scenario of ['exit-timeout', 'missing-launch', 'preterminal', 'preter
     process.chdir(previousCwd)
     if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath
   })
+  let injectedObservationFailure = false
+  if (periodic) {
+    const read = fs.readFileSync
+    t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+      if (!injectedObservationFailure && String(args[0]).endsWith('/owned-processes.json') && existsSync(log)
+        && read(log, 'utf8').includes('"purpose":"elaboration_review"')) {
+        injectedObservationFailure = true
+        throw new Error('fixture periodic native process observation failed')
+      }
+      return read(...args)
+    })
+    syncBuiltinESMExports()
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  }
   const draft = rows(original)
   const changes = draft.changes.map(({ nodeId: _nodeId, path: _path, ...change }) => ({ ...change, targetIndex: 0 }))
   writeFileSync(join(bin, 'grok'), `#!/usr/bin/env node
@@ -2256,6 +2273,7 @@ const hold = review && !prior.includes('"purpose":"elaboration_review"')
 const purpose = review ? 'elaboration_review' : 'elaboration_generate'
 fs.appendFileSync(log, JSON.stringify({ purpose, mode, sessionId, commit: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}') }) + '\\n', { mode: 0o600 })
 if (hold && ${preterminal}) process.exit(0)
+if (hold && ${periodic}) { setTimeout(() => process.exit(22), 60_000); return }
 let output = { verdict: 'accept', checkedBoundaries: ${JSON.stringify(ELABORATION_BOUNDARIES)}, findings: [] }
 if (!review) {
   const draft = ${JSON.stringify({ ...draft, version: 'elaboration-target-rows-v3', changes })}
@@ -2282,16 +2300,25 @@ else setTimeout(() => process.exit(0), 100)
     return { wrapper: ref, result: read<ElaborationResult>(read<{ resultRef: BlobRef }>(ref).resultRef) }
   }
   const recordFailure = f.store.recordFailure.bind(f.store)
-  let saved: { failure: SyncAttempt['failure']; local: ReturnType<typeof readLocal>; resource: string; record: string; archive: string; hiddenLaunch?: string } | undefined
+  let saved: { failure: SyncAttempt['failure']; local: ReturnType<typeof readLocal>; resource: string; record: string; archive: string; hiddenEvidence?: string } | undefined
   if (!preterminal) f.store.recordFailure = (fence, issue) => {
     const recorded = recordFailure(fence, issue)
     if (saved || issue.message !== failureMessage) return recorded
     const attempt = f.store.readAttempt(fence.attemptId), dispatch = attempt.dispatchPlans.find(item => item.purpose === 'elaboration_review')!
     const resource = f.store.findResource(attempt.id, dispatch.key)!, record = readRecord(sessionIdForCreateKey(dispatch.sessionCreateKey))!
     saved = { failure: attempt.failure, local: readLocal(attempt), resource: JSON.stringify(resource), record: JSON.stringify(record), archive: f.git('rev-parse', `refs/spex-archive/${record.session}`) }
-    if (missingLaunch) {
-      const launch = join(record.structuredExecution!.grokNative!.root, 'launch.json')
-      renameSync(launch, `${launch}.hidden`); saved.hiddenLaunch = launch
+    if (missingLaunch || scenario === 'periodic-missing-stop') {
+      const proof = join(record.structuredExecution!.grokNative!.root, missingLaunch ? 'launch.json' : 'process-stop-observations.jsonl')
+      renameSync(proof, `${proof}.hidden`); saved.hiddenEvidence = proof
+    } else if (scenario === 'periodic-foreign-archive') {
+      const seed = read<NativeRunPlan>(resource.plan.planBlob).request.worktree!
+      assert.notEqual(f.input.immutableTree, seed.tree)
+      const foreign = f.git('commit-tree', f.input.immutableTree, '-p', seed.baseCommit, '-m', 'foreign readonly archive tree')
+      f.git('update-ref', `refs/spex-archive/${record.session}`, foreign, saved.archive)
+    } else if (scenario === 'periodic-missing-observation') {
+      const checkpoints = resource.checkpoints.filter(({ phase, checkpointRef }) => phase !== 'created' || read<NativeRunCheckpoint>(checkpointRef).nativeState !== 'failed')
+      assert.equal(checkpoints.length, resource.checkpoints.length - 1)
+      f.protocol.withTransaction(tx => tx.exec('UPDATE sync_resources SET record_json=? WHERE id=?', JSON.stringify({ ...resource, checkpoints }), resource.id))
     }
     return recorded
   }
@@ -2336,16 +2363,17 @@ else setTimeout(() => process.exit(0), 100)
   }
   const attempts = store.listAttempts(f.operation.id), [before, after] = attempts
   if (!saved) assert.fail(JSON.stringify({ failure: result.failure, attempts: attempts.map(attempt => ({ failure: attempt.failure, dispatches: attempt.dispatchPlans.map(dispatch => dispatch.purpose) })), calls: existsSync(log) ? readFileSync(log, 'utf8') : '' }))
-  if (saved.hiddenLaunch) renameSync(`${saved.hiddenLaunch}.hidden`, saved.hiddenLaunch)
+  if (saved.hiddenEvidence) renameSync(`${saved.hiddenEvidence}.hidden`, saved.hiddenEvidence)
   assert.equal(attempts.length, 2)
   assert.deepEqual(before.dispatchPlans.map(dispatch => dispatch.purpose), ['elaboration_generate', 'elaboration_review'])
   const [generate, review] = before.dispatchPlans, resource = store.findResource(before.id, review.key)!
   const originalPlan = read<NativeRunPlan>(resource.plan.planBlob), checkpoint = read<NativeRunCheckpoint>(resource.checkpointRef)
   const reviewId = sessionIdForCreateKey(review.sessionCreateKey), record = readRecord(reviewId)!, state = record.structuredExecution!
   const originalRound = saved.local.result.rounds.at(-1)!, seed = originalPlan.request.worktree!
+  if (scenario === 'periodic-foreign-archive') f.git('update-ref', `refs/spex-archive/${reviewId}`, saved.archive)
   assert.deepEqual(before.failure, saved.failure)
   assert.deepEqual(readLocal(before), saved.local)
-  assert.equal(JSON.stringify(resource), saved.resource)
+  if (scenario !== 'periodic-missing-observation') assert.equal(JSON.stringify(resource), saved.resource)
   assert.equal(JSON.stringify(record), saved.record)
   assert.equal(resource.phase, 'removed')
   assert.equal(checkpoint.phase, 'removed'); assert.equal(checkpoint.status, preterminal ? 'cancelled' : 'failed')
@@ -2354,6 +2382,15 @@ else setTimeout(() => process.exit(0), 100)
   assert.ok(checkpoint.nativeCallRequested && !checkpoint.nativeStarted)
   assert.deepEqual(checkpoint.session, { sessionId: reviewId, threadId: null, turnId: null })
   assert.equal(checkpoint.stop?.nativeStatus, 'stopped')
+  if (periodic) {
+    assert.equal(injectedObservationFailure, true)
+    const observed = resource.checkpoints.map(({ checkpointRef }) => read<NativeRunCheckpoint>(checkpointRef))
+    t.diagnostic(JSON.stringify(observed.map(item => ({ phase: item.phase, status: item.status, nativeState: item.nativeState, started: item.nativeStarted, requested: item.nativeCallRequested, failure: item.failure, stop: item.stop }))))
+    assert.ok(observed.some(item => item.phase === 'created' && item.nativeState === 'running' && item.nativeCallRequested && !item.nativeStarted))
+    assert.equal(observed.some(item => item.phase === 'created' && item.nativeState === 'failed' && item.nativeCallRequested && !item.nativeStarted), scenario !== 'periodic-missing-observation')
+    assert.equal(record.stopped, true); assert.equal(record.archived, true)
+    assert.equal(state.turnStartRequested, true); assert.ok(state.grokNative?.pid)
+  }
   assert.ok(resource.checkpoints.some(({ checkpointRef }) => read<NativeRunCheckpoint>(checkpointRef).nativeState === (preterminal ? 'cancelling' : 'failed')))
   assert.equal(state.state, preterminal ? 'cancelled' : 'failed'); assert.equal(state.output, undefined); assert.equal(state.resultWorktree, undefined)
   assert.equal(state.grokNative?.turnId, undefined)
@@ -2376,9 +2413,12 @@ else setTimeout(() => process.exit(0), 100)
   assert.deepEqual(calls.map(call => call.purpose), invalidEvidence ? ['elaboration_generate', 'elaboration_review'] : ['elaboration_generate', 'elaboration_review', 'elaboration_review'])
   assert.equal(result.operation.callsUsed, invalidEvidence ? 2 : 3)
   if (invalidEvidence) {
-    assert.equal(result.failure?.code, 'stale_result', '原生启动、停止、取消或发布状态失配须明确拒绝')
+    assert.equal(result.failure?.code, scenario === 'periodic-missing-observation' ? 'checkpoint_artifact_binding' : 'stale_result', '原生启动、停止、取消或发布状态失配须明确拒绝')
     const originalReason = scenario === 'preterminal-foreign-cancel' ? 'Grok original native cancellation binding differs'
-      : scenario === 'preterminal-published' ? 'Grok source lacks its original unpublished exit' : 'Grok original native evidence is missing'
+      : scenario === 'preterminal-published' ? 'Grok source lacks its original unpublished exit'
+      : scenario === 'periodic-foreign-archive' ? 'stale_result: 已停会话归档与原 Git HEAD 或树不一致'
+      : scenario === 'periodic-missing-observation' ? 'Grok 周期观测失败缺少原未发布独审的运行及失败观察'
+      : 'Grok original native evidence is missing'
     assert.equal(result.failure?.message, originalReason)
   } else {
     const approved = readLocal(after).result, approvedRound = approved.rounds.at(-1)!, [newReview] = after.dispatchPlans

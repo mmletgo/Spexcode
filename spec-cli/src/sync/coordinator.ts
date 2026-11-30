@@ -56,7 +56,7 @@ import { withoutSessionApplicationExecutionWake } from '../session-application.j
 import { assertFrozenBinding, readFrozenManifest, readFrozenRange } from '../frozen-context.js'
 import { verifyStructuredFrozenReadProof } from '../structured-frozen-evidence.js'
 import { assertClaudeStoppedDraftSource, isClaudeFailedAnalysisDraftSource, observeClaudeStoppedWorktreeFailure } from '../claude-structured.js'
-import { assertGrokUnpublishedExitSource, isGrokNativeExitFailure } from '../grok-structured.js'
+import { assertGrokUnpublishedExitSource, isGrokNativeExitFailure, isGrokPeriodicObservationFailure } from '../grok-structured.js'
 import { assertZCodeSettledProviderFailure, assertZCodeStoppedDraftSource, isZCodeEventsRpcTimeout, isZCodeProviderRejection, type ZCodeStructuredExecution } from '../zcode-structured.js'
 import { NATIVE_PERIODIC_OBSERVATION_FAILURE, NATIVE_PROCESS_OBSERVATION_PENDING, nativeWorktreePrompt, nativeWorktreeResult } from '../native-worktree-runtime.js'
 import { readRecord } from '../session-record.js'
@@ -515,20 +515,20 @@ function assertStoppedArchiveTree(commonDir: string, sessionId: string, headComm
 function settledElaborationReview(store: SyncStore, operation: SyncOperation, prior: SyncAttempt, ownerKey: string, result: SavedElaboration, round: ElaborationResult['rounds'][number], failure: NonNullable<ElaborationResult['failure']>, allowStoppedReview = false): ElaborationRepairDiagnostics['settledReview'] {
   const providerReview = result.status === 'unsupported' && isZCodeProviderRejection(failure)
   if ((!providerReview && result.status !== 'failed') || !result.structurePassed || result.reviewPassed || !round.draft || !round.candidate || round.review !== null || round.reviewOutput !== null) return
-  const rejection = round.rejectedOutput, grokExit = !rejection && isGrokNativeExitFailure(failure)
+  const rejection = round.rejectedOutput, grokUnpublishedFailure = !rejection && (isGrokNativeExitFailure(failure) || isGrokPeriodicObservationFailure(failure))
   const formatWithoutPacket = !rejection && reviewFormatRepairCodes.has(failure.code)
-  const stoppedReview = allowStoppedReview && !rejection && !grokExit && (failure.code === 'failed' || failure.code === 'cancellation_pending')
+  const stoppedReview = allowStoppedReview && !rejection && !grokUnpublishedFailure && (failure.code === 'failed' || failure.code === 'cancellation_pending')
   const key = `${ownerKey}:${round.index}:elaboration_review`
   const quota = !rejection && failure.code === 'provider_quota_exhausted' ? managedQuotaDispatch(store, operation, prior, key) : undefined
   if (providerReview && rejection) return
-  if (!rejection && !grokExit && (failure.code === 'failed' || failure.code === 'llm_manager_route_unavailable') && round.candidateDigest) {
+  if (!rejection && !grokUnpublishedFailure && (failure.code === 'failed' || failure.code === 'llm_manager_route_unavailable') && round.candidateDigest) {
     const unstarted = authenticateUnstartedElaborationReview(store, operation, prior, key, failure, round.candidateDigest)
     if (unstarted) {
       if (prior.dispatchPlans.some(dispatch => store.findResource(prior.id, dispatch.key)?.phase !== 'removed')) fail('review_retry_binding', '未启动独审仍有同轮未结算资源')
       return { ...boundElaborationReview(store, operation, prior, ownerKey, result, round, unstarted.request, undefined, unstarted.archivedSessionId), kind: 'unstarted' }
     }
   }
-  if (!providerReview && !quota && !stoppedReview && (rejection ? !reviewFormatRepairCodes.has(failure.code) || rejection.purpose !== 'elaboration_review' || !rejection.ref || rejection.ownerRequestKey !== ownerKey || rejection.ownerInputDigest !== result.inputDigest : !grokExit && !formatWithoutPacket && (failure.code !== 'native_rpc_timeout' || !isZCodeEventsRpcTimeout({ state: 'failed', errorCode: failure.code, error: failure.message })))) return
+  if (!providerReview && !quota && !stoppedReview && (rejection ? !reviewFormatRepairCodes.has(failure.code) || rejection.purpose !== 'elaboration_review' || !rejection.ref || rejection.ownerRequestKey !== ownerKey || rejection.ownerInputDigest !== result.inputDigest : !grokUnpublishedFailure && !formatWithoutPacket && (failure.code !== 'native_rpc_timeout' || !isZCodeEventsRpcTimeout({ state: 'failed', errorCode: failure.code, error: failure.message })))) return
   const resource = store.findResource(prior.id, key)
   if (!resource || resource.phase !== 'removed' || prior.dispatchPlans.some(dispatch => store.findResource(prior.id, dispatch.key)?.phase !== 'removed')) fail('review_retry_binding', '独审失败缺少原正式资源及结算证明')
   const proof = authenticateNativeFailure(store, operation, prior, key, failure, readRecord, true)
@@ -545,7 +545,7 @@ function settledElaborationReview(store: SyncStore, operation: SyncOperation, pr
       fail('review_retry_binding', '独审缺少原失败观察、精确退出或只读归档')
     assertStoppedArchiveTree(operation.input.source.commonDir, record.session, request.worktree.baseCommit, request.worktree.tree)
   }
-  if (grokExit) {
+  if (grokUnpublishedFailure) {
     if (request.worktree?.mode !== 'read' || !matchesAttemptNativeModel(operation, prior, request) || !request.model?.startsWith('grok:')
       || request.nativeConfiguration !== 'cli-config-v1' || !record.archived) fail('review_retry_binding', 'Grok 独审退出失败缺少原只读归档及冻结执行绑定')
     assertUnpublishedGrokFailure(operation, prior, resource, proof)
@@ -560,7 +560,7 @@ function settledElaborationReview(store: SyncStore, operation: SyncOperation, pr
       || failedWorktree.worktreePath !== record.worktreePath) fail('review_retry_binding', '独审拒稿的只读Git见证与原失败记录不匹配')
     verifyStageResult(operation.input.source.commonDir, request.worktree, { worktree: failedWorktree })
   }
-  const transportMatches = stoppedReview || nativeClaudeFormat || grokExit || (quota ? state.state === 'failed' && !state.rejectedOutput : rejection
+  const transportMatches = stoppedReview || nativeClaudeFormat || grokUnpublishedFailure || (quota ? state.state === 'failed' && !state.rejectedOutput : rejection
     ? state.state === 'failed' && (request.model?.startsWith('zcode:') && record.harness === 'zcode' || request.model?.startsWith('claude:') && record.harness === 'claude'
       || request.model?.startsWith('grok:') && record.harness === 'grok-structured' && state.grokNative?.sessionId === session.threadId && state.grokNative?.turnId === session.turnId
       || request.model?.startsWith('cursor:') && record.harness === 'cursor-structured' && state.cursorNative?.sessionId === session.threadId && state.cursorNative?.requestId === session.turnId
@@ -571,7 +571,7 @@ function settledElaborationReview(store: SyncStore, operation: SyncOperation, pr
   const expectedFailure = stoppedReview ? undefined : { code: failure.code, message: failure.message, ...(rejection ? { rejectedOutput: checkpoint.failure?.rejectedOutput } : {}), ...(failedWorktree ? { failedWorktree } : {}) }
   if (resource.attemptId !== prior.id || resource.generation !== prior.generation || plan.schemaVersion !== 1 || checkpoint.schemaVersion !== 1
     || request.purpose !== 'elaboration_review' || request.worktree?.mode !== 'read' || !transportMatches || record.base !== request.base || record.forkCommit !== request.base
-    || !checkpoint.nativeCallRequested || !grokExit && !proof.interruptedGrokReview && !proof.unpublishedGrokQuota && !publishedIdentity || checkpoint.status !== terminalStatus || checkpoint.nativeState !== terminalStatus
+    || !checkpoint.nativeCallRequested || !grokUnpublishedFailure && !proof.interruptedGrokReview && !proof.unpublishedGrokQuota && !publishedIdentity || checkpoint.status !== terminalStatus || checkpoint.nativeState !== terminalStatus
     || !quota && !stoppedReview && !nativeClaudeFormat && checkpoint.stop?.nativeStatus !== 'stopped' || checkpoint.result || checkpoint.creationTermination
     || checkpoint.candidateDigest !== null && checkpoint.candidateDigest !== round.candidateDigest
     || canonical(prior.dispatchPlans.find(dispatch => dispatch.key === key)?.session) !== canonical(session)
@@ -4961,13 +4961,14 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const managedReviewQuota = failure?.code === 'provider_quota_exhausted' && !!source?.result.structurePassed && !source.result.reviewPassed
           const interruptedReview = failure?.code === 'cancellation_pending' && source?.result.structurePassed
             && !source.result.reviewPassed && !round?.review && round?.reviewOutput === null && !round.rejectedOutput
-          const unstartedReview = (failure?.code === 'failed' || failure?.code === 'llm_manager_route_unavailable') && source?.result.structurePassed
+          const grokPeriodicFailure = failure && isGrokPeriodicObservationFailure(failure)
+          const unstartedReview = !grokPeriodicFailure && (failure?.code === 'failed' || failure?.code === 'llm_manager_route_unavailable') && source?.result.structurePassed
             && !source.result.reviewPassed && round?.review === null && round.reviewOutput === null && !round.rejectedOutput
           if (!newerGeneration && source && round && failure
             && (!carriedGenerations.size || carriedGenerations.size === 1 && carriedGenerations.has(canonical(round.traces.find(trace => trace.purpose === 'elaboration_generate'))))
             && (providerReview || priorElaborationInputMatches(prior, binding) && (managedReviewQuota || interruptedReview || unstartedReview
               || (prior.failure?.kind === 'repairable' || prior.status === 'superseded' && !prior.failure || formatAfterAbort)
-                && (failure.code === 'native_rpc_timeout' || reviewFormatRepairCodes.has(failure.code) || isGrokNativeExitFailure(failure))))) {
+                && (failure.code === 'native_rpc_timeout' || reviewFormatRepairCodes.has(failure.code) || isGrokNativeExitFailure(failure) || grokPeriodicFailure)))) {
             let settledReview: ElaborationRepairDiagnostics['settledReview']
             try { settledReview = settledElaborationReview(store, operation, prior, requestKey, source.result, round, failure, interruptedReview) }
             catch (error) {
