@@ -69,6 +69,8 @@ export type ElaborationInput = {
   sharedDraftDiagnostics?: true
   /** 新Native attempt冻结的完整叶冷续稿诊断角色。 */
   draftRepairDisposition?: true
+  /** 新 attempt 冻结的跨冻结完整叶悬空引用续稿方式。 */
+  crossFreezeDraftRepair?: 'dangling-reference-v1'
   /** 同attempt冻结的Native父接口独审提示，仅限定当前阶段的审查范围。 */
   parentInterfaceReview?: true | 'scope-v2'
   /** 新Native spec_to_code attempt在P1开始前冻结的分区影响判据。 */
