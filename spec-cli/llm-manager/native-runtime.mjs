@@ -3318,7 +3318,8 @@ function inspectGrokStructuredCli({ command, args, cwd }, mode, schemaArgument) 
 function grokAcpArguments() {
   return ["--no-auto-update", "--permission-mode", "bypassPermissions", "agent", "--no-leader", "stdio"];
 }
-function grokStreamingArguments({ cwd, sessionId, promptFile, mode, model, schemaArgument }) {
+function grokStreamingArguments({ cwd, sessionId, promptFile, mode, model, schemaArgument, fileOnly }) {
+  const disallowedTools = fileOnly ? "enter_plan_mode,exit_plan_mode,run_terminal_command" : "enter_plan_mode,exit_plan_mode";
   return [
     "--cwd",
     cwd,
@@ -3328,7 +3329,7 @@ function grokStreamingArguments({ cwd, sessionId, promptFile, mode, model, schem
     promptFile,
     "--output-format",
     "streaming-json",
-    ...mode === "read" ? ["--permission-mode", "plan", "--disallowed-tools", "enter_plan_mode,exit_plan_mode"] : ["--permission-mode", "bypassPermissions"],
+    ...mode === "read" ? ["--permission-mode", "plan", "--disallowed-tools", disallowedTools] : ["--permission-mode", "bypassPermissions"],
     ...model === void 0 ? [] : ["--model", model],
     ...schemaArgument === void 0 ? [] : ["--json-schema", schemaArgument]
   ];
@@ -3355,7 +3356,7 @@ function grokSettledInvocationMatches(plan, output, exit) {
     nativeSchema: plan.structuredOutput === "native-schema-v1"
   }) && grokCleanNativeExit(output.terminal, exit);
 }
-function prepareGrokStructuredInvocation({ launch, mode, sessionId, prompt, promptFile, schema, model: modelValue }) {
+function prepareGrokStructuredInvocation({ launch, mode, sessionId, prompt, promptFile, schema, model: modelValue, fileOnly }) {
   const model = grokNativeModel(modelValue);
   const cwd = launch.cwd;
   const schemaArgument = JSON.stringify(schema);
@@ -3373,6 +3374,7 @@ function prepareGrokStructuredInvocation({ launch, mode, sessionId, prompt, prom
     promptFile,
     mode,
     model,
+    fileOnly,
     ...nativeSchema ? { schemaArgument } : {}
   });
   const flags = grokInvocationFlags(args, useAcp);
@@ -3428,7 +3430,12 @@ function prepareGrokStructuredInvocation({ launch, mode, sessionId, prompt, prom
     settle(observation, exit, managed) {
       if ("output" in observation) {
         const error2 = grokTerminalFailure(observation.output.terminal, exit);
-        return error2 ? { error: error2 } : observation;
+        if (!error2) return observation;
+        const { stopReason } = observation.output.terminal;
+        return { error: error2, diagnostic: { name: "terminal-outcome-diagnostic.json", payload: {
+          protocol: useAcp ? "acp" : "streaming",
+          stopReason: stopReasons.has(stopReason) ? stopReason : "unknown"
+        } } };
       }
       const { failure } = observation;
       const error = grokAcpNativeFailure(failure, exit, managed);
@@ -3778,7 +3785,8 @@ var init_grok = __esm({
     grokReadOnlyGuidance = Object.freeze({
       repository: "For checked-out repository evidence, use the built-in read-only tools read_file, grep, and list_dir. Do not use run_terminal_command to inspect checked-out files or run tests, and do not use search_tool or use_tool for local files. Use an exact read-only Git command only if the task explicitly requires inspecting a historical Git object that is not in the checked-out tree.",
       legacy: "For repository inspection, use built-in file readers or read-only shell commands such as cat, rg, and git show. Read the exact files and Git objects in this worktree and avoid the search_tool and use_tool discovery wrappers for this local evidence.",
-      candidate: "The current worktree holds the frozen candidate for this independent review. Inspect it directly with read_file, grep, and list_dir. Trace the relevant source, tests, and requirements to complete the requested review. Test execution is a separate verification stage."
+      candidate: "The current worktree holds the frozen candidate for this independent review. Inspect it directly with read_file, grep, and list_dir. Trace the relevant source, tests, and requirements to complete the requested review. Test execution is a separate verification stage.",
+      frozenFiles: "Use only the built-in read-only tools read_file, grep, and list_dir for local evidence. The task provides verified historical Git identifiers and the exact Git diff in its read-only evidence files. Compare the two frozen inputs using those files and the checked-out source. If a required fact is unavailable in the supplied evidence, identify the exact gap. Do not invoke a terminal, run tests, or use tool discovery wrappers for these files."
     });
     exitDeadlineMessage = "Grok native exit was not observed before the settlement deadline";
     grokBalanceMessage = "API error (status 402 Payment Required): Grok Build usage balance exhausted";
