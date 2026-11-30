@@ -694,9 +694,11 @@ test('跨冻结P1的原稿缺少当前必建目标时从正常作者开始', asy
 
 test('跨冻结P1独审引用或独立身份错误时保留同一Git原稿续审', async t => {
   const f = await crossFreezeAuthorFixture(t)
+  const findings = [{ code: 'review-business', kind: 'repair', affectedIds: ['REQ-EXPORT-01'],
+    message: '导出说明遗漏结果复查边界', evidence: 'src/export.js#ExportService', decision: '说明重复查询保留首次发布结果' }]
   const decisions = [
-    { verdict: 'accept', checkedBoundaries: [], findings: [] },
-    { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] },
+    { verdict: 'repair', checkedBoundaries: [], findings },
+    { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings },
   ]
   let reviews = 0
   const result = await elaborate({ ...f.current, maxRepairs: 2 }, { loadCrossFreezeAuthor: () => f.author, runner: async request => {
@@ -737,6 +739,78 @@ test('跨冻结P1有效业务返修沿原字节由当前真实Git作者提交后
   assert.equal(result.rounds[1].draft?.sourceInputId, f.snapshot.id)
   assert.equal(result.rounds[1].crossFreezeAuthor, undefined)
   assert.equal(verifyElaborationDraftCache(f.current, result, true, f.author), true)
+})
+
+for (const variant of ['mixed-business', 'binding-only', 'mixed-bindings', 'invalid-boundary'] as const) test(`跨冻结P1按独审绑定和业务发现分流 variant=${variant}`, async t => {
+  const f = await crossFreezeAuthorFixture(t), frozen = f.current.historyInput!
+  const analysis: CodeBehaviorAnalysis = {
+    version: 'code-behavior-v1', inputId: frozen.id, baselinePairId: null, composedDigest: frozen.immutableTree,
+    readSetDigest: contentHash('cross-freeze read set'), policyDigest: contentHash('cross-freeze policy'), inputDigest: contentHash('cross-freeze analysis'),
+    changes: [{ id: 'current-export-change', kind: 'allowed_change', paths: [f.newPath], affectedIds: ['REQ-EXPORT-01'], ruleIds: [],
+      originalIntent: '查询导出结果', previousBehavior: '返回首次发布结果', sourceBehavior: '返回首次发布结果', deliveryBehavior: '返回首次发布结果',
+      evidence: f.newPath, counterexample: '说明未描述结果复查边界' }],
+    findings: [], facts: [], authorizedChanges: [], nodeChanges: [], newNodes: [], resolutions: [], traces: [], reviewPassed: true,
+  }
+  const parent = ancestor('### REQ\n\n| id | goal | source | constraints | success | depends-on |\n| --- | --- | --- | --- | --- | --- |\n| REQ-ANCESTOR-01 | 保留上层职责 | user:raw | 不变 | 职责不变 | - |\n')
+    .replace('title: 上层接口\n', 'title: 上层接口\ncontract-schema: sync-v1\n')
+  const current: ElaborationInput = { ...f.current, maxRepairs: 1, analysis: { ref: writeEvidence(f.commonDir, analysis), analysis },
+    validationScope: 'partition_local', context: [{ nodeId: 'ancestor', path: ancestorPath, source: parent }] }
+  const unknown = { code: 'review-unknown', kind: 'repair', affectedIds: ['REQ-UNKNOWN-01'], message: '无法关联的条目', evidence: f.newPath, decision: '定位原条目' }
+  const business = { code: 'review-business', kind: 'repair', affectedIds: ['REQ-EXPORT-01'], message: '导出说明遗漏结果复查边界', evidence: 'src/export.js#ExportService', decision: '说明重复查询保留首次发布结果' }
+  const missingLocation = { ...business, code: 'implementation-review', message: '实现发现没有定位到真实冻结治理文件', evidence: f.newPath }
+  const review = {
+    verdict: 'repair',
+    checkedBoundaries: variant === 'invalid-boundary' ? [...ELABORATION_BOUNDARIES, ELABORATION_BOUNDARIES[0]] : [...ELABORATION_BOUNDARIES],
+    findings: variant === 'binding-only' ? [unknown] : variant === 'mixed-bindings' ? [unknown, missingLocation] : [unknown, business],
+  }
+  const source = current.targets[0].source!, sourceParts = parseParts(source)!
+  const fixed = draftRows(source), clarification = '重复查询只读取首次发布的结果。'
+  fixed.changes[0].description = String(parseFrontmatter(source).fm.desc)
+  fixed.changes[0].prose = `${sourceParts.expandedSpec.split(/^### /m)[0].trim()}\n\n${clarification}`
+  const previous = readEvidence(f.commonDir, f.oldResultRef)
+  const repair = f.run((request, workspace, draftPath) => {
+    assert.equal(variant, 'mixed-business')
+    assert.equal(readFileSync(join(workspace, draftPath), 'utf8'), readObject(f.commonDir, f.author.draft.oid).toString('utf8'))
+    assert.match(request.prompt, /只可修改此草稿/)
+    assert.match(request.prompt, /review_binding/)
+    assert.match(request.prompt, /导出说明遗漏结果复查边界/)
+    return JSON.stringify(fixed)
+  })
+  const result = await elaborate(current, { loadCrossFreezeAuthor: () => f.author, runner: async request => {
+    if (request.purpose === 'elaboration_generate') return repair(request)
+    const response = await f.runner(request)
+    return f.requests.length === 1 ? { ...response, output: review, resultDigest: contentHash(JSON.stringify(review)) } : response
+  } })
+  assert.equal(result.status, 'complete', JSON.stringify({ failure: result.failure, findings: result.rounds.map(round => round.findings) }))
+  assert.deepEqual(f.requests.map(request => request.purpose), variant === 'mixed-business'
+    ? ['elaboration_review', 'elaboration_generate', 'elaboration_review'] : ['elaboration_review', 'elaboration_review'])
+  const [first, last] = result.rounds
+  assert.deepEqual(first.reviewOutput, review)
+  assert.deepEqual(first.draft, f.author.draft)
+  assert.deepEqual(first.crossFreezeAuthor, f.author.proof)
+  assert.deepEqual(first.traces[0], f.author.trace)
+  assert.deepEqual(readEvidence(f.commonDir, f.oldResultRef), previous)
+  assert.deepEqual(first.findings.filter(issue => issue.severity === 'error').map(issue => issue.code),
+    variant === 'mixed-business' ? ['review_binding', business.code]
+      : variant === 'mixed-bindings' ? ['review_binding', 'review_implementation_binding']
+        : variant === 'invalid-boundary' ? ['review_boundary_missing', 'review_binding'] : ['review_binding'])
+  if (variant === 'mixed-business') {
+    assert.equal(last.draft?.sourceInputId, frozen.id)
+    assert.equal(readStageDraft(f.commonDir, last.draft!, last.draft!), JSON.stringify(fixed))
+    const repairedSource = result.changes.find(change => change.path === path)!.source
+    assert.ok(repairedSource.includes(clarification))
+    assert.equal(parseParts(repairedSource)?.rawSource, sourceParts.rawSource)
+    assert.deepEqual(new Map(parseContract({ nodeId: 'export-contract', path, source: repairedSource }).contract!.items.map(({ line: _line, ...item }) => [item.id, item])),
+      new Map(parseContract({ nodeId: 'export-contract', path, source }).contract!.items.map(({ line: _line, ...item }) => [item.id, item])))
+    const protectedFiles = (tree: string) => readTree(f.commonDir, tree).filter(entry => entry.path.startsWith('src/') || entry.path.startsWith('tests/'))
+    assert.deepEqual(protectedFiles(last.draft!.resultTree), protectedFiles(frozen.immutableTree))
+  } else {
+    assert.equal(last.candidateDigest, first.candidateDigest)
+    assert.deepEqual(last.draft, f.author.draft)
+    assert.deepEqual(f.requests[1].worktree, f.requests[0].worktree)
+    assert.ok(f.requests[1].prompt.includes(JSON.stringify(review)))
+  }
+  assert.equal(verifyElaborationDraftCache(current, result, true, f.author), true)
 })
 
 test('跨冻结P1正式续审须冷验相同原作者和影响复核，保留同一候选', async t => {

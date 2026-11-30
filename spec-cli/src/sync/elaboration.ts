@@ -938,24 +938,39 @@ function reviewErrors(input: ElaborationInput, review: ElaborationReview, inputD
   if (review.verdict === 'needs_input' && !review.findings.some(issue => issue.kind === 'missing_fact')) findings.push(finding(input, 'review_verdict', '待输入结论缺少具体缺失事实'))
   if (review.verdict === 'conflict' && !review.findings.some(issue => issue.kind === 'conflict')) findings.push(finding(input, 'review_verdict', '冲突结论缺少互斥事实证据'))
   const scopeErrors = elaborationReviewScopeErrors(input, review, graph)
-  if (scopeErrors.length) return [...findings, ...scopeErrors]
-  if (protocolOnly) return findings
-  for (const issue of review.findings) {
-    if (issue.kind === 'repair') {
-      const message = `${issue.message}；证据: ${issue.evidence}；修复决定: ${issue.decision}`
-      if (issue.code === 'implementation-review') {
-        const owners = issue.affectedIds.map(id => graph.owners.get(id))
-        const paths = owners.flatMap(owner => owner ? [...owner.code, ...owner.items.filter(item => item.kind === 'AC').map(item => item.test)].map(anchor => anchor.split('#')[0]) : [])
-        const bound = issue.affectedIds.length > 0 && owners.every(Boolean) && paths.some(path => input.files?.has(path) && new RegExp(`(?:^|[^A-Za-z0-9_./-])${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:#[^\\s；，。]+|:[1-9]\\d*)(?=$|[^A-Za-z0-9_./-])`).test(issue.evidence))
-        findings.push({ ...finding(input, bound ? input.implementationWritePaths?.length === 0 ? 'readonly_implementation_gap' : issue.code : 'review_implementation_binding', bound ? message : `待实现发现必须关联当前契约ID和冻结治理文件的具体符号或行号；${message}`), relatedIds: [...issue.affectedIds] })
-      } else findings.push({ ...finding(input, issue.code, message), relatedIds: [...issue.affectedIds] })
-    }
-    else {
-      const gap = [...graph.items.values()].find(item => item.kind === 'GAP' && item.gapKind === issue.kind && issue.affectedIds.length > 0 && issue.affectedIds.every(id => item.affects.includes(id)))
-      if (!gap) findings.push(finding(input, 'review_gap_missing', `评审发现必须形成具体GAP: ${issue.message}；证据: ${issue.evidence}；裁决: ${issue.decision}`))
-    }
+  if (protocolOnly || scopeErrors.length) return [...findings, ...scopeErrors]
+  return [...findings, ...review.findings.flatMap(issue => reviewFindingErrors(input, issue, graph))]
+}
+
+function reviewFindingErrors(input: ElaborationInput, issue: ElaborationReview['findings'][number], graph: ContractGraph): ContractFinding[] {
+  if (issue.kind !== 'repair') {
+    const gap = [...graph.items.values()].find(item => item.kind === 'GAP' && item.gapKind === issue.kind && issue.affectedIds.length > 0 && issue.affectedIds.every(id => item.affects.includes(id)))
+    return gap ? [] : [finding(input, 'review_gap_missing', `评审发现必须形成具体GAP: ${issue.message}；证据: ${issue.evidence}；裁决: ${issue.decision}`)]
   }
-  return findings
+  const message = `${issue.message}；证据: ${issue.evidence}；修复决定: ${issue.decision}`
+  if (issue.code !== 'implementation-review') return [{ ...finding(input, issue.code, message), relatedIds: [...issue.affectedIds] }]
+
+  const owners = issue.affectedIds.map(id => graph.owners.get(id))
+  const paths = owners.flatMap(owner => owner ? [...owner.code, ...owner.items.filter(item => item.kind === 'AC').map(item => item.test)].map(anchor => anchor.split('#')[0]) : [])
+  const bound = issue.affectedIds.length > 0 && owners.every(Boolean) && paths.some(path => input.files?.has(path) && new RegExp(`(?:^|[^A-Za-z0-9_./-])${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:#[^\\s；，。]+|:[1-9]\\d*)(?=$|[^A-Za-z0-9_./-])`).test(issue.evidence))
+  return [{ ...finding(input, bound ? input.implementationWritePaths?.length === 0 ? 'readonly_implementation_gap' : issue.code : 'review_implementation_binding', bound ? message : `待实现发现必须关联当前契约ID和冻结治理文件的具体符号或行号；${message}`), relatedIds: [...issue.affectedIds] }]
+}
+
+function checkCrossFreezeReview(input: ElaborationInput, review: ElaborationReview, inputDigest: string, candidateDigest: string, graph: ContractGraph, coverage: ContractCoverage): { findings: ContractFinding[]; retryReview: boolean } {
+  const findings = reviewErrors(input, review, inputDigest, candidateDigest, graph, true)
+  if (findings.some(issue => issue.code !== 'review_scope' && issue.code !== 'review_binding') || isElaborationReviewScopeRejection(review, findings)) {
+    return { findings, retryReview: true }
+  }
+  const invalidBindings = new Set(findings.map(issue => JSON.stringify(issue.relatedIds)))
+  let hasBindingError = findings.length > 0, hasBusinessRepair = false
+  for (const issue of review.findings) {
+    if (issue.kind === 'repair' && invalidBindings.has(JSON.stringify(issue.affectedIds))) continue
+    const errors = reviewFindingErrors(input, issue, graph)
+    if (issue.code === 'implementation-review' && errors.some(error => error.code === 'review_implementation_binding')) hasBindingError = true
+    else if (errors.some(error => repairRequired(error, coverage))) hasBusinessRepair = true
+    findings.push(...errors)
+  }
+  return { findings, retryReview: hasBindingError && !hasBusinessRepair }
 }
 
 /** 对完整候选的指定 GAP 只读取证；调用方仍拥有派发、预算、原件认证及后续处置。 */
@@ -1314,6 +1329,7 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
     if (input.signal?.aborted) { result.status = 'cancelled'; result.failure = { code: 'cancelled', message: '细化已取消' }; return result }
     const round: ElaborationRound = { index, output: null, candidate: null, candidateDigest: null, findings: [], reviewOutput: null, review: null, traces: [] }
     result.rounds.push(round)
+    let crossFreezeReviewRejected = false
     const call = async (purpose: string, prompt: string, schema: Record<string, unknown>): Promise<unknown> => {
       if (input.signal?.aborted) throw Object.assign(new Error('细化已取消，不再派发后续阶段'), { code: 'cancelled' })
       const remainingMs = deadline === null ? null : deadline - Date.now()
@@ -1474,7 +1490,13 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
           if (!round.findings.some(issue => repairRequired(issue, result.coverage))) {
             const currentReview = { ...(reviewOutput as Omit<ElaborationReview, 'inputDigest' | 'candidateDigest'>), inputDigest, candidateDigest: round.candidateDigest }
             round.review = inherited ? structuredClone(inherited.review) : currentReview
-            round.findings.push(...reviewErrors(input, currentReview, inputDigest, round.candidateDigest, checked.graph))
+            if (round.crossFreezeAuthor) {
+              const checkedReview = checkCrossFreezeReview(input, currentReview, inputDigest, round.candidateDigest, checked.graph, result.coverage)
+              round.findings.push(...checkedReview.findings)
+              crossFreezeReviewRejected = checkedReview.retryReview
+            } else {
+              round.findings.push(...reviewErrors(input, currentReview, inputDigest, round.candidateDigest, checked.graph))
+            }
           }
           if (index === 0 && operatorDiagnostic && (!round.review
             || reviewErrors(input, round.review, inputDigest, round.candidateDigest, checked.graph, true).length
@@ -1516,10 +1538,8 @@ export async function elaborate(input: ElaborationInput, options: { runner?: Ela
     verificationRepairErrors = round.findings
     const roundBlocking = round.crossFreezeAuthor && round.reviewOutput !== null
       ? round.findings.filter(issue => repairRequired(issue, result.coverage)) : []
-    const invalidCrossFreezeReview = roundBlocking.length && (round.review && round.candidateDigest && result.graph
-      ? reviewErrors(input, round.review, inputDigest, round.candidateDigest, result.graph, true).length
-        || roundBlocking.every(issue => issue.code === 'review_implementation_binding')
-      : roundBlocking.every(issue => ['review_schema', 'review_not_independent'].includes(issue.code)))
+    const invalidCrossFreezeReview = roundBlocking.length && (crossFreezeReviewRejected
+      || !round.review && roundBlocking.every(issue => ['review_schema', 'review_not_independent'].includes(issue.code)))
     retryReview = invalidCrossFreezeReview
       ? { round, output: JSON.parse(crossFreezeSource!) as unknown, errors: roundBlocking } : reviewRetry(round, false, !!strictParentReview)
     repairContext = draftMode ? `在已有草稿上核实并修正具体失败，不改变raw/政策/授权；分类诊断（deferredImplementation仅原写权允许才交P2实现；readonly_implementation_gap保持阻断）：\n${JSON.stringify(repairDiagnostics(round.findings, result.coverage))}\n独立评审：\n${JSON.stringify(round.review)}` : `先对照raw/facts/代码来源重新核实每条发现；误读实现细节的评审必须纠正，不能照单全收或制造GAP。修复确实存在的具体失败，不改变原始目标/范围/AC/验证政策。上轮候选:\n${JSON.stringify(round.output)}\n分类诊断（仅blocking需P1修复；${input.worktree ? 'deferredImplementation仅原写权允许才交P2实现；readonly_implementation_gap保持阻断' : 'deferredImplementation交P2实现'}，blockedByGap保留已有未知闭包，不造GAP或挪绑旧测试）:\n${JSON.stringify(repairDiagnostics(round.findings, result.coverage))}\n独立评审:\n${JSON.stringify(round.review)}`
