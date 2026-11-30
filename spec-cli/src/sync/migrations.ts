@@ -245,7 +245,8 @@ CREATE INDEX sync_apply_journals_operation ON sync_apply_journals(operation_id,a
 { version: 89, sql: 'SELECT 1; -- Protect scoped P2 mapping repair and its frozen rejected candidate provenance.' },
 { version: 90, sql: 'SELECT 1; -- Protect scoped P2 source repair and its frozen independently reviewed candidate provenance.' },
 { version: 91, sql: 'SELECT 1; -- Protect P2 source repairs bound to frozen cross-partition review and writer provenance.' },
-{ version: 92, sql: 'SELECT 1; -- Protect private delivery retries carrying the original fully verified candidate and V3 resource provenance.' }]
+{ version: 92, sql: 'SELECT 1; -- Protect private delivery retries carrying the original fully verified candidate and V3 resource provenance.' },
+{ version: 93, sql: 'SELECT 1; -- Protect cross-freeze impact proofs that carry a prior approved draft across successive freezes.' }]
 
 /** 升级前以 SQLite online backup 保存一致性旧库；迁移本身由组件事务执行。 */
 export async function migrateSyncStore(protocol: SessionProtocol, options: { backupPath?: string } = {}): Promise<number> {
