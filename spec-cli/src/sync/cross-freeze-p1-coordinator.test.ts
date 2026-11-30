@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { test } from 'node:test'
 import { openProtocol } from '@spexcode/session-protocol'
 import { sessionRecordPath } from '@spexcode/spec-core'
-import { parseContract } from '@spexcode/spec-core/contracts'
+import { CONTRACT_COLUMNS, parseContract, parseFrontmatter } from '@spexcode/spec-core/contracts'
 import { nativeWorktreePrompt, nativeWorktreeResult } from '../native-worktree-runtime.js'
 import { configuredSessionApplication } from '../session-application.js'
 import { readRecord, writeRecord } from '../session-record.js'
@@ -19,6 +19,7 @@ import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-
 import { CROSS_FREEZE_IMPACT_PURPOSE, type CrossFreezeImpactEvidence, type CrossFreezeImpactOutput } from './cross-freeze-impact-review.js'
 import { p1ReviewDiagnosticEvidence, p1ReviewDiagnosticMarker } from './elaboration-review-challenge.js'
 import { ELABORATION_BOUNDARIES, type ElaborationResult } from './elaboration-types.js'
+import type { GeneratedTargetElaboration } from './elaboration-markdown.js'
 import { outputErrors } from './elaboration-schema.js'
 import type { GenerationResult } from './generation-types.js'
 import type { NativeRunCheckpoint } from './native-run.js'
@@ -46,6 +47,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-p2-builder-planning-formal-retry-wrong-role',
   'identical-visible-tree-p2-builder-planning-formal-retry-precise',
   'retained-author-after-equivalence', 'retained-author-after-impact', 'retained-author-after-affected', 'retained-author-after-impact-copy',
+  'cross-freeze-draft-repair', 'cross-freeze-draft-repair-legacy',
   'old-approved', 'old-unapproved', 'current-reviewer-absent', 'prior-attempt-reviewer-present', 'prior-attempt-reviewer-absent', 'operator-challenge',
   'formal-retry-before-p1', 'impact-format-retry', 'impact-format-formal-retry', 'impact-format-formal-retry-missing-native',
   'impact-format-formal-retry-missing-sibling-reviewer'] as const
@@ -66,8 +68,10 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const retainedMiddleAffected = mode === 'retained-author-after-affected'
   const retainedMiddleCopy = mode === 'retained-author-after-impact-copy'
   const retainedMiddleImpact = mode === 'retained-author-after-impact' || retainedMiddleAffected || retainedMiddleCopy
-  const specToCode = mode === 'identical-visible-tree-spec-to-code' || retainedAuthor
-  const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview && !plannedBuilder
+  const draftRepair = mode.startsWith('cross-freeze-draft-repair')
+  const legacyDraftRepair = mode === 'cross-freeze-draft-repair-legacy'
+  const specToCode = mode === 'identical-visible-tree-spec-to-code' || retainedAuthor || draftRepair
+  const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview && !plannedBuilder || draftRepair
   const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
   const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
   const missingOldReviewer = mode === 'identical-visible-tree-missing-old-reviewer'
@@ -110,7 +114,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
       writeFileSync(join(root, to), source, 'utf8')
     }
   }
-  const parentPath = '.spec/export/spec.md', parentId = 'REQ-PARENT-EXPORT'
+  const parentPath = '.spec/export/spec.md', parentId = 'REQ-PARENT-EXPORT', currentParentId = 'REQ-PARENT-EXPORT-V2'
   if (parentInterface) {
     writeFileSync(join(root, parentPath), `---
 title: 导出接口
@@ -132,7 +136,9 @@ contract-schema: sync-v1
     const leaf = readFileSync(join(root, targetPath), 'utf8')
       .replace('| FLOW-EXPORT-01 | REQ-EXPORT-01 |', `| FLOW-EXPORT-01 | REQ-EXPORT-01,${parentId} |`)
       .replace('| AC-EXPORT-03 | RULE-EXPORT-01 |', `| AC-EXPORT-03 | ${parentId},RULE-EXPORT-01 |`)
-    writeFileSync(join(root, targetPath), leaf, 'utf8')
+    writeFileSync(join(root, targetPath), draftRepair
+      ? leaf.replace('成功任务可由所有者下载首次发布结果 | - |', `成功任务可由所有者下载首次发布结果 | ${parentId} |`)
+      : leaf, 'utf8')
   }
   if (plannedBuilder) {
     const leaf = readFileSync(join(root, targetPath), 'utf8').replace(/^code:\n  - src\/export\.js#ExportService\n/m, '')
@@ -161,7 +167,7 @@ contract-schema: sync-v1
   const sourcePaths = retryImpactFormat ? [sourcePath, siblingSource] : [sourcePath]
   let plan: Extract<SyncCoordinatorPlan, { version: 'sync-coordinator-v2' }> = {
     version: 'sync-coordinator-v2', direction: mode === 'identical-visible-tree-p2-builder-combined' ? 'combined' : specToCode || reuseBuilder ? 'spec_to_code' : 'code_to_spec', agentWorkflow: 'native-worktree-v1',
-    intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: reuseBuilder ? ['.spec', 'src', 'tests'] : ['.spec'],
+    intentNodeId: 'export-contract', sourcePaths, readPaths: ['.spec', 'src', 'tests'], writePaths: reuseBuilder || draftRepair ? ['.spec', 'src', 'tests'] : ['.spec'],
     targets: targets.map(({ nodeId, path }) => ({ nodeId, path })),
     facts: targets.map(({ path, decision }) => ({ source: 'decision:' + decision, text: targetSources.get(path)! })), verifications, mandatoryTests: [],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 32768, maxParallel: 1 },
@@ -190,6 +196,7 @@ contract-schema: sync-v1
   const old = await admit(oldInput, 'p1-old-initial')
   let active = old
   let impactPrevious = oldInput
+  let originalDraftSource: string | undefined
   let stopBeforeP2 = false
   let challenge: P1ReviewChallenge | undefined
   let rejectedReviewSeed: { baseCommit: string; tree: string; mode: 'read' } | undefined
@@ -210,14 +217,15 @@ contract-schema: sync-v1
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as CrossFreezeImpactEvidence['binding']
             & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[]; approvalFile: string | null }
           impact = material.stage; owner = material.owner
-          const changedPaths = retainedAuthor ? [testPath] : identical ? [] : sourcePaths
+          const changedPaths = draftRepair ? [targetPath, parentPath] : retainedAuthor ? [testPath] : identical ? [] : sourcePaths
           assert.deepEqual(material.changes.map(change => change.path), changedPaths)
           if (changedPaths.length) {
             const patch = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
             if (retainedAuthor && impactPrevious !== oldInput) {
               assert.match(patch, /^\+\/\/ test-only freeze change C$/m)
               assert.doesNotMatch(patch, /^\+\/\/ test-only freeze change B$/m)
-            } else assert.match(patch, retainedAuthor ? /^\+\/\/ test-only freeze change B$/m : /H2 comment only/)
+            } else if (draftRepair) assert.match(patch, new RegExp(currentParentId))
+            else assert.match(patch, retainedAuthor ? /^\+\/\/ test-only freeze change B$/m : /H2 comment only/)
           }
           assert.equal(material.previous.commit, impactPrevious.headCommit)
           assert.equal(material.current.commit, active.input.headCommit)
@@ -264,8 +272,40 @@ contract-schema: sync-v1
             deliveryBehavior: '保留原交付行为', evidence: path, counterexample: '保留原任务权限和既有状态事件' })),
           facts: [], acceptanceChanges: [], newNodes: [], resolutions: [] }
         } else if (request.purpose === 'elaboration_generate') {
-          draft = { version: 'elaboration-target-rows-v3', changes: [],
+          const rows: GeneratedTargetElaboration = { version: 'elaboration-target-rows-v3', changes: [],
             applicability: ELABORATION_BOUNDARIES.map(boundary => ({ boundary, applies: false, basis: '现有冻结契约逐值保留', affectedIds: [] })) }
+          if (draftRepair) {
+            const task = JSON.parse(request.prompt.split('\n任务:\n')[1].split('\n')[0]) as { targets: { path: string }[]; partitionBinding: { partitionId: string } }
+            owner = task.partitionBinding.partitionId
+            if (task.targets[0].path === targetPath) {
+              const source = readFileSync(join(workspace, targetPath), 'utf8')
+              const contract = parseContract({ nodeId: 'export-contract', path: targetPath, source }).contract!
+              const req = contract.items.find(item => item.kind === 'REQ')!
+              const tables = Object.fromEntries(Object.keys(CONTRACT_COLUMNS).map(kind => [kind, []])) as unknown as GeneratedTargetElaboration['changes'][number]['tables']
+              tables.REQ = [{ id: req.id, goal: req.goal, source: `${req.source.kind}:${req.source.ref}`, constraints: req.constraints, success: req.success, 'depends-on': req.dependsOn }]
+              rows.changes.push({ targetIndex: 0, title: String(parseFrontmatter(source).fm.title), description: '', code: contract.code, related: contract.related, prose: null, tables, removeIds: [] })
+              if (active.id !== old.id) {
+                assert.ok(calls.some(call => call.operationId === active.id && call.impact === 'p1' && call.owner === owner), '已通过实际 P1 影响复核')
+                const path = /草稿文件=([^\s；]+)/.exec(request.prompt)![1]
+                assert.match(readFileSync(join(workspace, parentPath), 'utf8'), new RegExp(currentParentId))
+                if (legacyDraftRepair) {
+                  assert.equal(existsSync(join(workspace, path)), false)
+                  assert.match(request.prompt, /首次实际创建/)
+                } else {
+                  assert.equal(existsSync(join(workspace, path)), true, '新作者应从当前可写 seed 的原稿字节续稿')
+                  assert.equal(readFileSync(join(workspace, path), 'utf8'), originalDraftSource)
+                  assert.match(request.prompt, /非权威历史稿/)
+                  const diagnostic = JSON.parse(request.prompt.split('\n失败诊断（不是新授权）:\n')[1].split('\n')[0])
+                  assert.deepEqual(diagnostic.map(({ code, itemId }: { code: string; itemId: string }) => ({ code, itemId })),
+                    [{ code: 'dangling-reference', itemId: 'REQ-EXPORT-01' }])
+                  assert.equal(diagnostic[0].path, targetPath)
+                  assert.deepEqual(diagnostic[0].relatedIds, [parentId])
+                  assert.match(diagnostic[0].message, new RegExp(`depends-on.*${parentId}`))
+                }
+              }
+            }
+          }
+          draft = rows
         } else if (plannedBuilder && request.purpose === 'implementation_plan') {
           assert.equal(seed.mode, 'read')
           output = { version: 'sync-implementation-plan-v1', paths: [sourcePath] }
@@ -295,7 +335,7 @@ contract-schema: sync-v1
           owner = task.partitionBinding.partitionId
           const reviewedPath = task.targets[0].path
           assert.equal(readFileSync(join(workspace, reviewedPath), 'utf8'), targetSources.get(reviewedPath))
-          if (active.id !== old.id && !identical && !retainedAuthor) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
+          if (active.id !== old.id && !identical && !retainedAuthor && !draftRepair) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
           if (operatorChallenge && active.id !== old.id && !challenge) {
             rejectedReviewSeed = { ...seed, mode: 'read' }
             output = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{
@@ -355,6 +395,12 @@ contract-schema: sync-v1
         checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(changed, replacement) })
         throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with frozen review guidance')
       }
+      if (legacyDraftRepair && active.id !== old.id && stage === 'elaboration-draft-protocol') {
+        const { crossFreezeDraftRepair: _mode, ...original } = read<Record<string, unknown>>(resultRef)
+        const replacement = writeEvidence(commonDir, original)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(original, replacement) })
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with original draft protocol')
+      }
       if (retryImpactFormat && active.id !== old.id && stage === 'partition-budget' && store.readAttempt(fence.attemptId).number === 2) {
         store.assertWriteFence(fence)
         omittedBudgetHint = read(resultRef)
@@ -389,7 +435,7 @@ contract-schema: sync-v1
     ...candidateReview ? plannedBuilder ? ['code_review'] : ['code_review', 'code_review'] : [],
   ])
   const [oldAttempt] = store.listAttempts(old.id), oldStages = stages(oldAttempt)
-  const oldStage = [...oldStages].find(([key]) => /^partition:[^:]+:elaboration$/.test(key))
+  const oldStage = [...oldStages].find(([key, ref]) => /^partition:[^:]+:elaboration$/.test(key) && (!draftRepair || read<ElaborationResult>(ref).phase === undefined))
   assert.ok(oldStage)
   const [localKey, oldRef] = oldStage, original = read<ElaborationResult>(oldRef), oldRound = original.rounds.at(-1)!
   assert.equal(original.structurePassed, true)
@@ -399,8 +445,16 @@ contract-schema: sync-v1
   assert.ok(store.listResources(oldAttempt.id).every(resource => resource.phase === 'removed'))
   assert.equal(store.readRetryEligibility(old.id).eligible, true)
   const oldDraft = readStageDraft(commonDir, oldRound.draft, oldRound.draft)
+  if (draftRepair) originalDraftSource = oldDraft
 
-  if (changedParallel) {
+  if (draftRepair) {
+    for (const path of [targetPath, parentPath]) {
+      const next = targetSources.get(path)!.replaceAll(parentId, currentParentId)
+      writeFileSync(join(root, path), next, 'utf8')
+      targetSources.set(path, next)
+    }
+    commit('new committed parent interface uses a different requirement identity')
+  } else if (changedParallel) {
     plan = { ...plan, partitionPolicy: { ...plan.partitionPolicy, maxParallel: 2 } }
     options.plan = plan
   } else if (identical || retainedAuthor && !retainedMiddleImpact) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
@@ -416,6 +470,48 @@ contract-schema: sync-v1
   active = await admit(currentInput, 'p1-current-initial')
   const oldBefore = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }
   assert.equal(oldBefore.operation.phase, 'superseded')
+  if (draftRepair) {
+    if (legacyDraftRepair) {
+      assert.equal((await runUntilP1()).status, 'recovery_required')
+      reopen()
+    }
+    const localCalls = () => calls.filter(call => call.operationId === active.id && call.owner === original.partitionBinding!.partitionId)
+    const impactKey = localKey + ':cross-freeze-impact'
+    interruptAfter = impactKey
+    assert.equal((await runUntilP1()).status, 'recovery_required')
+    assert.deepEqual(localCalls().map(call => call.purpose), [CROSS_FREEZE_IMPACT_PURPOSE])
+    const [beforeAuthor] = store.listAttempts(active.id), beforeStages = stages(beforeAuthor)
+    const impactRef = beforeStages.get(impactKey)!
+    assert.equal(read<{ evidence: CrossFreezeImpactEvidence }>(impactRef).evidence.verdict, 'reuse')
+    const protocol = read<{ crossFreezeDraftRepair?: string }>(beforeStages.get('elaboration-draft-protocol')!)
+    assert.equal(protocol.crossFreezeDraftRepair, legacyDraftRepair ? undefined : 'dangling-reference-v1')
+    reopen()
+
+    interruptAfter = localKey
+    const interrupted = await runUntilP1()
+    assert.equal(interrupted.status, 'recovery_required', JSON.stringify({ failure: interrupted.failure, calls }))
+    const [attempt] = store.listAttempts(active.id), currentStages = stages(attempt)
+    assert.deepEqual(currentStages.get(impactKey), impactRef)
+    const ref = currentStages.get(localKey)!
+    const current = read<ElaborationResult>(ref), round = current.rounds.at(-1)!
+    assert.deepEqual(localCalls().map(call => call.purpose), [CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_generate', 'elaboration_review'], JSON.stringify(current.failure))
+    assert.equal(current.reviewPassed, true)
+    assert.equal(round.crossFreezeAuthor, undefined)
+    assert.equal(round.inheritedReview, undefined)
+    assert.equal(round.draft?.sourceInputId, currentInput.id)
+    assert.deepEqual(round.traces.map(trace => trace.sessionId), localCalls().slice(1).map(call => call.sessionId))
+    assert.deepEqual(round.candidate?.changes.map(change => ({ path: change.path, source: change.source })),
+      [{ path: targetPath, source: targetSources.get(targetPath) }])
+    assert.equal(readStageDraft(commonDir, oldRound.draft, oldRound.draft), oldDraft)
+    const callsBeforeReopen = calls.slice()
+    interruptAfter = undefined
+    reopen()
+    const replay = await runUntilP1()
+    assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
+    assert.deepEqual(calls, callsBeforeReopen)
+    assert.deepEqual(stages(store.readAttempt(attempt.id)).get(localKey), ref)
+    return
+  }
   if (retainedAuthor) {
     const impactKey = localKey + ':cross-freeze-impact'
     const currentCalls = () => calls.filter(call => call.operationId === active.id).map(call => call.purpose)
