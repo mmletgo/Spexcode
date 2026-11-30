@@ -9232,50 +9232,62 @@ test('Native P1草稿跨attempt从真实Git原文件续改，小回执保持成�
   assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)
 })
 
-for (const witness of ['missing', 'canonical', 'attachment'] as const) test(`P1父接口 fresh scope-v2 核验原独审canonical见证 witness=${witness}`, async t => {
-  const withAttachment = witness === 'attachment', rejectionAttempt = withAttachment ? 2 : 1
+for (const [surface, witness] of [
+  ['父接口 fresh scope-v2', 'missing'], ['父接口 fresh scope-v2', 'canonical'], ['父接口 fresh scope-v2', 'attachment'],
+  ['普通完整叶', 'canonical'], ['普通完整叶', 'missing'], ['普通完整叶', 'mixed'], ['普通完整叶', 'formal'],
+] as const) test(`P1${surface} 核验原独审canonical见证 witness=${witness}`, async t => {
+  const parentOwner = surface !== '普通完整叶'
+  const formal = witness === 'formal', withAttachment = witness === 'attachment', rejectionAttempt = withAttachment ? 2 : 1
   const formatText = '父接口原格式拒稿 {"verdict":\n\u0000'
   const parentPath = '.spec/project/spec.md', parentId = 'REQ-PARENT-01'
   const raw = '重复导出请求必须保留首次结果，具体下载由子叶实现。'
   const parent = `---\ntitle: 导出上层接口\nstatus: pending\n---\n## raw source\n\n${raw}\n`
   const parentSource = `${parent.replace('status: pending', 'status: active\ncontract-schema: sync-v1')}\n## expanded spec\n\n### REQ\n\n| id | goal | source | constraints | success | depends-on |\n| --- | --- | --- | --- | --- | --- |\n| ${parentId} | 保留首次导出结果 | user:raw | 重复请求不覆盖 | 可查询首次结果 | - |\n`
   const leaf = original.slice(0, original.indexOf('## expanded spec')).replace('contract-schema: sync-v1\n', '')
-  const f = await fixture(t, { maxAttempts: rejectionAttempt + 1, maxCalls: 12, maxRepairs: rejectionAttempt, timeoutMs: 120_000 }, false, leaf, 'project', original, {
-    version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', intentNodeId: 'project', sourcePaths: ['src'],
-    targets: [{ nodeId: 'project', path: parentPath, rawSource: raw }, { nodeId: 'export-contract', path: contractPath }],
+  const f = await fixture(t, { maxAttempts: formal ? 1 : rejectionAttempt + 1, maxCalls: 12, maxRepairs: rejectionAttempt, timeoutMs: 120_000 }, false, leaf, 'project', original, {
+    version: 'sync-coordinator-v2', direction: 'spec_to_code', agentWorkflow: 'native-worktree-v1', intentNodeId: parentOwner ? 'project' : 'export-contract', sourcePaths: ['src'],
+    targets: [...parentOwner ? [{ nodeId: 'project', path: parentPath, rawSource: raw }] : [], { nodeId: 'export-contract', path: contractPath }],
     partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524_288, maxParallel: 1 },
-  }, undefined, 'spec', 'zcode:default', false, { [parentPath]: parent })
+  }, undefined, 'spec', 'zcode:default', false, parentOwner ? { [parentPath]: parent } : {})
   const commonDir = f.input.source.commonDir, operationId = f.operation.id
+  let activeOperationId = operationId
   const first = f.store.claimAttempt({ operationId, source: f.input.source, scope: f.operation.scope, leaseMs: 30_000, expectedMessageId: f.operation.dispatchMessageId })
   const protocol = { version: 'elaboration-draft-v1', generationGuidance: ELABORATION_GENERATION_GUIDANCE, parentInterfaceReview: true }
   const resultRef = writeEvidence(commonDir, protocol)
   const wrapper = writeEvidence(commonDir, { version: 'sync-stage-v1', operationId, attemptId: first.attempt.id, inputId: f.input.id, policyDigest: f.operation.policyDigest, stage: 'elaboration-draft-protocol', resultRef })
   f.store.checkpoint(first.fence, { ...wrapper, artifacts: syncCheckpointArtifacts(protocol, resultRef) })
-  const rawReview = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{ kind: 'repair', code: 'implementation-review', affectedIds: [parentId], message: '下游叶尚无下载实现', evidence: 'src/export.js#ExportService 尚未实现子叶的下载结果', decision: '请完成子叶下载实现和 tests/export.test.mjs#AC-EXPORT-03' }] }
+  const ownerPath = parentOwner ? parentPath : contractPath
+  const rawReview = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [
+    parentOwner
+      ? { kind: 'repair', code: 'implementation-review', affectedIds: [parentId], message: '下游叶尚无下载实现', evidence: 'src/export.js#ExportService 尚未实现子叶的下载结果', decision: '请完成子叶下载实现和 tests/export.test.mjs#AC-EXPORT-03' }
+      : { kind: 'repair', code: 'implementation-review', affectedIds: ['AC-EXPORT-03'], message: '导出实现待核对', evidence: '待核对', decision: '核对源码和测试' },
+    ...witness === 'mixed' ? [{ kind: 'repair', code: 'export-business-gap', affectedIds: ['REQ-EXPORT-01'], message: '未覆盖同一导出请求的重试', evidence: `${contractPath}#raw source 保留第一次成功的结果`, decision: '补齐重试约束的业务说明' }] : [],
+  ] }
   const parentRows = rows(parentSource, parentPath)
   parentRows.changes[0].nodeId = 'project'
   parentRows.applicability = ELABORATION_BOUNDARIES.map(boundary => ({ boundary, applies: false, basis: '完整子叶承接实现和验收，本层仅保留共享义务', affectedIds: [parentId] }))
   const calls: { attempt: number; owner: string; request: ElaborationSessionRequest }[] = []
   f.options.runner = async request => {
+    if (request.purpose === 'implementation_plan') throw new StructuredSessionError('unsupported', '已观察 P1 续审，在 P2 前停止')
     assert.ok(request.purpose === 'elaboration_generate' || request.purpose === 'elaboration_review', request.purpose)
     const { targets } = nativeTask(request, commonDir) as { targets: { path: string }[] }
-    const owner = targets[0].path, operation = f.store.readOperation(operationId), attempt = f.store.readAttempt(operation.currentAttemptId!)
+    const owner = targets[0].path, operation = f.store.readOperation(activeOperationId), attempt = f.store.readAttempt(operation.currentAttemptId!)
     calls.push({ attempt: attempt.number, owner, request })
-    if (owner !== parentPath) throw new StructuredSessionError('unsupported', '已观察父接口续审，在下游执行前停止')
-    const fence = { operationId, attemptId: attempt.id, generation: attempt.generation, leaseToken: attempt.leaseToken, sourceFingerprint: f.input.source.physicalFingerprint }
+    if (owner !== ownerPath) throw new StructuredSessionError('unsupported', '已观察 P1 续审，在下游执行前停止')
+    const fence = { operationId: activeOperationId, attemptId: attempt.id, generation: attempt.generation, leaseToken: attempt.leaseToken, sourceFingerprint: f.input.source.physicalFingerprint }
     let transient: NativeRunRecord | null = null
     return createAttemptRunner(f.store, fence, { pollMs: 2, runtime: {
       readRecord: id => transient?.session === id ? transient : readRecord(id),
       cancel: async () => assert.fail('隔离夹具不调用实际原生会话'),
       run: async actual => {
         const seed = actual.worktree!, key = actual.sessionCreateKey!, sessionId = sessionIdForCreateKey(key), workspace = join(f.parent, `parent-review-${calls.length}`)
-        const generate = actual.purpose === 'elaboration_generate', oldReview = !generate && attempt.number === rejectionAttempt
+        const generate = actual.purpose === 'elaboration_generate', oldReview = !generate && operation.id === operationId && attempt.number === rejectionAttempt
         const formatFailure = withAttachment && !generate && attempt.number === 1
-        if (!generate && attempt.number === 1) assert.match(actual.prompt, /完整子叶独审核实现和验收绑定/)
-        const output = generate ? { summary: '已提交父接口JSON草稿' } : oldReview ? rawReview : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
+        if (parentOwner && !generate && attempt.number === 1) assert.match(actual.prompt, /完整子叶独审核实现和验收绑定/)
+        const output = generate ? { summary: '已提交P1 JSON草稿' } : oldReview ? rawReview : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
         const branch = `codex/parent-review-${sessionId}`
         if (!generate) f.git('worktree', 'add', '-b', branch, workspace, seed.baseCommit)
-        const worktree = generate ? committedDraftFixture(f, actual, adaptElaborationNativeOutput(actual, parentRows), workspace) : nativeWorktreeResult(workspace, seed)
+        const worktree = generate ? committedDraftFixture(f, actual, adaptElaborationNativeOutput(actual, parentOwner ? parentRows : rows(original)), workspace) : nativeWorktreeResult(workspace, seed)
         if (generate) f.git('-C', workspace, 'switch', '-c', branch)
         const identity = { threadId: `parent-review-${sessionId}`, turnId: 'turn' }, execution = structuredExecutionPolicy(actual), resultDigest = contentHash(JSON.stringify(output))
         const prompt = nativeWorktreePrompt(actual.prompt, seed)
@@ -9299,8 +9311,27 @@ for (const witness of ['missing', 'canonical', 'attachment'] as const) test(`P1�
   }
   const previousCwd = process.cwd()
   process.chdir(f.root)
-  const result = await runSyncOperation(f.store, operationId, f.options).finally(() => process.chdir(previousCwd))
-  const attempts = f.store.listAttempts(operationId), prior = attempts[rejectionAttempt - 1], retry = attempts[rejectionAttempt]
+  t.after(() => process.chdir(previousCwd))
+  let result = await runSyncOperation(f.store, operationId, f.options)
+  if (formal) {
+    const previous = result.operation
+    assert.deepEqual(f.store.readRetryEligibility(previous.id), { eligible: true })
+    assert.equal(f.store.listAttempts(operationId).length, 1)
+    f.closeForRestart()
+    const protocol = openProtocol(join(f.parent, 'sync.sqlite'))
+    t.after(() => protocol.close())
+    f.store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) })
+    const admission = await prepareSyncAdmission(f.input, f.plan, { ingressKey: 'p1-leaf-review-formal-retry', rootCauseId: 'p1-leaf-review-formal-retry',
+      retryOf: previous.id, model: 'zcode:fixture/leaf-retry', origin: previous.origin, budget: previous.budget, managedRoot: f.managedRoot,
+      baselineSelection: f.store.readBusinessBaselineSelection(previous.id), executionScope: previous.scope, impactDigest: previous.impactDigest })
+    const retryOperation = f.store.admitAndEnqueue(admission)
+    f.store.ackDispatch(f.input.source.repositoryId, retryOperation.dispatchMessageId)
+    activeOperationId = retryOperation.id
+    result = await runSyncOperation(f.store, activeOperationId, f.options)
+    assert.equal(result.operation.retryOf, previous.id)
+  }
+  const attempts = [...f.store.listAttempts(operationId), ...formal ? f.store.listAttempts(activeOperationId) : []]
+  const prior = attempts[rejectionAttempt - 1], retry = attempts[rejectionAttempt]
   assert.equal(attempts.length, rejectionAttempt + 1, JSON.stringify({ failure: result.failure, calls: calls.map(({ attempt, owner, request }) => [attempt, owner, request.purpose]) }))
   assert.equal(attempts[0].id, first.attempt.id)
   assert.equal(prior.failure?.kind, 'repairable')
@@ -9313,10 +9344,11 @@ for (const witness of ['missing', 'canonical', 'attachment'] as const) test(`P1�
   assert.equal(priorStages.length, 1)
   const rejected = JSON.parse(readEvidence(commonDir, priorStages[0].resultRef).toString()) as ElaborationResult
   const round = rejected.rounds[0], draft = round.draft!
-  assert.equal(rejected.partitionBinding?.interfaceSeed?.parentPath, parentPath)
+  assert.equal(rejected.partitionBinding?.interfaceSeed?.parentPath, parentOwner ? parentPath : undefined)
   assert.equal(rejected.structurePassed, true)
   assert.equal(rejected.reviewPassed, false)
-  assert.deepEqual(round.findings.filter(item => item.severity === 'error').map(item => item.code), ['review_implementation_binding'])
+  assert.deepEqual(round.findings.filter(item => item.severity === 'error').map(item => item.code), witness === 'mixed'
+    ? ['review_implementation_binding', 'export-business-gap'] : ['review_implementation_binding'])
   assert.deepEqual(round.reviewOutput, rawReview)
   assert.deepEqual(round.traces.map(trace => trace.purpose), ['elaboration_generate', 'elaboration_review'])
   const reviewDispatch = prior.dispatchPlans.find(item => item.purpose === 'elaboration_review')!
@@ -9329,13 +9361,17 @@ for (const witness of ['missing', 'canonical', 'attachment'] as const) test(`P1�
   assert.ok(readRecord(round.traces[0].sessionId), '原生成canonical见证在两种模式中均存在')
   if (witness === 'missing') {
     assert.equal(result.failure?.code, 'review_retry_binding', JSON.stringify(result.failure))
-    assert.match(result.failure!.message, /父接口拒绝不匹配原只读请求、真实结果及追踪/)
+    assert.match(result.failure!.message, /拒绝不匹配原只读请求、真实结果及追踪/)
     assert.deepEqual(retry.dispatchPlans, [])
     assert.deepEqual(calls.map(call => call.request.purpose), ['elaboration_generate', 'elaboration_review'])
     assert.equal(result.operation.callsUsed, 2)
     assert.ok(retryStages.every(entry => !entry.stage.endsWith(':repair-diagnostics-provenance')))
+  } else if (witness === 'mixed') {
+    const resumed = calls.slice(rejectionAttempt + 1).filter(call => call.attempt === retry.number && call.owner === ownerPath)
+    assert.deepEqual(resumed.map(call => call.request.purpose), ['elaboration_generate', 'elaboration_review'])
+    assert.match(resumed[0].request.prompt, /export-business-gap/)
   } else {
-    const resumed = calls.filter(call => call.attempt === retry.number && call.owner === parentPath)
+    const resumed = calls.slice(rejectionAttempt + 1).filter(call => call.attempt === retry.number && call.owner === ownerPath)
     assert.deepEqual(resumed.map(call => call.request.purpose), ['elaboration_review'], JSON.stringify(result.failure))
     assert.deepEqual(resumed[0].request.worktree, calls[1].request.worktree)
     assert.ok(resumed[0].request.prompt.includes(JSON.stringify(rawReview)))
@@ -9347,6 +9383,9 @@ for (const witness of ['missing', 'canonical', 'attachment'] as const) test(`P1�
     assert.deepEqual(accepted.rounds[0].traces[0], round.traces[0])
     assert.notEqual(accepted.rounds[0].traces[1].sessionId, round.traces[1].sessionId)
     assert.equal(accepted.rounds[0].draft!.oid, draft.oid)
+    assert.equal(accepted.rounds[0].draft!.resultCommit, draft.resultCommit)
+    assert.equal(accepted.rounds[0].draft!.resultTree, draft.resultTree)
+    assert.deepEqual(accepted.changes, rejected.changes)
     if (withAttachment) {
       assert.deepEqual(calls.filter(call => call.owner === parentPath).map(({ attempt, request }) => [attempt, request.purpose]), [[1, 'elaboration_generate'], [1, 'elaboration_review'], [2, 'elaboration_review'], [3, 'elaboration_review']])
       const firstSource = stages[0].find(entry => entry.stage === priorStages[0].stage)!.resultRef
@@ -9368,7 +9407,7 @@ for (const witness of ['missing', 'canonical', 'attachment'] as const) test(`P1�
       assert.doesNotMatch(resumed[0].request.prompt, /elaboration-review-rejected\.raw/)
     }
   }
-  assert.ok(readStageDraft(commonDir, draft, draft).includes(parentId))
+  assert.ok(readStageDraft(commonDir, draft, draft).includes(parentOwner ? parentId : 'AC-EXPORT-03'))
   assert.equal(f.store.listJournals(operationId).length, 0)
   assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index)
   assert.deepEqual(readFileSync(join(f.root, 'src/export.js')), f.bytes)

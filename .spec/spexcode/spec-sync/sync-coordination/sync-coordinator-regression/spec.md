@@ -125,6 +125,8 @@ P1 根级适用性与分批草稿回归核实新阶段同时冻结两者。write
 
 逐值相同的P1草稿及运行诊断经过真实Git与隔离SQLite的分区协调器，在新返修请求只发一组完整发现及第二角色引用。原检查点保留两组原值，短版定位及不合格owner反例继续走各自门禁。稳定派发回归同时核新attempt的提示冻结字段和历史reserved请求。 Native 父接口独审标记只在新阶段冻结，旧 reserved 请求的提示、schema 与摘要逐值重放。新父接口续审在原稿结构通过并遭完整实现绑定拒绝时验证相同候选、源码和测试 Git 对象。混合业务修复仍续生成。候选、原稿、只读树失配或重复审查身份均拒绝。 受控 Native 入口回归分别保留及省略原已完成独审的 canonical 会话见证。见证有效时仅续审原候选，缺失时返回绑定错误，零新派发且无新 provenance。三次 attempt 的回归依次保存格式拒稿原字节、核对后继只读树上的精确附件并记录绑定拒绝、只续审原候选。候选变更的 Git 对象逐值保持。
 
+普通完整叶的同一夹具覆盖纯 `review_implementation_binding` 拒绝、原独审 canonical 见证缺失和混合业务发现。自动重试及重开 SQLite 后换模型的正式重试只续原只读 Git 候选，保留原作者、稿件 OID、提交、树和候选摘要。缺失见证时零派发，混合发现仍续生成。父接口的后继独审沿已认证的候选基础树，只携最新绑定拒绝，原格式附件仍可从前一审查原件核验。
+
 新增真实Git/私有SQLite/正式ZCode stop场景：EPIPE前仅有untracked invalidJSON且HEAD==seed，旧clean门重复失败，修复后新seed保原bytes；tracked/staged亦然。核较新physical承接较旧认证稿、旧physical晚观察不覆盖更新Git、review仅续审保ready及原诊断、P1物理稿续改正常commit后独立accept；source/tests/schema/context/index/owner/session/stop/seed/root/fence/CAS反例拒绝。原record/checkpoint/Native文件/raw index/HEAD/源draft逐字保持；只证明受控真实机制，不替代现场模型恢复。
 
 已停止的 P0 分析正常提交与普通 ignored 缓存并存时，旧协调器在下一派发前拒绝。新协调器从同一真实 Git 对象冻结未批准草稿，复核新 seed 精确字节与原 Git、索引、Native 原件。新请求保留后冷重启 SQLite 并改变旧工作树，正式续入的请求与保留摘要逐字一致，仍仅一份材料证明。托管投影及伪造保护文件反例沿 [[sync-stage-worktree]] 的相同提交验证器。
