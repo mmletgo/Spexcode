@@ -2511,8 +2511,9 @@ function* approvedBehaviorPartitionSource(store: SyncStore, operation: SyncOpera
 
 /** 逐分区冷验原审批，历史文件仅作为尚待当前独审的作者材料。 */
 type HistoricalBehaviorAuthor = {
-  owner: SyncOperation; origin: SyncAttempt; draft: ElaborationDraft; authorTrace: ElaborationTrace; reviewTrace: ElaborationTrace
-  analysisRef: BlobRef; analysis: CodeBehaviorAnalysis; authorRequestRef: BlobRef; reviewRequestRef?: BlobRef
+  approvalOperation: SyncOperation; approvalAttempt: SyncAttempt; approvalRef: BlobRef; approval: CodeBehaviorAnalysis
+  draft: ElaborationDraft; authorTrace: ElaborationTrace; authorRequestRef: BlobRef
+  reviewTrace: ElaborationTrace; reviewRequestRef?: BlobRef
 }
 type BehaviorApprovalHistory = Map<string, HistoricalBehaviorAuthor>
 
@@ -2561,15 +2562,16 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
     if (!originalOwner) return null
     const originBasis = withCheckpointStageBasis(originalOwner, wrapper.readSetDigest, selection)
     const continuation = partitionStage<CodeBehaviorContinuation>(store, originBasis, origin, `${key}:continuation`, selection, indexFor(origin))?.result
+    const approval = { approvalOperation: originalOwner, approvalAttempt: origin, approvalRef: local.resultRef, approval: local.result }
+    const reviewTrace = local.result.traces[1]
     const inherited = local.result.crossFreezeAuthor
-    if (inherited?.version === 'code-behavior-identical-author-v1') {
+    if (inherited) {
       const locked = findLockedCrossFreezeSource(store, originalOwner, inherited.bindingRef)
-      const previous = locked && historicalBehaviorAuthor(store, locked.selected.source, partitionId, changedPaths, history)
-      const reviewTrace = local.result.traces[1]
+      const previous = locked && historicalBehaviorAuthor(store, locked.selected.source, inherited.oldPartitionId, changedPaths, history)
       const reviewRequestRef = local.result.inheritedReview ? previous?.reviewRequestRef : continuation?.reviewResult?.requestRef
       if (!previous || !reviewRequestRef || canonical(previous.authorTrace) !== canonical(local.result.traces[0])
         || local.result.inheritedReview && canonical(previous.reviewTrace) !== canonical(reviewTrace)) return null
-      const found = { ...previous, owner: originalOwner, origin, analysisRef: local.resultRef, analysis: local.result, reviewTrace, reviewRequestRef }
+      const found = { ...previous, ...approval, reviewTrace, reviewRequestRef }
       history.set(historyKey, found)
       return found
     }
@@ -2577,8 +2579,8 @@ function historicalBehaviorAuthor(store: SyncStore, source: CrossFreezeSource, p
     if (!draft || !ready || ready.draftOid !== draft.oid || ready.resultCommit !== draft.resultCommit || ready.trace.purpose !== 'code_behavior_analyze'
         || canonical(ready.trace) !== canonical(local.result.traces[0]) || draft.sourceInputId !== old.input.id
         || !authenticateApprovedBehaviorPartition(store, originBasis, origin, key, local.result, changedPaths, selection, indexFor, draft.schemaDigest, true, undefined, readRecord)) return null
-    const found = { owner: originalOwner, origin, draft, authorTrace: ready.trace, reviewTrace: local.result.traces[1], analysisRef: local.resultRef, analysis: local.result,
-      authorRequestRef: ready.requestRef, reviewRequestRef: continuation.reviewResult?.requestRef }
+    const found = { ...approval, draft, authorTrace: ready.trace, authorRequestRef: ready.requestRef,
+      reviewTrace, reviewRequestRef: continuation.reviewResult?.requestRef }
     history.set(historyKey, found)
     return found
   }
@@ -2930,8 +2932,8 @@ function crossFreezeP0ImpactInput(
   readPaths: readonly string[], timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef,
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
   return {
-    operation, attemptId, source: { ...source, operation: author.owner, attempts: [author.origin] }, owner: partitionId, stage: 'p0', seed, timeoutMs, readPaths,
-    prior: { attemptId: author.origin.id, candidateDigest: rawRef.sha256, resultRef: rawRef, approvalRef: author.analysisRef,
+    operation, attemptId, source: { ...source, operation: author.approvalOperation, attempts: [author.approvalAttempt] }, owner: partitionId, stage: 'p0', seed, timeoutMs, readPaths,
+    prior: { attemptId: author.approvalAttempt.id, candidateDigest: rawRef.sha256, resultRef: rawRef, approvalRef: author.approvalRef,
       author: author.authorTrace, reviewer: author.reviewTrace },
   }
 }
@@ -2941,8 +2943,8 @@ function crossFreezeP0AuthorProof(
   partitionId: string, bindingRef: BlobRef, impactReviewRef: BlobRef,
 ): CodeBehaviorCrossFreezeAuthorProof {
   return {
-    version: 'code-behavior-cross-freeze-author-v1', oldOperationId: author.owner.id, oldAttemptId: author.origin.id,
-    oldPartitionId: partitionId, oldResultRef: author.analysisRef, oldInputId: author.owner.input.id,
+    version: 'code-behavior-cross-freeze-author-v1', oldOperationId: author.approvalOperation.id, oldAttemptId: author.approvalAttempt.id,
+    oldPartitionId: partitionId, oldResultRef: author.approvalRef, oldInputId: author.draft.sourceInputId,
     oldInputDigest: author.authorTrace.inputDigest, bindingRef, impactReviewRef,
   }
 }
@@ -2952,9 +2954,9 @@ function identicalCrossFreezeP0Author(
   partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs,
 ): CodeBehaviorCrossFreezeAuthor | null {
   const commonDir = operation.input.source.commonDir
-  if (!author.reviewRequestRef || author.analysis.reviewDiagnosticRef
-    || inputs.sourceTree !== operation.input.immutableTree || inputs.sourceTree !== author.owner.input.immutableTree
-    || inputs.composedTree !== attempt.composedInput?.tree || inputs.composedTree !== author.origin.composedInput?.tree
+  if (!author.reviewRequestRef || author.approval.reviewDiagnosticRef
+    || inputs.sourceTree !== operation.input.immutableTree || inputs.sourceTree !== author.approvalOperation.input.immutableTree
+    || inputs.composedTree !== attempt.composedInput?.tree || inputs.composedTree !== author.approvalAttempt.composedInput?.tree
     || inputs.analysisSchemaDigest !== author.draft.schemaDigest) return null
   const request = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString('utf8')) as ElaborationSessionRequest
   const originalAuthor = request(author.authorRequestRef), originalReview = request(author.reviewRequestRef)
@@ -2964,12 +2966,12 @@ function identicalCrossFreezeP0Author(
   const authorRules = behaviorApprovalRulesDigest(originalAuthor.prompt, originalAuthor.inputDigest)
   const reviewRules = behaviorApprovalRulesDigest(originalReview.prompt, originalReview.inputDigest, reviewContext.pendingAnalysis.analysisDigest)
   if (!authorRules || !reviewRules) return null
-  const proof: CodeBehaviorIdenticalAuthorProof = { version: 'code-behavior-identical-author-v1', oldOperationId: author.owner.id,
-    oldAttemptId: author.origin.id, oldPartitionId: partitionId, oldResultRef: author.analysisRef, oldInputId: author.draft.sourceInputId,
+  const proof: CodeBehaviorIdenticalAuthorProof = { version: 'code-behavior-identical-author-v1', oldOperationId: author.approvalOperation.id,
+    oldAttemptId: author.approvalAttempt.id, oldPartitionId: partitionId, oldResultRef: author.approvalRef, oldInputId: author.draft.sourceInputId,
     oldInputDigest: author.authorTrace.inputDigest, bindingRef, inputs,
     ...(author.authorTrace.inputDigest === author.reviewTrace.inputDigest ? {} : { oldReviewInputDigest: author.reviewTrace.inputDigest }) }
   return { draft: author.draft, trace: author.authorTrace, proof, independentOf: [author.reviewTrace], approvalComparison: {
-    candidate: behaviorApprovalCandidateDigest(author.analysis), review: author.reviewTrace, authorRules, reviewRules,
+    candidate: behaviorApprovalCandidateDigest(author.approval), review: author.reviewTrace, authorRules, reviewRules,
   } }
 }
 
@@ -5664,7 +5666,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const identical = identicalCrossFreezeP0Author(operation, current, author, partition.id, selected.bindingRef, binding.identicalInputs)
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
         }
-        if (!selected.source.legacyImpactEligible || author.analysis.crossFreezeAuthor) return null
+        if (!selected.source.legacyImpactEligible) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
           crossFreezeP0ImpactInput(owner, prior.id, selected.source, partition.id, author,
@@ -5676,7 +5678,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const index = readSyncCheckpointStageIndex(store, owner, prior)
           const retry = partitionStage<CrossFreezeImpactRetry>(store, owner, prior, retryKey, undefined, index)?.result
           if (!retrying && retry && retry.currentInputDigest === currentInputDigest) {
-            if (!matchesCrossFreezeImpactRetry(retry, selected.bindingRef, author.analysisRef, currentInputDigest)
+            if (!matchesCrossFreezeImpactRetry(retry, selected.bindingRef, author.approvalRef, currentInputDigest)
               || canonical(prior.composedInput) !== canonical(view.composed)) fail('cross_freeze_native_binding', 'P0 影响续审缺少同一冻结原稿或组合输入')
             authenticateCrossFreezeImpactRetry(store, owner, prior, retry, timeoutMs => impactInput(owner, prior, timeoutMs), options.nativeExecution?.runtime?.readRecord)
             retrying = true
@@ -5694,7 +5696,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs))
         const evidence = await runCrossFreezeImpact(runner, store, operation, current.id, prepared, signal, assertMaterialFence,
           checkpointRef => { saveStage(store, fence!, retryKey, { version: 'cross-freeze-impact-retry-v1',
-            sourceRef: selected.bindingRef, authorRef: author.analysisRef, currentInputDigest, checkpointRef } satisfies CrossFreezeImpactRetry) },
+            sourceRef: selected.bindingRef, authorRef: author.approvalRef, currentInputDigest, checkpointRef } satisfies CrossFreezeImpactRetry) },
           options.nativeExecution?.runtime?.readRecord)
         const impactReviewRef = saveStage(store, fence!, `${key}:cross-freeze-impact`, {
           version: 'cross-freeze-p0-impact-v1', sourceRef: selected.bindingRef, currentInputDigest,
