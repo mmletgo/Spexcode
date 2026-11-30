@@ -1402,7 +1402,8 @@ function connectClaudeStructuredStream({ stdin, stdout }, options, callbacks) {
       await callbacks.onEvent(projection);
       if (projection.kind === "result") {
         const terminal = claudeWorktreeTerminal(projection.result);
-        matchedTerminal = options.worktree && rootEvent && matchedEcho && terminal.isSuccess && terminal.output !== void 0 && claudeTerminalMatchesIdentity(projection.result, options);
+        const successful = terminal.isSuccess && terminal.output !== void 0;
+        matchedTerminal = options.worktree && rootEvent && matchedEcho && (successful || isClaudeRateLimitResult(projection.receipt)) && claudeTerminalMatchesIdentity(projection.result, options);
         stdin.end();
       }
     }).catch((error) => callbacks.onError(error, observed));
@@ -1422,8 +1423,11 @@ function connectClaudeStructuredStream({ stdin, stdout }, options, callbacks) {
     close: () => lines.close()
   };
 }
+function isClaudeRateLimitResult(result) {
+  return result.type === "result" && result.subtype === "success" && result.is_error === true && result.apiErrorStatus === 429;
+}
 function isClaudeRateLimitTerminal(result, exit) {
-  return result.type === "result" && result.subtype === "success" && result.is_error === true && result.apiErrorStatus === 429 && exit.code === 1 && exit.signal === null;
+  return isClaudeRateLimitResult(result) && exit.code === 1 && exit.signal === null;
 }
 var CLAUDE_LEGACY_CLI_VERSION, CLAUDE_VERSION_ARGS, CLAUDE_FROZEN_TOOLS, frozenSystemPrompt, authenticationKeys, isolatedSettings, streamArgs, ClaudeNativeProtocolError, truncatedRecoveryText, outputLimitRecoveryText, structuredOutputEnforcement, recoveryTexts, historyRecordKeys, historyRowTypes, structuredOutputErrorPrefix;
 var init_claude = __esm({
