@@ -41,7 +41,7 @@ export function checkAuthorEvidence(draft: AuthorEvidenceDraft, plan: SyncCoordi
       if (!known) report(`冻结证据中没有此 ${kind} 引用：${ref}`, location)
       return ''
     })
-    if (mandatory.size) for (const id of new Set(prose.match(/\bVERIFY-[A-Z0-9]+(?:-[A-Z0-9]+)*\b/g))) {
+    if (mandatory.size) for (const id of new Set(prose.match(/(?<![\w-])VERIFY-[A-Z0-9]+(?:-[A-Z0-9]+)*(?![\w-])/g))) {
       report(`正式验证 ${id} 须使用精确登记引用；普通定向测试请单独引用实际路径及稳定 ID`, location)
     }
     if (/(?:\b(?:ImportError|ModuleNotFoundError)\b|(?:导入|import).{0,100}(?:首个失败|首先失败|先失败)|(?:首个失败|首先失败|先失败).{0,100}(?:导入|import))/i.test(prose)) {
