@@ -86,6 +86,8 @@ P1材料回调还接收当前StageDraftBinding、含完整只读overlay的真实
 
 此类独审权限/绑定错误仅重开独审：原生成JSON或Git稿、原summary追踪和候选必须经当前完整输入、source、schema、目标范围、唯一renderer、机械校验及candidate摘要重新证明，且原review在当前范围下仍确属权限/绑定错误；不能凭旧finding.code取得资格。沿现有rounds及同owner已结算repairDiagnostics保留原review、拒因、Git身份与generation trace，新round只派独立read审查同一候选，不重新生成，不新增业务/源码/tests写权。真正域内repair、输入/分析变化或机械检查失败仍走原修复/失效门；预算、取消、独立性与全图seal保持。新任务范围只是prompt派生数据，不追补历史请求、字段或marker。
 
+普通 Native 完整叶只有在原独立报告的每项发现与当前范围校验产生的 `review_scope` 或 `review_binding` 一一对应时，才按 [[sync-coordinator]] 仅续独审。若同一报告另有绑定有效的业务发现，则继续原修稿流程。续独审保留真实原报告及具体拒因，重新使用同一候选、当前审查 schema 和完整只读范围。前次格式拒稿附件用于核对原树，当前独审以此次结构化拒绝及其原报告为诊断。
+
 经[[sync-coordinator]]认证的原ZCode `session/events` 独审超时也沿仅续审入口。程序冷读原Git草稿，逐项重核owner、source、精确业务schema、唯一renderer和机械门，并要求候选摘要、原任务和owner范围、实际只读评审seed及评审schema一致。身份冲突在派发前明确停止，剩余预算不能转为自动生成。旧失败没有review、accept或ready。新只读评审使用当前冻结的完整独审范围，独立于原生成及原超时会话和线程；通过前原候选仍未批准，预算和后续全图封口继续生效。
 
 同一候选的独审因严格JSON/schema失败且原拒稿经[[sync-coordinator]]认证时，也仅续独审。程序先按原schema和当前冻结输入冷验同一生成稿、候选、任务和完整只读树。连续失败时，旧评审树只可比同一候选树多原请求实际承载且已认证的一份拒稿附件，按真实路径、原始字节和全部保护对象逐值重建。当前独审seed仅附上一轮完整拒稿的精确字节，路径由其摘要确定且不能覆盖候选；仍只读。拒稿不作裁决、批准、指令或业务事实，新独立审查须核原候选并提交精确schema的完整JSON。临时附件不进入业务candidate或交付，任何绑定不符停止派发。
