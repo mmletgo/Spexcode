@@ -5532,7 +5532,7 @@ for (const target of ['code_behavior_analyze', 'elaboration_generate'] as const)
   assert.equal(f.calls.some(call => call.purpose === 'code_generate'), false)
 })
 
-for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read-witness', 'format-read-witness-twice', 'format-read-witness-prelaunch', 'format-wrong-witness', 'format-formal-retry', 'format-terminal-retry', 'format-terminal-claude-missing-final', 'format-terminal-parent-aggregate-raw', 'format-terminal-managed-quota', 'format-terminal-managed-quota-unavailable', 'format-terminal-stopped-review', 'format-terminal-stopped-review-unobserved', 'format-terminal-stopped-review-cancelling', 'format-terminal-stopped-review-cancelling-unobserved', 'format-terminal-stopped-review-cancelling-resume', 'format-terminal-stopped-review-prelaunch-resume', 'format-sibling-stopped-draft', 'format-sibling-checkpoint-failure', 'format-sibling-checkpoint-failure-wrong-packet', 'format-sibling-cancellation-pending', 'format-sibling-cancellation-pending-wrong-packet', 'format-sibling-cancellation-pending-newer-generation', 'format-sibling-cancellation-pending-unsettled', 'format-wrong-packet', 'format-wrong-candidate', 'legacy-review', 'v3-review', 'paused', 'paused-review', 'newer-generation', 'wrong-stop', 'wrong-candidate', 'wrong-task', 'partition-settled-interrupted-review'] as const) test(`P1已结算${mode.startsWith('format-terminal-stopped-review') ? '失败后正式停止的独审' : mode.startsWith('format-terminal-managed-quota') ? '托管额度失败独审' : mode.startsWith('format') ? '格式失败独审' : mode === 'partition-settled-interrupted-review' ? '中断前独审绑定拒绝' : 'session/events独审超时'}只重审同一Git候选 ${mode}`, async t => {
+for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read-witness', 'format-read-witness-twice', 'format-read-witness-prelaunch', 'format-wrong-witness', 'format-formal-retry', 'format-terminal-retry', 'format-terminal-claude-missing-final', 'format-terminal-parent-aggregate-raw', 'format-terminal-managed-quota', 'format-terminal-managed-quota-unavailable', 'format-terminal-stopped-review', 'format-terminal-stopped-review-unobserved', 'format-terminal-stopped-review-cancelling', 'format-terminal-stopped-review-cancelling-unobserved', 'format-terminal-stopped-review-cancelling-resume', 'format-terminal-stopped-review-prelaunch-resume', 'format-sibling-stopped-draft', 'format-sibling-checkpoint-failure', 'format-sibling-checkpoint-failure-wrong-packet', 'format-sibling-cancellation-pending', 'format-sibling-cancellation-pending-wrong-packet', 'format-sibling-cancellation-pending-newer-generation', 'format-sibling-cancellation-pending-unsettled', 'format-wrong-packet', 'format-wrong-candidate', 'legacy-review', 'v3-review', 'paused', 'paused-review', 'newer-generation', 'wrong-stop', 'wrong-candidate', 'wrong-task', 'partition-settled-interrupted-review', 'scope-binding-repairable', 'scope-binding-repairable-missing', 'scope-binding-repairable-mixed', 'scope-binding-repairable-attachment', 'scope-binding-formal', 'scope-binding-formal-missing', 'scope-binding-formal-mixed'] as const) test(`P1已结算${mode.startsWith('scope-binding') ? '越界独审绑定拒绝' : mode.startsWith('format-terminal-stopped-review') ? '失败后正式停止的独审' : mode.startsWith('format-terminal-managed-quota') ? '托管额度失败独审' : mode.startsWith('format') ? '格式失败独审' : mode === 'partition-settled-interrupted-review' ? '中断前独审绑定拒绝' : 'session/events独审超时'}只重审同一Git候选 ${mode}`, async t => {
   const prelaunchReview = mode === 'format-terminal-stopped-review-prelaunch-resume'
   const prelaunchDiagnostic = mode === 'format-read-witness-prelaunch'
   const stoppedReview = mode.startsWith('format-terminal-stopped-review'), omitFailedObservation = mode === 'format-terminal-stopped-review-unobserved'
@@ -5545,18 +5545,24 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
   const terminalQuota = mode.startsWith('format-terminal-managed-quota')
   const unavailableQuotaSuccessor = mode === 'format-terminal-managed-quota-unavailable'
   let quotaSuccessorAvailable = !unavailableQuotaSuccessor
-  const formatFailure = mode.startsWith('format') && !stoppedReview && !terminalQuota
+  const scopeBinding = mode.startsWith('scope-binding')
+  const scopeFormal = mode.startsWith('scope-binding-formal')
+  const scopeMixed = scopeBinding && mode.endsWith('-mixed')
+  const scopeMissing = scopeBinding && mode.endsWith('-missing')
+  const scopeAttachment = mode === 'scope-binding-repairable-attachment'
+  const formatFailure = scopeAttachment || mode.startsWith('format') && !stoppedReview && !terminalQuota
   const { managedModel } = await import('../llm-manager-route.js')
   const quotaAnchor = { vendor: 'claude', model: 'preferred', kind: 'anthropic-messages', routeId: '1'.repeat(64) } as const
   const quotaSuccessor = { vendor: 'zcode', model: 'bigmodel-api/GLM-5.3-Flash', kind: 'cli', routeId: '2'.repeat(64) } as const
   const quotaLookups: string[] = []
   const formatTwice = mode === 'format-twice' || mode === 'format-read-witness-twice' || prelaunchDiagnostic
-  const readWitness = mode === 'format-read-witness' || mode === 'format-read-witness-twice' || mode === 'format-wrong-witness' || prelaunchDiagnostic
+  const readWitness = scopeAttachment || mode === 'format-read-witness' || mode === 'format-read-witness-twice' || mode === 'format-wrong-witness' || prelaunchDiagnostic
   const wrongWitness = mode === 'format-wrong-witness'
   const wrongPacket = mode.endsWith('-wrong-packet')
   const wrongCandidate = mode === 'wrong-candidate' || mode === 'format-wrong-candidate'
   const failureCode = terminalQuota ? 'provider_quota_exhausted' : pendingReview ? 'cancellation_pending' : stoppedReview ? 'failed' : formatFailure ? 'structured_output_format_invalid' : 'native_rpc_timeout'
-  const formalRetry = mode === 'format-formal-retry', terminalRetry = mode === 'format-terminal-retry' || parentAggregateRaw || claudeReviewFixture || terminalQuota || prelaunchReview, codeToSpec = formatTwice || formalRetry || terminalRetry
+  const localFailureCode = scopeBinding ? 'repair_budget_exhausted' : failureCode
+  const formalRetry = mode === 'format-formal-retry', terminalRetry = scopeFormal || mode === 'format-terminal-retry' || parentAggregateRaw || claudeReviewFixture || terminalQuota || prelaunchReview, codeToSpec = scopeBinding || formatTwice || formalRetry || terminalRetry
   const interruptedReview = mode === 'partition-settled-interrupted-review'
   const siblingCheckpointFailure = mode.startsWith('format-sibling-checkpoint-failure')
   const siblingCancellationPending = mode.startsWith('format-sibling-cancellation-pending')
@@ -5569,13 +5575,14 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
   const siblingPath = '.spec/project/beta/import-contract/spec.md'
   const siblingSource = original.replaceAll('export-job', 'import-job').replaceAll('EXPORT', 'IMPORT').replaceAll('export-contract', 'import-contract').replaceAll('src/export.js', 'src/beta/import.js').replaceAll('tests/export.test.mjs', 'tests/import.test.mjs')
   const retryEnvironment = { version: 'trusted-test-v1' as const, image: 'node@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392', platform: 'linux/arm64' as const, memoryBytes: 128 * 1024 * 1024, cpus: 1, pidsLimit: 64, scratchBytes: 16 * 1024 * 1024, logBytes: 128 * 1024 }
+  const retryVerifications = (terminalRetry ? [original, siblingSource] : [original]).map(spec => {
+    const verify = parseContract({ nodeId: 'fixture', path: contractPath, source: spec }).contract!.items.find(item => item.kind === 'VERIFY')!
+    assert.equal(verify.kind, 'VERIFY')
+    return { definition: { id: verify.id, command: verify.command, cwd: verify.cwd, timeoutMs: verify.timeoutMs }, environment: retryEnvironment }
+  })
   const retryPartition: Partial<SyncCoordinatorPlan> = terminalRetry ? {
     targets: [{ nodeId: 'export-contract', path: contractPath }, { nodeId: 'import-contract', path: siblingPath }],
-    verifications: [original, siblingSource].map(spec => {
-      const verify = parseContract({ nodeId: 'fixture', path: contractPath, source: spec }).contract!.items.find(item => item.kind === 'VERIFY')!
-      assert.equal(verify.kind, 'VERIFY')
-      return { definition: { id: verify.id, command: verify.command, cwd: verify.cwd, timeoutMs: verify.timeoutMs }, environment: retryEnvironment }
-    }),
+    verifications: retryVerifications,
     sourcePaths: ['src/export.js', 'src/beta/import.js'], commitTrigger: { before: null, paths: ['src/export.js', 'src/beta/import.js'] },
   } : {}
   const siblingFiles: Record<string, string> = terminalRetry ? {
@@ -5583,8 +5590,28 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
     'src/beta/import.js': readFileSync(new URL('src/export.js', fixturePath), 'utf8'),
     'tests/import.test.mjs': readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', 'IMPORT').replaceAll('../src/export.js', '../src/beta/import.js'),
   } : {}
-  const f = await fixture(t, { maxAttempts: prelaunchDiagnostic ? 4 : ['newer-generation', 'paused-review', 'wrong-task', 'format-formal-retry', 'format-wrong-packet'].includes(mode) || siblingWithNewerAuthor || formatTwice ? 3 : 2, maxCalls: 30, maxRepairs: prelaunchDiagnostic ? 3 : ['wrong-task', 'format-wrong-packet'].includes(mode) || formatTwice ? 2 : 1, timeoutMs: 120_000 }, false, original, 'project', original, { ...plan, ...retryPartition, agentWorkflow: 'native-worktree-v1', ...(formalRetry || terminalRetry ? { executionScope: { paths: terminalRetry ? [contractPath, siblingPath] : [contractPath], contractIds: [], flowIds: [] } } : {}) }, undefined, codeToSpec ? 'code' : 'spec', terminalQuota ? managedModel(quotaAnchor) : claudeReviewFixture ? 'claude:default' : 'zcode:default', partitioned, siblingFiles)
-  if (claudeReviewFixture || terminalQuota || prelaunchReview) {
+  const scopeVerification = { definition: { id: 'VERIFY-HISTORY-01', command: ['node', '--version'], cwd: '.', timeoutMs: 1000 }, environment: retryEnvironment }
+  if (scopeBinding) siblingFiles['.spec/project/spec.md'] = `---
+title: 导出共享登记
+status: active
+contract-schema: sync-v1
+---
+## raw source
+
+共享验证登记
+
+## expanded spec
+
+### VERIFY
+
+| id | command | cwd | timeout-ms |
+| --- | --- | --- | --- |
+| VERIFY-HISTORY-01 | ["node","--version"] | . | 1000 |
+`
+  const f = await fixture(t, { maxAttempts: prelaunchDiagnostic ? 4 : scopeAttachment || ['newer-generation', 'paused-review', 'wrong-task', 'format-formal-retry', 'format-wrong-packet'].includes(mode) || siblingWithNewerAuthor || formatTwice ? 3 : 2, maxCalls: 30, maxRepairs: prelaunchDiagnostic ? 3 : scopeAttachment || ['wrong-task', 'format-wrong-packet'].includes(mode) || formatTwice ? 2 : 1, timeoutMs: 120_000 }, false, original, 'project', original, { ...plan, ...retryPartition, ...(scopeBinding ? { verifications: [
+    ...retryVerifications, scopeVerification,
+  ] } : {}), agentWorkflow: 'native-worktree-v1', ...(formalRetry || terminalRetry ? { executionScope: { paths: terminalRetry ? [contractPath, siblingPath] : [contractPath], contractIds: [], flowIds: [] } } : {}) }, undefined, codeToSpec ? 'code' : 'spec', terminalQuota ? managedModel(quotaAnchor) : claudeReviewFixture ? 'claude:default' : 'zcode:default', partitioned, siblingFiles)
+  if (scopeBinding || claudeReviewFixture || terminalQuota || prelaunchReview) {
     const priorCwd = process.cwd()
     process.chdir(f.root)
     t.after(() => process.chdir(priorCwd))
@@ -5613,6 +5640,18 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
       assert.equal(value.failure?.code, failureCode)
       if (siblingCheckpointFailure || siblingCancellationPending) throw new continuationCoordinator.SyncCoordinatorError(siblingFailureCode, '兄弟分区的原生失败原件仍待认证')
       throw new Error('已停物理草稿的owner/seed、只读文件或index发生越界变化')
+    }
+  }
+  if (scopeMissing && !scopeFormal) {
+    const recordFailure = f.store.recordFailure.bind(f.store)
+    f.store.recordFailure = (fence, issue, continueRepair) => {
+      const result = recordFailure(fence, issue, continueRepair)
+      if (issue.code === 'repair_budget_exhausted') {
+        const dispatch = f.store.readAttempt(fence.attemptId).dispatchPlans.find(item => item.purpose === 'elaboration_review')!
+        const record = readRecord(dispatch.session!.sessionId)!
+        writeRecord({ ...record, createPayloadHash: contentHash('corrupted canonical Native payload') })
+      }
+      return result
     }
   }
   if (interruptedReview) {
@@ -5737,7 +5776,7 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
         const sibling = terminalRetry && ownerPath(actual) === siblingPath
         const authorRejected = !prelaunchReview && sibling && (active.id === f.operation.id || parentAggregateRaw) && actual.purpose === 'elaboration_generate'
           && (!resumeInterruptedReview || attempt.number === 1)
-        const timingOut = !interruptedReview && (!terminalRetry || (active.id === f.operation.id || parentAggregateRaw) && (!sibling || prelaunchReview)) && actual.purpose === 'elaboration_review' && attempt.number <= (formatTwice ? 2 : 1)
+        const timingOut = (!scopeBinding || scopeAttachment) && !interruptedReview && (!terminalRetry || (active.id === f.operation.id || parentAggregateRaw) && (!sibling || prelaunchReview)) && actual.purpose === 'elaboration_review' && attempt.number <= (formatTwice ? 2 : 1)
         let draft: unknown
         if (actual.purpose === 'code_behavior_analyze' || actual.purpose === 'code_behavior_review') {
           const task = nativeTask(actual, f.input.source.commonDir) as { requiredChangedPaths: string[] }
@@ -5753,7 +5792,13 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
           : adaptElaborationNativeOutput(actual, rows(original))
         else assert.equal(actual.purpose, 'elaboration_review')
         const worktree = draft ? committedDraftFixture(f, actual, draft, workspace) : undefined
-        const output = draft ? { summary: '已正常提交草稿' } : interruptedReview && attempt.number === 1
+        const badScope = scopeBinding && !sibling && active.id === f.operation.id && attempt.number === (scopeAttachment ? 2 : 1)
+        const output = draft ? { summary: '已正常提交草稿' } : badScope
+          ? { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [
+            { code: 'invented-schema-obligation', kind: 'repair', message: '封闭字段必须使用特定错误类型', affectedIds: ['AC-SCHEMA-CLOSED-VOCAB', 'RULE-SCHEMA-CLOSED'], evidence: `${contractPath}:42`, decision: '修改结构校验' },
+            ...scopeMixed ? [{ code: 'export-business-gap', kind: 'repair', affectedIds: ['REQ-EXPORT-01'], message: '未覆盖同一导出请求的重试', evidence: `${contractPath}#raw source 保留第一次成功的结果`, decision: '补齐重试约束的业务说明' }] : [],
+          ] }
+          : interruptedReview && attempt.number === 1
           ? { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{ code: 'review_binding', kind: 'repair', message: '修复目标须引用现存契约条款', affectedIds: ['REQ-EXPORT-01', 'export-contract'], evidence: `${contractPath}:42`, decision: '修复验收前的引用' }] }
           : { verdict: 'accept', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [] }
         const resultDigest = contentHash(JSON.stringify(output))
@@ -5762,7 +5807,7 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
         const pendingStop = pendingReview && timingOut
         const failed = timingOut || authorRejected, errorCode = authorRejected ? 'unsupported' : failureCode
         const awaitingRecovery = stoppedReview && timingOut && !prelaunchReview, prelaunchFailure = prelaunchReview && timingOut
-        const branch = claudeReviewFixture || terminalQuota || prelaunchReview ? `codex/fixture-terminal-review-${sessionId}` : null
+        const branch = scopeBinding || claudeReviewFixture || terminalQuota || prelaunchReview ? `codex/fixture-terminal-review-${sessionId}` : null
         if (worktree && branch) f.git('-C', workspace, 'switch', '-c', branch)
         else if (!worktree && branch) f.git('worktree', 'add', '-b', branch, workspace, seed.baseCommit)
         else if ((!failed || readWitness) && !worktree) f.git('worktree', 'add', '--detach', workspace, seed.baseCommit)
@@ -5865,21 +5910,22 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
       .map(entry => JSON.parse(readEvidence(commonDir, entry.resultRef).toString('utf8')) as ElaborationResult)
     const priorLocals = readLocals(old), rejected = (prelaunchReview
       ? priorLocals.find(local => local.changes.some(change => change.path === contractPath))
-      : priorLocals.find(local => local.failure?.code === failureCode))!
+      : priorLocals.find(local => local.failure?.code === localFailureCode))!
     assert.equal(priorLocals.length, 2)
     assert.ok(rejected)
     if (prelaunchReview) assert.ok(priorLocals.find(local => local !== rejected)?.candidateDigest)
     else assert.equal(priorLocals.find(local => local !== rejected)?.candidateDigest, null)
     const authorRound = rejected.rounds.at(-1)!
-    assert.equal(rejected.structurePassed, true)
+    assert.equal(rejected.structurePassed, true, JSON.stringify(rejected.rounds.at(-1)?.findings))
     assert.equal(rejected.reviewPassed, false)
-    assert.equal(rejected.failure?.code, failureCode)
+    assert.equal(rejected.failure?.code, localFailureCode)
     assert.ok(authorRound.draft?.resultCommit)
-    if (claudeReviewFixture || terminalQuota || prelaunchReview) assert.equal(authorRound.rejectedOutput, undefined)
+    if (scopeFormal) assert.deepEqual(authorRound.findings.filter(issue => issue.severity === 'error').map(issue => issue.code), ['review_binding'])
+    if (scopeFormal || claudeReviewFixture || terminalQuota || prelaunchReview) assert.equal(authorRound.rejectedOutput, undefined)
     else assert.ok(authorRound.rejectedOutput)
     assert.ok(authorRound.candidateDigest)
     const oldReviewer = calls.find(call => ownerPath(call) === contractPath && call.purpose === 'elaboration_review')!
-    const oldReviewDispatch = old.dispatchPlans.find(dispatch => dispatch.session?.sessionId === rejected.failure?.sessionId)!
+    const oldReviewDispatch = old.dispatchPlans.find(dispatch => dispatch.session?.sessionId === (scopeFormal ? authorRound.traces[1].sessionId : rejected.failure?.sessionId))!
     const sessionId = oldReviewDispatch.session!.sessionId, originalResource = store.findResource(old.id, oldReviewDispatch.key)!
     const checkpointOf = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString('utf8')) as NativeRunCheckpoint
     const originalObservation = checkpointOf(originalResource.checkpointRef)
@@ -5939,7 +5985,8 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
       assert.equal(f.git('rev-parse', `refs/spex-archive/${sessionId}^{tree}`), oldReviewer.worktree!.tree)
       assert.equal(existsSync(record.worktreePath), false)
     } else {
-      assert.equal(originalObservation.failure?.code, failureCode)
+      assert.equal(originalObservation.failure?.code, scopeFormal ? undefined : failureCode)
+      if (scopeFormal) assert.deepEqual(originalObservation.result?.output, authorRound.reviewOutput)
     }
     if (claudeMissingFinal) {
       assert.equal(originalResource.phase, 'removed')
@@ -5968,7 +6015,8 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
       assert.equal(existsSync(record.worktreePath), false)
     }
     const oldReviewResource = store.findResource(old.id, oldReviewDispatch.key)!, oldReviewCheckpoint = checkpointOf(oldReviewResource.checkpointRef)
-    assert.equal(oldReviewCheckpoint.stop?.nativeStopped, true)
+    if (scopeFormal) assert.equal(oldReviewCheckpoint.nativeState, 'completed')
+    else assert.equal(oldReviewCheckpoint.stop?.nativeStopped, true)
     if (terminalQuota) {
       assert.equal(oldReviewDispatch.managedModel, managedModel(quotaAnchor))
       assert.equal(oldReviewCheckpoint.stop?.nativeStatus, 'processGroupGone')
@@ -6011,6 +6059,10 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
     assert.deepEqual(active.scope, parent.scope)
     assert.deepEqual(store.readBusinessBaselineSelection(active.id), store.readBusinessBaselineSelection(parent.id))
     store.expandContractScope = () => { throw new StructuredSessionError('unsupported', 'fixture在P1批准后、范围变化前停止') }
+    if (scopeMissing) {
+      const record = readRecord(sessionId)!
+      writeRecord({ ...record, createPayloadHash: contentHash('corrupted canonical Native payload') })
+    }
     let beforeRetry = calls.length
     result = await runSyncOperation(store, active.id, f.options)
     let unavailableAttempt: SyncAttempt | undefined
@@ -6092,6 +6144,11 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
       assert.deepEqual(projected.raw, persisted.raw, '聚合的摘要不同，原精确局部及原拒稿仍可读')
       assert.deepEqual(store.readAttempt(next.id), next)
       assert.deepEqual(store.listJournals(active.id), [])
+      return
+    }
+    if (scopeMissing || scopeMixed) {
+      assert.deepEqual(dispatches.filter(call => call.owner === contractPath).map(call => call.purpose), scopeMixed ? ['elaboration_generate', 'elaboration_review'] : [])
+      if (scopeMissing) assert.equal(result.failure?.code, 'review_retry_binding')
       return
     }
     const siblingDispatches = dispatches.filter(call => call.owner === siblingPath).map(call => call.purpose)
@@ -6217,7 +6274,39 @@ for (const mode of ['whole', 'partition', 'format', 'format-twice', 'format-read
     assert.ok(wrapper, JSON.stringify({ result: result.failure, attempt: attempt.failure, calls: calls.map(call => call.purpose) }))
     return JSON.parse(readEvidence(f.input.source.commonDir, wrapper.resultRef).toString()) as ElaborationResult
   }
-  const originalResult = savedLocal(old), originalRound = originalResult.rounds.at(-1)!
+  const originalResult = savedLocal(scopeAttachment ? attempts[1] : old), originalRound = originalResult.rounds.at(-1)!
+  if (scopeBinding && !scopeFormal) {
+    assert.equal(old.failure?.kind, 'repairable')
+    assert.equal(originalResult.structurePassed, true, JSON.stringify(originalRound.findings))
+    assert.equal(originalResult.reviewPassed, false)
+    assert.deepEqual(originalRound.findings.filter(issue => issue.severity === 'error').map(issue => issue.code), ['review_binding'])
+    const p1Calls = calls.filter(call => call.purpose.startsWith('elaboration_'))
+    t.diagnostic(JSON.stringify({ retryCalls: p1Calls.slice(2).map(call => call.purpose), rejected: originalRound.findings, failure: result.failure?.code }))
+    if (scopeMissing || scopeMixed) {
+      assert.deepEqual(p1Calls.slice(2).map(call => call.purpose), scopeMissing ? [] : ['elaboration_generate', 'elaboration_review'])
+      if (scopeMissing) assert.equal(result.failure?.code, 'review_retry_binding')
+      return
+    }
+    const reviewed = savedLocal(retry), reviewedRound = reviewed.rounds.at(-1)!
+    assert.deepEqual(p1Calls.map(call => call.purpose), ['elaboration_generate', 'elaboration_review', 'elaboration_review', ...scopeAttachment ? ['elaboration_review'] : []])
+    if (scopeAttachment) {
+      const first = savedLocal(old), packet = first.rounds[0].rejectedOutput!
+      assert.equal(first.failure?.code, 'structured_output_format_invalid')
+      assert.equal(first.candidateDigest, originalResult.candidateDigest)
+      const commonDir = f.input.source.commonDir, path = `.spex-sync-diagnostics/${packet.sha256}/elaboration-review-rejected.raw`
+      const attachedTree = readTree(commonDir, p1Calls[2].worktree!.tree)
+      assert.deepEqual(readObject(commonDir, attachedTree.find(entry => entry.path === path)!.oid), Buffer.from(packet.text))
+      assert.deepEqual(attachedTree.filter(entry => entry.path !== path), readTree(commonDir, p1Calls[1].worktree!.tree))
+      assert.doesNotMatch(p1Calls[3].prompt, /elaboration-review-rejected\.raw/)
+    }
+    assert.equal(reviewed.reviewPassed, true)
+    assert.equal(reviewed.candidateDigest, originalResult.candidateDigest)
+    assert.deepEqual(reviewedRound.traces[0], originalRound.traces[0])
+    assert.equal(reviewedRound.draft?.resultCommit, originalRound.draft?.resultCommit)
+    assert.notEqual(reviewedRound.traces[1].sessionId, originalRound.traces[1].sessionId)
+    assert.deepEqual(p1Calls.at(-1)!.worktree, p1Calls[1].worktree)
+    return
+  }
   if (interruptedReview) {
     assert.equal(originalResult.structurePassed, true)
     assert.equal(originalResult.reviewPassed, false)

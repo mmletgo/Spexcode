@@ -11,12 +11,13 @@ import { NATIVE_PERIODIC_OBSERVATION_FAILURE, nativeWorktreeLaunch, periodicNati
 import { sessionIdentityEnvVars } from './harness-shim.js'
 import { assertRejectedOutput, rejectedFinalOutput, structuredExecutionPolicy, structuredExecutionTimer, structuredRealmRoot, StructuredSessionError, type StructuredExecution } from './session-structured-policy.js'
 import { loadManagerNativeRuntime } from './llm-manager-host.js'
+import { CROSS_FREEZE_IMPACT_PURPOSE } from './sync/cross-freeze-impact-review.js'
 
 export type GrokNativeState = { version: 1; root: string; sessionId: string; pid?: number; receiptFile?: string; turnId?: string }
 export type GrokStructuredExecution = StructuredExecution
 type Callbacks = { onNative(state: GrokNativeState): Promise<void>; onThread(id: string): Promise<void>; onTurn(id: string): Promise<void>; onTurnStarting?(): Promise<void>; onTimeout?(): Promise<void>; signal?: AbortSignal }
 type NativeResult = { threadId: string; turnId: string; text: string; frozenReadProof?: never }
-type NativePlan = { version: 1; readGuidance?: 'direct-git-read-v1' | 'native-file-read-v2' | 'native-candidate-read-v3' | 'native-review-table-read-v4' | 'native-behavior-evidence-v5'; root: string; sessionId: string; workspace: string; promptDigest: string; policyDigest: string; cliPath: string; cliVersion: string }
+type NativePlan = { version: 1; readGuidance?: 'direct-git-read-v1' | 'native-file-read-v2' | 'native-candidate-read-v3' | 'native-review-table-read-v4' | 'native-behavior-evidence-v5' | 'native-frozen-files-read-v6'; root: string; sessionId: string; workspace: string; promptDigest: string; policyDigest: string; cliPath: string; cliVersion: string }
 type NativeLaunch = { planDigest: string; pid: number; receiptFile: string; receiptDigest: string }
 type OwnedLaunch = NativePlan & NativeLaunch
 type Terminal = { sessionId: string; requestId: string }
@@ -42,7 +43,7 @@ type GrokInvocation = {
 type GrokAdapter = {
   prepareGrokStructuredInvocation(request: {
     launch: { command: string; args: readonly string[]; cwd: string }; mode: 'read' | 'edit'
-    sessionId: string; prompt: string; promptFile: string; schema: unknown; model: string
+    sessionId: string; prompt: string; promptFile: string; schema: unknown; model: string; fileOnly?: boolean
   }): GrokInvocation
   grokTerminalCompleted(terminal?: Terminal): boolean
   classifyGrokNativeExit(observation: {
@@ -55,7 +56,7 @@ type NativeSettlement = { launchDigest: string; outputDigest: string; stopDigest
 type StopResult = { nativeStopped: boolean; acknowledged: false; nativeStatus?: string; error?: string }
 
 const replay = grokReplay as {
-  grokReadOnlyGuidance: { repository: string; candidate: string; legacy: string }
+  grokReadOnlyGuidance: { repository: string; candidate: string; legacy: string; frozenFiles: string }
   grokSettlementTiming: { stopMs: number; nativeShutdownGraceMs: number }
   grokStructuredProfileMatches(plan: NativePlan, mode?: 'read' | 'edit'): boolean
   grokSettledInvocationMatches(plan: NativePlan, output: NativeOutput, exit: Exit): boolean
@@ -97,6 +98,7 @@ const readGuidanceText = {
   'native-candidate-read-v3': grokReadOnlyGuidance.candidate,
   'native-review-table-read-v4': grokReadOnlyGuidance.repository + String.raw` Interpret Markdown table cells before comparing code literals to source code. Outside a matched code span, \\ encodes one literal backslash and \| encodes a cell character. Inside a code span, preserve literal backslashes except for an escaped table separator. For example, a plain cell containing /\\s+/ denotes /\s+/ in the contract. Check the decoded meaning against the actual implementation and tests, including any genuinely different decoded literal.`,
   'native-behavior-evidence-v5': 'Ground current and previous business behavior in the frozen source and historical role objects identified in the task. Cite the actual repository path and symbol, condition, or assertion. Do not cite the current worktree HEAD, its ancestry, or temporary .spex-sync-drafts commits as business evidence. Analyze and review have separate seed and draft commits. On repair, replace inherited claims about temporary Git identities with evidence from the actual frozen business files. In independent review, reject incorrect frozen-object or code claims and request correction of misleading draft HEAD claims. Still inspect every required path and verify the substantive claims against the source and tests.',
+  'native-frozen-files-read-v6': grokReadOnlyGuidance.frozenFiles,
 } satisfies Record<NonNullable<NativePlan['readGuidance']>, string>
 
 const nativePrompt = (prompt: string, execution: GrokStructuredExecution, readGuidance?: NativePlan['readGuidance']): string =>
@@ -108,7 +110,8 @@ function assertPlan(plan: NativePlan, root: string, execution: GrokStructuredExe
   const guidanceMatches = guidance === undefined || (guidance === 'native-behavior-evidence-v5'
     ? execution.worktree?.mode === 'edit' && behaviorDraftPurposes.has(execution.purpose)
     : Object.hasOwn(readGuidanceText, guidance) && execution.worktree?.mode === 'read' && (
-      guidance === 'direct-git-read-v1' || guidance === 'native-file-read-v2' || candidateReviewPurposes.has(execution.purpose)))
+      guidance === 'direct-git-read-v1' || guidance === 'native-file-read-v2' || (guidance === 'native-frozen-files-read-v6'
+        ? execution.purpose === CROSS_FREEZE_IMPACT_PURPOSE : candidateReviewPurposes.has(execution.purpose))))
   if (plan?.version !== 1 || !guidanceMatches || !replay.grokStructuredProfileMatches(plan, execution.worktree?.mode)
     || native?.version !== 1 || plan.root !== root || native.root !== root || plan.sessionId !== native.sessionId
     || execution.threadId && execution.threadId !== plan.sessionId || execution.turnId && execution.turnId !== native.turnId || worktreePath !== undefined && worktreePath !== plan.workspace
@@ -277,7 +280,8 @@ export async function grokStructuredTurn(realm: string, id: string, prompt: stri
   const launch = nativeWorktreeLaunch(worktreePath, cliPath, [])
   const native = { version: 1 as const, root, sessionId: randomUUID() }
   const readGuidance = execution.worktree.mode === 'read'
-    ? candidateReviewPurposes.has(execution.purpose) ? 'native-review-table-read-v4' : 'native-file-read-v2'
+    ? execution.purpose === CROSS_FREEZE_IMPACT_PURPOSE ? 'native-frozen-files-read-v6'
+      : candidateReviewPurposes.has(execution.purpose) ? 'native-review-table-read-v4' : 'native-file-read-v2'
     : behaviorDraftPurposes.has(execution.purpose) ? 'native-behavior-evidence-v5' : undefined
   const promptPath = join(root, 'prompt.txt'), promptBytes = nativePrompt(prompt, execution, readGuidance), receiptFile = join(root, 'process.json'), tmp = join(root, 'tmp')
   let invocation: GrokInvocation
@@ -285,6 +289,7 @@ export async function grokStructuredTurn(realm: string, id: string, prompt: stri
     invocation = provider.prepareGrokStructuredInvocation({
       launch: { ...launch, cwd: worktreePath }, mode: execution.worktree.mode, model: nativeModelValue(execution.model, 'grok'),
       sessionId: native.sessionId, prompt: promptBytes, promptFile: promptPath, schema: execution.schema,
+      ...(readGuidance === 'native-frozen-files-read-v6' ? { fileOnly: true } : {}),
     })
   } catch (error) {
     if (!(error instanceof Error) || !('code' in error) || error.code !== 'unsupported') throw error

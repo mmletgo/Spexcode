@@ -1,2 +1,2 @@
-llm-manager @ git+ssh://git@github.com/mmletgo/llm_manager.git@6c5078a03d586b2f2b3d208ad8f0ece332b7f92c
+llm-manager @ git+ssh://git@github.com/mmletgo/llm_manager.git@5721949bf592d5003f7b292d4ec382a10e4c50fd
 sqlalchemy>=2.0.22

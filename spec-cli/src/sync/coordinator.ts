@@ -23,7 +23,7 @@ import { readHistoryRequest, readReceiptHistoryRestorations } from './history-in
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
 import { p1ReviewDiagnosticMarker, p1ReviewDiagnosticRef, readP1ReviewDiagnostic, type P1ReviewChallengeRequest } from './elaboration-review-challenge.js'
 import { composeAuthoredInput } from './author-input.js'
-import { elaborationApprovalCandidateDigest, elaborationApprovalRequestDigest, elaborate, hasApprovedElaborationReview, elaborationGapRepairFindings, elaborationMaterialContext, freezeElaborationInput, gapBlockedFinding, implementationFinding, incrementalDraftCommand, isImplementationReviewBindingRejection, matchesProviderDraftSeed, verifyElaborationDraftCache } from './elaboration.js'
+import { elaborationApprovalCandidateDigest, elaborationApprovalRequestDigest, elaborate, hasApprovedElaborationReview, elaborationGapRepairFindings, elaborationMaterialContext, freezeElaborationInput, gapBlockedFinding, implementationFinding, incrementalDraftCommand, isElaborationReviewScopeRejection, isImplementationReviewBindingRejection, matchesProviderDraftSeed, verifyElaborationDraftCache } from './elaboration.js'
 import { outputErrors } from './elaboration-schema.js'
 import type { ElaborationGapReviewCheckpoint, ElaborationGapReviewEvidence, ElaborationApprovalRequest, ElaborationCrossFreezeAuthor, ElaborationInput, ElaborationResult, ElaborationRunner, ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace, ElaborationRepairSeed, ElaborationRepairDiagnostics, ElaborationDraft, ElaborationDraftMaterial, ReadonlySpecRepair } from './elaboration-types.js'
 import { claimFileMutex } from './file-mutex.js'
@@ -2407,12 +2407,12 @@ function p1ChallengedReviewSource(store: SyncStore, owner: SyncOperation, prior:
   return { round, request: reviewed.request, failure: result.failure }
 }
 
-function settledElaborationImplementationBindingReview(store: SyncStore, owner: SyncOperation, prior: SyncAttempt, ownerKey: string, result: SavedElaboration): NonNullable<ElaborationRepairDiagnostics['settledReview']> {
+function settledElaborationBindingReview(store: SyncStore, owner: SyncOperation, prior: SyncAttempt, ownerKey: string, result: SavedElaboration, kind: 'implementation-binding' | 'scope-binding'): NonNullable<ElaborationRepairDiagnostics['settledReview']> {
   const source = p1ChallengedReviewSource(store, owner, prior, result)
   if (!source || source.request.requestKey !== `${ownerKey}:${source.round.index}:elaboration_review`
     || store.listResources(prior.id).some(resource => resource.phase !== 'removed'))
-    fail('review_retry_binding', '待实现发现的拒绝不匹配原只读请求、真实结果及追踪')
-  return { ...boundElaborationReview(store, owner, prior, ownerKey, result, source.round, source.request), kind: 'implementation-binding' }
+    fail('review_retry_binding', '独审绑定拒绝不匹配原只读请求、真实结果及追踪')
+  return { ...boundElaborationReview(store, owner, prior, ownerKey, result, source.round, source.request), kind }
 }
 
 /** 复审授权绑定当前同源分区结果、原独审和候选，不运行模型或改变原稿。 */
@@ -4995,13 +4995,14 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             && prior.failure?.code === 'cancellation_pending' && prior.failure.kind === 'unsupported'
             && (!carriedGenerations.size || carriedGenerations.size === 1 && carriedGenerations.has(canonical(round?.traces.find(trace => trace.purpose === 'elaboration_generate'))))
           const scopeFailure = (paused || interruptedPartition) && errors.length > 0 && errors.every(issue => issue.code === 'review_scope' || issue.code === 'review_binding')
-          const implementationBindingFailure = (parentReviewScope || nativeLeaf)
+          const bindingRejection = (parentReviewScope || nativeLeaf)
             && (paused || prior.failure?.kind === 'repairable' || nativeLeaf && interruptedPartition)
             && (!carriedGenerations.size || carriedGenerations.size === 1 && carriedGenerations.has(canonical(round?.traces.find(trace => trace.purpose === 'elaboration_generate'))))
-            && source?.result.structurePassed && isImplementationReviewBindingRejection(round?.review, errors)
-          if (!newerGeneration && source && round && failure && implementationBindingFailure) {
-            if (!priorElaborationInputMatches(prior, binding)) fail('review_retry_binding', '待实现发现的拒绝不匹配当前冻结计划、分析或组合输入')
-            const settledReview = settledElaborationImplementationBindingReview(store, operation, prior, requestKey, source.result)
+            && source?.result.structurePassed && (isImplementationReviewBindingRejection(round?.review, errors) ? 'implementation-binding'
+              : nativeLeaf && prior.failure?.kind === 'repairable' && isElaborationReviewScopeRejection(round?.review, errors) ? 'scope-binding' : null)
+          if (!newerGeneration && source && round && failure && bindingRejection) {
+            if (!priorElaborationInputMatches(prior, binding)) fail('review_retry_binding', '独审绑定拒绝不匹配当前冻结计划、分析或组合输入')
+            const settledReview = settledElaborationBindingReview(store, operation, prior, requestKey, source.result, bindingRejection)
             saveStage(store, fence!, `${key}:repair-diagnostics-provenance`, { fromOperationId: operation.id, fromAttemptId: prior.id, resultRef: source.resultRef })
             return { requestKey, inputDigest, resultRef: source.resultRef, failure, round, settledReview }
           }
@@ -5071,10 +5072,12 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           if (result.inputDigest !== inputDigest || canonical(result.partitionBinding) !== canonical(binding)
             || !priorElaborationInputMatches(prior, binding, owner, checkpoints)) return missingFormalReview()
           if (rememberUnavailableQuota(prior, result, owner, checkpoints)) continue
-          if (nativeLeaf && !carriedQuotaRefs.size
-            && result.structurePassed && round && failure && isImplementationReviewBindingRejection(round.review, round.findings)) {
+          const bindingRejection = nativeLeaf && !carriedQuotaRefs.size && result.structurePassed && round
+            && (isImplementationReviewBindingRejection(round.review, round.findings) ? 'implementation-binding'
+              : isElaborationReviewScopeRejection(round.review, round.findings) ? 'scope-binding' : null)
+          if (round && failure && bindingRejection) {
             const requestKey = `sync:${prior.id}:${ownerSuffix}`
-            const settledReview = settledElaborationImplementationBindingReview(store, owner, prior, requestKey, result)
+            const settledReview = settledElaborationBindingReview(store, owner, prior, requestKey, result, bindingRejection)
             saveStage(store, fence!, `${key}:repair-diagnostics-provenance`, { fromOperationId: owner.id, fromAttemptId: prior.id, resultRef: source.resultRef })
             return { requestKey, inputDigest, resultRef: source.resultRef, failure, round, settledReview }
           }

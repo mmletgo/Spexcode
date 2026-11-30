@@ -88,7 +88,7 @@ P1 只读独审的托管额度失败按各分区的正式失败与停止记录�
 
 同一 operation 正式暂停时，已落存的 P1 局部结果可能先于 attempt 级失败汇总。恢复按同一冻结输入、owner、P0、计划和较新生成边界核对该原件。只有候选结构已通过、原 Git 生成和已完成的独立只读请求/输出/追踪均可认证、资源已结算，且本地阻断全是独审范围或 ID 绑定错误时，才沿既有入口对同候选重新派只读独审。重新核原候选和拒因，保留未批准状态及原件。缺少精确独审原件须明确拒绝，已有合法业务返修沿原机制。预算及后续严格验收门保持。局部独审仅格式失败，而兄弟分区因原检查点绑定失败中止尝试时，正式恢复也沿本分区的结构、原只读请求、拒稿和停止原件核验。原件匹配后续审同一 Git 候选，原件缺失或不符时阻止派发。较新的作者派发仍挡住较早候选。
 
-普通正式 `retryOf` 可以承接已结算祖先的 P1 局部独审，即使兄弟分区使原操作终止。只承接结构已通过且独审未产生有效输出的原稿。资格包括已结算的独审格式失败、真实托管额度失败，以及有同身份原失败观察和正式停止的无输出独审。正式停止须证明只读归档及候选树一致。 Claude 原生独审的已结算格式失败可缺 final。按原 Claude 会话与回合、进程组退出、只读工作树见证和归档核验；原请求没有拒稿 packet 时不补签拒稿。核对同一冻结来源、业务基线、读集、执行范围、组合、P0、分区计划和当前 owner 输入，再使用原独立只读请求、Git 候选、schema 及正式失败结算重派审查。较新的作者派发或局部结果挡住更早的候选。各阶段按实际所属 operation、attempt 和派发路线分别认证。新操作的来源 checkpoint 记录原 resultRef；后续续审和批准复用沿该引用回到真实作者。原失败和原审批均保留，分区业务返修、预算准入、全树独审及 V1–V4 仍按现有规则。[[sync-migrations]] writer79 保护跨 operation 的 P1 续审来源。
+普通正式 `retryOf` 可以承接已结算祖先的 P1 局部独审，即使兄弟分区使原操作终止。只承接结构已通过且独审未产生有效结论的原稿。资格包括纯独审绑定拒绝、已结算的独审格式失败、真实托管额度失败，以及有同身份原失败观察和正式停止的无输出独审。正式停止须证明只读归档及候选树一致。 Claude 原生独审的已结算格式失败可缺 final。按原 Claude 会话与回合、进程组退出、只读工作树见证和归档核验；原请求没有拒稿 packet 时不补签拒稿。核对同一冻结来源、业务基线、读集、执行范围、组合、P0、分区计划和当前 owner 输入，再使用原独立只读请求、Git 候选、schema 及正式失败结算重派审查。较新的作者派发或局部结果挡住更早的候选。各阶段按实际所属 operation、attempt 和派发路线分别认证。新操作的来源 checkpoint 记录原 resultRef；后续续审和批准复用沿该引用回到真实作者。原失败和原审批均保留，分区业务返修、预算准入、全树独审及 V1–V4 仍按现有规则。[[sync-migrations]] writer79 保护跨 operation 的 P1 续审来源。
 
 已通过结构的 P1 只读独审若留下 `cancellation_pending` 且无已发布输出，正式恢复或同输入重试可在原资源正式停止结算后只重审同一候选。按 [[sync-checkpoint-evidence]] 核对原独审中断时的 `created/cancelling`、随后同会话的 `removed/cancelled` 及不可变只读 Git 归档。Grok 在发布回合前中断时核对实际原生启动与原取消证据，仍承接同一候选。当前输入、owner、候选、原作者和冻结独审请求都须相符。原失败保留，新独审按原组普通选路并须完整通过。
 
@@ -242,6 +242,8 @@ new tagged whole current/latestApproved接受先核原source协议；单体用�
 分区 P1 的整轮曾因 `cancellation_pending` 归为 `unsupported` 时，正式结算全部资源后，可恢复同 operation 内已经完成独审但只因 `review_scope` 或 `review_binding` 被拒的局部候选。沿原仅续审入口核同一分区、冻结输入、P0、候选、较新生成及两份原 Native 追踪，原独审须有正式已完成只读请求见证。新独审前保留同一 Git 稿和原失败原件。尚未结算、已重新生成、结构错误或合法业务发现不取得该项续审资格。
 
 普通 Native P1 叶按 [[sync-elaboration]] 判定为纯 `review_implementation_binding` 拒绝后，同 operation 后继尝试与同冻结的正式 retryOf 仅派新独审。核对原冻结分区计划、P0、基线、组合输入、候选摘要、原作者 Git 提交及 canonical Native 生成与完整只读审查，须有正式结算资源和原审查实际 Git 树见证。证据缺失以 `review_retry_binding` 阻止派发。保留原候选、作者、审查与失败；新结论照原结构和业务门禁。已启用 scope-v2 的父接口共用原件认证，历史父接口策略沿原冻结协议。
+
+同一原件认证也适用于 Native P1 完整叶的纯 `review_scope` 或 `review_binding` 拒绝。普通可返修尝试和同冻结的正式 `retryOf` 都承接原 Git 候选。正式重试逐分区识别原拒绝，即使兄弟分区以不同原因终止整轮。每项报告发现都须由程序重新判定为范围或条目绑定错误。含有效业务修复的报告沿原修稿流程处理。原只读树含前次格式拒稿附件时，冷验该附件与独立审查原件的绑定，再派发当前完整只读候选。
 
 新Native P1在首次实际派发前冻结`elaboration-draft-v1`阶段标记；已冻结或仅reserved的旧P1请求没有该标记时保持原prompt/schema/模式，不补签新协议。草稿loader与原严格accept/repairSeed loader分离：只从当前operation或正式retryOf祖先、已结算attempt、原stage/readSet/selection的对应owner读取Git草稿引用或旧认证原件的临时材料，父context导致的局部inputDigest变化不丢草稿，但不能复用旧批准。非权威材料优先保原精确partitionStage；只有完整baseline/readSet/selection原件经既有stageSelectionMatches证明同source、旧binding逐字保留且新增资源全null时，才可跨合法P1扩域继承正式草稿。无baseline的旧路径仍精确匹配，不向缺席字段补签；纯控制attempt没有正式draft时跳过，advisory不能补权。原owner/schema/path/ref/Git与写范围重验后，仅将原JSON字节overlay到当前seed，不迁旧树、旧摘要或accept。原件及Native身份、失败/候选/review字段不改写；当前fence只登记provenance。新草稿正文不成为JSON checkpoint artifact，不进入raw role；新增持久字段的上线须配套sync writer v22围栏拒绝旧v21 writer、停稳资源和完整备份，回滚恢复一致旧库及原Git/evidence/CAS字段，不靠删除marker。
 
