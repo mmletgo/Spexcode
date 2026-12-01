@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { approvalTestProjection, behaviorApprovalRulesDigest, candidateReviewApprovalDigest, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
+import { approvalTestProjection, behaviorApprovalAuthorRulesDigest, behaviorApprovalRulesDigest, candidateReviewApprovalDigest, P0_AUTHOR_RULE_EVIDENCE, p0DraftHistory, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
 import { sourceScopeFromGit } from './cross-freeze-source-scope.js'
 import { deriveCrossFreezeProvenance } from './cross-freeze-provenance.js'
 import { captureInputSnapshot } from './snapshot.js'
@@ -47,6 +47,44 @@ test('P0 批准的规则摘要包括 Git 草稿和审查预检指令', () => {
   const original = behaviorApprovalRulesDigest(prompt('input-old', 'analysis-old', 'verify every changed path'), 'input-old', 'analysis-old')
   assert.equal(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify every changed path'), 'input-new', 'analysis-new'), original)
   assert.notEqual(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify caller and test assertions'), 'input-new', 'analysis-new'), original)
+})
+
+test('P0 作者规则只投影生成器已知的返修历史，独审和旧版本仍逐字比较', () => {
+  const draft = '.spex-sync-drafts/' + 'a'.repeat(64)
+  const diagnostic = p0DraftHistory.diagnostics + JSON.stringify([
+    { message: '当前主张须用可信冻结观测', locations: ['/changes/0/counterexample', '/facts/1/source'] },
+  ])
+  const feedback = p0DraftHistory.feedbackPrefix + 'b'.repeat(40) + ':' + draft + '.json' + p0DraftHistory.feedbackSuffix
+  const prompt = (transport: string, history: string[] = []) => [
+    '保持真实业务义务。', '任务:', '{}', '草稿文件=' + draft + '.json；' + transport + p0DraftHistory.contract + '保留hooks。',
+    '草稿业务schema只读文件=' + draft + '.schema.json；先读取精确schema并自检，禁止修改schema。',
+    '作者证据自检：冻结登记。', '由同一冻结代码事实支撑多项时，共享证据。',
+    ...history, '初始化时即使基线与 HEAD 的 Git 内容相同，仍须核查必审路径。', '原覆盖预检命令',
+  ].join('\n')
+  const initial = prompt(p0DraftHistory.create)
+  const repaired = prompt(p0DraftHistory.continue, [diagnostic, feedback])
+  const author = (value: string) => behaviorApprovalAuthorRulesDigest(value, 'input', P0_AUTHOR_RULE_EVIDENCE)
+  assert.ok(author(initial))
+  for (const value of [prompt(p0DraftHistory.continue), prompt(p0DraftHistory.create, [feedback]),
+    prompt(p0DraftHistory.continue, [diagnostic]), repaired]) assert.equal(author(value), author(initial))
+  assert.notEqual(behaviorApprovalAuthorRulesDigest(initial, 'input'), behaviorApprovalAuthorRulesDigest(repaired, 'input'))
+  assert.notEqual(behaviorApprovalRulesDigest(initial, 'input', 'analysis'), behaviorApprovalRulesDigest(repaired, 'input', 'analysis'))
+  for (const changed of [
+    repaired.replace('保持真实业务义务。', '撤回真实业务义务。'),
+    repaired.replace('保留hooks。', '禁用hooks。'),
+    repaired.replace('禁止修改schema。', '可以修改schema。'),
+    repaired.replace('冻结登记。', '改变冻结登记。'),
+    repaired.replace('原覆盖预检命令', '改变预检命令'),
+    repaired.replace('/changes/0/counterexample', '/changes/0/ruleIds'),
+    repaired.replace('"message":', '"extra":true,"message":'),
+    repaired.replace(feedback, feedback + '另有授权。'),
+    repaired.replace('b'.repeat(40), 'short-oid'),
+    repaired.replace(':' + draft + '.json', ':src/feedback.json'),
+    prompt(p0DraftHistory.continue, [feedback, diagnostic]),
+    prompt(p0DraftHistory.continue, [diagnostic, diagnostic]),
+    prompt(p0DraftHistory.create) + '\n' + feedback,
+    prompt('使用未认证的材料。', [diagnostic, feedback]),
+  ]) assert.notEqual(author(changed), author(initial), changed)
 })
 
 test('冻结 Git 的源码删除沿新旧依赖传播，已知无关分区不重新派发', async t => {

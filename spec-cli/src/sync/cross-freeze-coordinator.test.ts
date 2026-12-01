@@ -18,6 +18,7 @@ import { prepareP0ReviewChallenge, prepareSyncAdmission, readCurrentSyncAnalysis
 import type { SyncCoordinatorOptions, SyncCoordinatorPlan } from './coordinator-types.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, type CrossFreezeImpactEvidence, type CrossFreezeImpactOutput } from './cross-freeze-impact-review.js'
+import { P0_AUTHOR_RULE_EVIDENCE } from './cross-freeze-approval.js'
 import { migrateSyncStore } from './migrations.js'
 import type { NativeRunCheckpoint } from './native-run.js'
 import type { BlobRef, SyncAttempt } from './operation-types.js'
@@ -54,6 +55,7 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true, scopedOracle: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, newReviewRule: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, authorFeedbackRetry: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'impact' },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'equivalent', unchangedTree: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'mixed', unchangedTree: true },
@@ -67,6 +69,7 @@ for (const scenario of scenarios) test(
     : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
     : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
     : 'newReviewRule' in scenario ? '三次冻结沿用原作者与中间更新规则后完成的独审'
+    : 'authorFeedbackRetry' in scenario ? '正式同冻结重试重新核验旧通用拒绝与真实作者返修历史'
     : 'retainedAuthor' in scenario ? `第三次冻结复核承接的原作者 (${scenario.retainedAuthor})`
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
@@ -83,6 +86,8 @@ for (const scenario of scenarios) test(
   const sameCommitPolicy = 'sameCommitPolicy' in scenario
   const scopedOracle = 'scopedOracle' in scenario
   const newReviewRule = 'newReviewRule' in scenario
+  const authorFeedbackRetry = 'authorFeedbackRetry' in scenario
+  const legacyRejectionBoundary = 'fixture stopped after the legacy P0 rejection'
   const mixedDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor === 'mixed'
   const scopedTestDelta = scopeAfterFormalRetry || 'retainedAuthor' in scenario && scenario.retainedAuthor !== 'impact'
   const canonicalCheckout = mainBranch === checkout
@@ -243,14 +248,25 @@ for (const scenario of scenarios) test(
           const imports = paths.includes(importSource)
           const domain = imports ? 'IMPORT' : 'EXPORT'
           const rule = 'RULE-' + domain + '-05'
+          const earlier = calls.filter(call => call.freeze === old.id && call.owner === owner && call.purpose === request.purpose).length
+          const history = authorFeedbackRetry && active.id === old.id && !imports
+          const fallback = authorFeedbackRetry && active.id !== old.id && !active.retryOf && !imports
+          const needsRepair = history && pendingAnalysis && earlier === 0
           const draft = pendingAnalysis ? {
-            inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: 'accept',
-            checkedPaths: requiredCheckedPaths ?? paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id), findings: [],
+            inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: needsRepair ? 'repair' : 'accept',
+            checkedPaths: requiredCheckedPaths ?? paths, checkedChangeIds: pendingAnalysis.analysis.changes.map(change => change.id),
+            findings: needsRepair ? [{ message: '核查导出边界', evidence: '冻结导出函数的调用及断言', counterexample: '缺少导出错误的证据' }] : [],
           } : {
             changes: paths.map(path => ({ kind: 'refactor', paths: [path], affectedIds: [rule], ruleIds: [rule],
               originalIntent: '保留原业务', previousBehavior: '原业务行为', sourceBehavior: '现有重构不变更原业务语义',
-              deliveryBehavior: '保留原交付行为', evidence: path, counterexample: '保留原任务权限和既有状态事件' })),
+              deliveryBehavior: '保留原交付行为', evidence: path,
+              counterexample: history && earlier === 1 ? 'ImportError' : fallback ? '本冻结尚未独审的返修草稿' : '保留原任务权限和既有状态事件' })),
             facts: [], acceptanceChanges: [], newNodes: [], resolutions: [],
+          }
+          if (history && !pendingAnalysis && earlier === 2) {
+            assert.match(request.prompt, /已有原草稿已复制到当前seed/)
+            assert.match(request.prompt, /原草稿的证据预检问题.*\/changes\/0\/counterexample/)
+            assert.match(request.prompt, /用 git show [a-f0-9]+:\.spex-sync-drafts\/[a-f0-9]+\.json 读取本区最近一次真实业务独审/)
           }
           if (active.id === old.id) oldOwners[domain] = owner
           const draftPath = /草稿文件=([^\s；]+)/.exec(request.prompt)?.[1]
@@ -293,8 +309,15 @@ for (const scenario of scenarios) test(
       if (interruptBeforeP1 && wrapper.stage === 'elaboration-draft-protocol') {
         throw new SyncStoreError('SYNC_FENCE_EXPIRED', '测试在冷验 P0 全图通过后停止')
       }
+      if (authorFeedbackRetry && active.id !== old.id && !active.retryOf && wrapper.stage === 'behavior-draft-protocol') {
+        const { authorRuleEvidence: _authorRuleEvidence, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
+        const replacement = writeEvidence(commonDir, legacyProtocol)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(legacyProtocol, replacement) })
+        restartForReviewProtocol = true
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with writer101 P0 rules')
+      }
       if (scopeAfterFormalRetry && active.id !== old.id && !active.retryOf && wrapper.stage === 'behavior-draft-protocol') {
-        const { sourceScopeReview, scopedCrossFreezeImpact, testPathEvidence, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
+        const { sourceScopeReview, scopedCrossFreezeImpact, testPathEvidence, authorRuleEvidence: _authorRuleEvidence, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
         assert.equal(sourceScopeReview, true)
         assert.equal(scopedCrossFreezeImpact, true)
         assert.equal(testPathEvidence, 'repo-relative-v1')
@@ -314,6 +337,10 @@ for (const scenario of scenarios) test(
       const stage = wrapper.stage
       if (stage && stage === interruptBeforeImpact) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture stops after native settlement and before local publication')
       const saved = checkpoint(fence, ref)
+      if (authorFeedbackRetry && active.id !== old.id && !active.retryOf && stage === 'partition:' + oldOwners.EXPORT + ':analysis:continuation') {
+        const fallback = read<CodeBehaviorContinuation>(wrapper.resultRef)
+        if (fallback.drafts.code_behavior_analyze && !fallback.readyAnalysis) throw new StructuredSessionError('unsupported', legacyRejectionBoundary)
+      }
       if (stage && stage === pauseAfterLocalApproval) {
         store.requestControl(fence.operationId, 'pause')
         throw new StructuredSessionError('cancelled', '测试在 P0 局部批准持久化后正式暂停')
@@ -346,7 +373,7 @@ for (const scenario of scenarios) test(
   assert.equal(first.operation.phase, 'failed')
   const { EXPORT: unaffected, IMPORT: affected } = oldOwners
   assert.ok(unaffected && affected && unaffected !== affected, JSON.stringify(calls))
-  const [oldAttempt] = store.listAttempts(old.id)
+  const oldAttempt = store.listAttempts(old.id).at(-1)!
   const oldStages = stages(oldAttempt)
   const oldContinuation = read<CodeBehaviorContinuation>(oldStages.get('partition:' + unaffected + ':analysis:continuation')!.resultRef)
   const original = read<CodeBehaviorAnalysis>(oldStages.get('partition:' + unaffected + ':analysis')!.resultRef)
@@ -391,7 +418,8 @@ for (const scenario of scenarios) test(
   assert.equal(active.retryOf, undefined)
   const before = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id) }
   assert.equal(before.operation.phase, 'superseded')
-  assert.deepEqual(before.attempts, [{ ...oldAttempt, status: 'superseded' }])
+  if (authorFeedbackRetry) assert.deepEqual(before.attempts.at(-1), { ...oldAttempt, status: 'superseded' })
+  else assert.deepEqual(before.attempts, [{ ...oldAttempt, status: 'superseded' }])
   const impactKey = 'partition:' + unaffected + ':analysis:cross-freeze-impact'
   if (!useBaseline) {
     interruptAfterImpact = impactKey
@@ -409,6 +437,56 @@ for (const scenario of scenarios) test(
   if ('pauseAfterLocalApproval' in scenario) pauseAfterLocalApproval = carriedKey
   let second = await runUntilP0()
   const originalCurrent = active
+  if (authorFeedbackRetry) {
+    assert.deepEqual(calls.filter(call => call.freeze === old.id && call.owner === unaffected).map(call => call.purpose), [
+      'code_behavior_analyze', 'code_behavior_review', 'code_behavior_analyze', 'code_behavior_analyze', 'code_behavior_review',
+    ])
+    assert.equal(second.failure?.message, legacyRejectionBoundary, JSON.stringify(second.failure))
+    const [legacyAttempt] = store.listAttempts(originalCurrent.id)
+    const rejectionKey = carriedKey + ':cross-freeze-structure-rejection'
+    const rejected = stages(legacyAttempt).get(rejectionKey)!
+    assert.deepEqual(read(rejected.resultRef), { message: 'P0 行为校验未通过' })
+    assert.equal(stages(legacyAttempt).has(carriedKey), false)
+    const fallbackKey = carriedKey + ':continuation'
+    const fallbackStage = stages(legacyAttempt).get(fallbackKey)!
+    const fallback = read<CodeBehaviorContinuation>(fallbackStage.resultRef)
+    const fallbackDraft = fallback.drafts.code_behavior_analyze!
+    assert.equal(fallback.readyAnalysis, undefined)
+    assert.match(readStageDraft(commonDir, fallbackDraft, fallbackDraft), /本冻结尚未独审的返修草稿/)
+    const fallbackDispatch = legacyAttempt.dispatchPlans.find(dispatch => dispatch.purpose === 'code_behavior_analyze' && dispatch.key.includes(unaffected))!
+    assert.equal(store.findResource(legacyAttempt.id, fallbackDispatch.key)?.phase, 'removed')
+    assert.deepEqual(store.listRecoverableResources(), [])
+    reopen()
+    active = await admit(currentInput, 'p0-formal-author-rules-retry', originalCurrent.id)
+    interruptAfterWhole = true
+    second = await runUntilP0()
+    assert.equal(second.status, 'recovery_required', JSON.stringify(second.failure))
+    const [retry] = store.listAttempts(active.id)
+    assert.deepEqual(retry.composedInput, legacyAttempt.composedInput)
+    const reused = read<CodeBehaviorAnalysis>(stages(retry).get(carriedKey)!.resultRef)
+    assert.equal(reused.inheritedReview, true)
+    assert.deepEqual(reused.traces, original.traces)
+    assert.equal(reused.crossFreezeAuthor?.version, 'code-behavior-identical-author-v1')
+    assert.equal(reused.crossFreezeAuthor.inputs.authorRuleEvidence, P0_AUTHOR_RULE_EVIDENCE)
+    assert.deepEqual(reused.crossFreezeAuthor.oldResultRef, oldStages.get(carriedKey)!.resultRef)
+    assert.deepEqual(retry.dispatchPlans, [])
+    interruptAfterWhole = false
+    interruptBeforeP1 = true
+    reopen()
+    const cold = await runUntilP0()
+    assert.equal(cold.failure?.code, 'SYNC_FENCE_EXPIRED', JSON.stringify(cold.failure))
+    assert.match(cold.failure.message, /测试在冷验 P0 全图通过后停止/)
+    assert.equal(cold.operation.callsUsed, 0)
+    assert.deepEqual(store.listRecoverableResources(), [])
+    const legacyStages = stages(store.readAttempt(legacyAttempt.id))
+    assert.deepEqual(legacyStages.get(rejectionKey), rejected)
+    assert.deepEqual(legacyStages.get(fallbackKey), fallbackStage)
+    assert.match(readStageDraft(commonDir, fallbackDraft, fallbackDraft), /本冻结尚未独审的返修草稿/)
+    t.diagnostic(JSON.stringify({ legacyRejection: rejected.resultRef, retainedApproval: reused.crossFreezeAuthor.oldResultRef,
+      preservedUnapprovedDraft: fallbackDraft.oid, zeroDispatch: retry.dispatchPlans.length,
+      sameFreeze: active.input.id === originalCurrent.input.id, cold: cold.failure?.code }))
+    return
+  }
   if ('pauseAfterLocalApproval' in scenario) {
     assert.equal(second.operation.phase, 'paused', JSON.stringify(second.failure))
     const [pausedAttempt] = store.listAttempts(active.id)
