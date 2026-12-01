@@ -190,16 +190,36 @@ export function applyLlmManagerSettings(body: Record<string, unknown>): Promise<
   return managerCall({ action: 'settings', body })
 }
 
-export async function resolveManagedRoute(nextAfter?: ManagedRoute, sameGroupAs?: ManagedRoute, failedSessionId?: string, capability?: typeof managedFrozenCapability): Promise<ManagedRoute | null> {
+/** 各分区阶段从实际功能组读取当前租约上限。 */
+export async function readManagedGroupConcurrency(): Promise<number> {
+  const value = await applyLlmManagerSettings({ op: 'active_group_concurrency' })
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new LlmManagerHostError('llm_manager_host_invalid_response')
+  return value
+}
+
+export async function resolveManagedRoute(nextAfter?: ManagedRoute, sameGroupAs?: ManagedRoute, failedSessionId?: string, capability?: typeof managedFrozenCapability, signal?: AbortSignal): Promise<ManagedRoute | null> {
   llmManagerHost()
   await loadManagerNativeRuntime()
-  const route = await managerCall({
+  const queueForCapacity = signal !== undefined && nextAfter === undefined
+  const message = {
     action: 'resolve',
     ...(nextAfter ? { nextAfter } : {}),
     ...(sameGroupAs ? { sameGroupAs } : {}),
     ...(failedSessionId ? { failedSessionId } : {}),
     ...(capability ? { capability } : {}),
-  })
+    ...(queueForCapacity ? { waitForCapacity: true } : {}),
+  }
+  let route: unknown
+  for (;;) {
+    signal?.throwIfAborted()
+    try {
+      route = await managerCall(message)
+      break
+    } catch (error) {
+      if (!queueForCapacity || !(error instanceof LlmManagerHostError) || error.code !== 'llm_manager_capacity') throw error
+      await wait(350, undefined, { signal })
+    }
+  }
   if (route === null) return null
   let selected: ManagedRoute
   try { selected = readManagedRoute(route) }

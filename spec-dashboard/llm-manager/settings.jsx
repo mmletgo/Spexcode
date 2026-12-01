@@ -38,7 +38,7 @@ const client = {
   },
   async deleteKey(providerId, keyId) { await postSettings('delete_key', { provider_id: providerId, key_id: keyId }) },
   async listGroups() { return (await postSettings('list_groups')).groups },
-  replaceGroup(groupId, members) { return postSettings('replace_group', { group_id: groupId, members }) },
+  replaceGroup(groupId, members, maxConcurrency) { return postSettings('replace_group', { group_id: groupId, members, max_concurrency: maxConcurrency }) },
   status() { return postSettings('status') },
   test(request) { return postSettings('test', { request }) },
   queryUsage(query) { return postSettings('query_usage', { query }) },

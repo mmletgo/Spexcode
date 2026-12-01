@@ -483,7 +483,7 @@ export function createAttemptRunner(store: SyncStore, fence: WriteFence, options
           store.assertWriteFence(fence)
           lookup = options.resolveManagedRoute
             ? options.resolveManagedRoute(routeAnchor, reviewQuota)
-            : resolveManagedRoute(reviewQuota?.route, routeAnchor, reviewQuota?.failedSessionId)
+            : resolveManagedRoute(reviewQuota?.route, routeAnchor, reviewQuota?.failedSessionId, undefined, signal)
           routeLookups.set(key, lookup)
         }
         // 等待宿主期间其他 runner 可以先提交；竞争后的请求仍按原模型和完整摘要重验。
@@ -491,6 +491,7 @@ export function createAttemptRunner(store: SyncStore, fence: WriteFence, options
         try { selection = await lookup }
         catch (error) {
           if (findDispatch()) return run(request)
+          if (signal?.aborted) throw new StructuredSessionError('cancelled', 'native request cancelled before Manager dispatch')
           if (reviewQuota && error instanceof LlmManagerHostError) throw new SyncApplicationError('sync_llm_manager_review_route_unavailable', `LLM Manager 无法选择原候选独审后继（${error.code}）`)
           throw error
         }

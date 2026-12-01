@@ -239,7 +239,7 @@ async function buildPlan(snapshot: InputSnapshot, nodeId: string, baseline: Base
   const initialDiscovery = options.direction === 'code_to_spec' && !before && pairs.length === 0 && readinessPairs.size === 0
   return {
     executionScope,
-    version: 'sync-coordinator-v2', direction: options.direction ?? 'spec_to_code', ...(options.commitTrigger ? { commitTrigger: options.commitTrigger } : {}), partitionPolicy: { version: initialDiscovery ? 'sync-partition-policy-v2' : 'sync-partition-policy-v1', maxReadBytes: 512 * 1024, maxParallel: 4 }, intentNodeId: intent.id, targets,
+    version: 'sync-coordinator-v2', direction: options.direction ?? 'spec_to_code', ...(options.commitTrigger ? { commitTrigger: options.commitTrigger } : {}), partitionPolicy: { version: initialDiscovery ? 'sync-partition-policy-v2' : 'sync-partition-policy-v1', maxReadBytes: 512 * 1024 }, intentNodeId: intent.id, targets,
     readPaths: [...new Set([...specReadPaths, ...declaredReadPaths, ...ownedReadPaths, '.spec/spexcode.json', ...settings.readPaths, ...settings.testPaths, ...codePaths, ...discoveryPaths, ...impact.testPaths, ...mandatoryTests.map(test => test.testPath)])].sort(),
     writePaths: [...new Set([...targets.map(target => target.path), ...targets.map(target => posix.dirname(target.path)), ...priorTargets.map(target => target.path), ...writable])].sort(),
     sourcePaths: [...settings.sourcePaths].sort(),

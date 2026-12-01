@@ -248,6 +248,27 @@ with patch('llm_manager.native_capability.codex_frozen_runtime', return_value=di
             timezone, = connection.execute("SELECT timezone FROM llm_provider WHERE id = 'grok'").fetchone()
         self.assertEqual(timezone, "Asia/Singapore")
 
+    def test_group_concurrency_default_edit_and_wait(self) -> None:
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["catalog"][0].pop("max_concurrency")
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.add_native("grok", "fixed")
+        self.group("grok")
+        self.assertEqual(self.settings("active_group_concurrency"), 8)
+        members = [{
+            "id": item["id"], "model_id": item["model_id"], "thinking_tier_id": item["thinking_tier_id"],
+            "enabled": item["enabled"], "provider_version": item["provider_version"],
+        } for item in self.settings("list_groups")["groups"][0]["members"]]
+        self.assertEqual(self.settings("replace_group", group_id="sync", members=members, max_concurrency=1)["max_concurrency"], 1)
+        chosen = self.rpc(action="resolve")
+        self.assertTrue(self.reserve(chosen, "only-slot")["ok"])
+        self.assertIsNone(self.rpc(action="resolve"))
+        self.assertEqual(self.call(action="resolve", waitForCapacity=True)["code"], "llm_manager_capacity")
+        self.assertEqual(self.settings("replace_group", group_id="sync", members=members, max_concurrency=8)["max_concurrency"], 8)
+        self.assertEqual(self.settings("active_group_concurrency"), 8)
+        self.assertEqual(self.rpc(action="resolve", waitForCapacity=True), chosen)
+        self.assertEqual(self.rpc(action="settle", route=chosen, sessionId="only-slot", outcome="stopped"), {"outcome": "stopped"})
+
     def test_settings_timezone_controls_the_next_host_route(self) -> None:
         hour = datetime.now(UTC).hour
         hours = sorted({(hour + offset) % 24 for offset in (-1, 0, 1)})

@@ -199,6 +199,7 @@ class RouteLookup(BaseModel):
     sameGroupAs: ManagedRoute | None = None
     failedSessionId: str | None = Field(default=None, min_length=1, max_length=256, pattern=r"^[^\r\n\x00]+$")
     capability: NativeCapability | None = None
+    waitForCapacity: bool = False
 
 
 class RouteRequest(BaseModel):
@@ -574,7 +575,7 @@ def resolve(manager: LlmManager, config: HostConfig, request: RouteLookup) -> Ma
     if after is None:
         if request.failedSessionId is not None:
             raise HostError("llm_manager_quota_required")
-        choice = manager.prepare_route(manager.resolve(config.group_id))
+        choice = manager.prepare_route(manager.resolve(config.group_id, report_capacity=request.waitForCapacity))
     else:
         old = require_binding(manager, config.group_id, after)
         claims = select(RouteClaim).where(
@@ -736,9 +737,10 @@ class UsageInput(BaseModel):
 
 STRINGS = TypeAdapter(list[str], config=ConfigDict(strict=True))
 GROUP_MEMBERS = TypeAdapter(list[GroupMemberWrite], config=ConfigDict(strict=True))
+INTEGER = TypeAdapter(int, config=ConfigDict(strict=True))
 
 
-def settings(manager: LlmManager, body: dict[str, object]) -> object:
+def settings(manager: LlmManager, body: dict[str, object], active_group: str) -> object:
     """
     Business Logic（为什么需要这个函数）:
         官方设置组件要管理正式派发所用的同一 owner 的时区、Provider、Key 和功能组，查看其状态与用量。
@@ -799,8 +801,15 @@ def settings(manager: LlmManager, body: dict[str, object]) -> object:
             return {}
         case "list_groups":
             return {"groups": [manager.get_group(group.id) for group in manager.catalog]}
+        case "active_group_concurrency":
+            return manager.get_group(active_group).max_concurrency
         case "replace_group":
-            return manager.replace_group(TEXT.validate_python(body.get("group_id")), GROUP_MEMBERS.validate_python(body.get("members")))
+            group_id = TEXT.validate_python(body.get("group_id"))
+            members = GROUP_MEMBERS.validate_python(body.get("members"))
+            if "max_concurrency" not in body:
+                return manager.replace_group(group_id, members)
+            limit = INTEGER.validate_python(body["max_concurrency"])
+            return manager.replace_group(group_id, members, max_concurrency=limit)
         case "status":
             return public_status(manager)
         case "test":
@@ -894,7 +903,7 @@ def rpc(config: HostConfig) -> object:
     key = master_key(config.master_key_file)
     with transaction(config, key) as manager:
         if isinstance(request, SettingsRequest):
-            return settings(manager, request.body)
+            return settings(manager, request.body, config.group_id)
         capability = request.capability if isinstance(request, RouteLookup) else request.route.frozenReader.capability if request.route.frozenReader else None
         execution = execution_manager(manager, config, capability)
         if isinstance(request, RouteLookup):

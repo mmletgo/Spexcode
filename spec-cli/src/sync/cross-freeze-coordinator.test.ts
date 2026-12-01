@@ -632,7 +632,7 @@ for (const scenario of scenarios) test(
       assert.deepEqual(store.listRecoverableResources(), [])
       return
     }
-    assert.deepEqual(resumedCalls.map(call => [call.owner, call.purpose]), [['source-scope', CROSS_FREEZE_IMPACT_PURPOSE]])
+    assert.deepEqual(resumedCalls, [], '已证明不受影响的旧批准无需再次派发')
     assert.equal(reused.reviewPassed, true)
     assert.equal(reused.inheritedReview, true)
     assert.deepEqual(reused.traces, original.traces)
@@ -880,7 +880,7 @@ for (const scenario of scenarios) test(
       scenario.retainedAuthor !== 'impact' ? [] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
     assert.deepEqual(lastCalls.filter(call => call.owner === affected).map(call => call.purpose),
       mixedDelta ? ['code_behavior_analyze', 'code_behavior_review'] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_analyze', 'code_behavior_review'])
-    assert.equal(lastCalls.filter(call => call.owner === 'source-scope').length, mixedDelta ? 1 : 0)
+    assert.equal(lastCalls.filter(call => call.owner === 'source-scope').length, 0)
     const whole = read<CodeBehaviorAnalysis>(lastStages.get('analysis')!.resultRef)
     const retained = whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysis
     assert.ok(retained?.reviewPassed)
@@ -933,19 +933,15 @@ for (const scenario of scenarios) test(
     reopen()
     const findResource = store.findResource.bind(store)
     const reserveDispatch = store.reserveDispatch.bind(store)
-    const scopeCall = lastCalls.find(call => call.owner === 'source-scope')
-    const scopeDispatch = scopeCall && lastAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === scopeCall.sessionId
-      && dispatch.purpose === CROSS_FREEZE_IMPACT_PURPOSE)
     const requiredProof = middleImpact
       ? { attemptId: currentAttempt.id, key: read<{ evidence: CrossFreezeImpactEvidence }>(middleImpact.resultRef).evidence.requestKey }
-      : scopeDispatch ? { attemptId: lastAttempt.id, key: scopeDispatch.key }
-        : { attemptId: oldAttempt.id, key: oldAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === original.traces[0].sessionId)!.key }
+      : { attemptId: oldAttempt.id, key: oldAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === original.traces[0].sessionId)!.key }
     const resource = findResource(requiredProof.attemptId, requiredProof.key)
     assert.ok(resource)
     assert.equal(resource.phase, 'removed')
     const checkpoint = read<NativeRunCheckpoint>(resource.checkpointRef)
     assert.ok(checkpoint.result)
-    const invalidResource = middleImpact || scopeDispatch ? null : {
+    const invalidResource = middleImpact ? null : {
       ...resource,
       checkpointRef: writeEvidence(commonDir, { ...checkpoint, result: { ...checkpoint.result, threadId: 'foreign-author-thread' } }),
     }
@@ -958,7 +954,7 @@ for (const scenario of scenarios) test(
     try {
       const cold = await runSyncOperation(store, active.id, options)
       assert.deepEqual(attempted, [])
-      assert.equal(cold.failure?.code, middleImpact || scopeDispatch ? 'cross_freeze_native_binding' : 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
+      assert.equal(cold.failure?.code, middleImpact ? 'cross_freeze_native_binding' : 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
       assert.equal(cold.operation.callsUsed, third.operation.callsUsed)
       assert.deepEqual(store.readAttempt(lastAttempt.id).dispatchPlans, lastAttempt.dispatchPlans)
       assert.deepEqual(stages(store.readAttempt(lastAttempt.id)).get('analysis'), lastStages.get('analysis'))

@@ -256,7 +256,8 @@ CREATE INDEX sync_apply_journals_operation ON sync_apply_journals(operation_id,a
 { version: 100, sql: 'SELECT 1; -- Protect cross-stage source impact evidence and frozen P1 mixed-delta review scopes.' },
 { version: 101, sql: 'SELECT 1; -- Protect versioned repository-relative test evidence in cross-freeze approval and impact requests.' },
 { version: 102, sql: 'SELECT 1; -- Protect versioned P0 author rules excluding authenticated draft history.' },
-{ version: 103, sql: 'SELECT 1; -- Protect P0 author rule evidence v2 for authenticated Git draft transport.' }]
+{ version: 103, sql: 'SELECT 1; -- Protect reuse checked against Git source deltas and frozen partition dependencies.' },
+{ version: 104, sql: 'SELECT 1; -- Protect P0 author rule evidence v2 for authenticated Git draft transport.' }]
 
 /** 升级前以 SQLite online backup 保存一致性旧库；迁移本身由组件事务执行。 */
 export async function migrateSyncStore(protocol: SessionProtocol, options: { backupPath?: string } = {}): Promise<number> {
