@@ -1,5 +1,7 @@
 # 持续同步编排
 
+- 跨冻结 P0 作者规则承接按 [[cross-freeze-approval]] 冻结返修历史投影；原稿和独审原件按原协议冷验，writer102 升降级沿 [[sync-migrations]]。
+
 - 跨冻结证据路径默认按两份完整 Git 树定位。等价标记或 P0/P1 草稿协议缺席新判据时沿 [[cross-freeze-approval]] 重放旧证据，writer101 升降级沿 [[sync-migrations]]。
 
 - 影响复核认可的旧稿仅在当前可写叶出现悬空引用阻断时，沿 [[sync-elaboration]] 保留原字节和诊断交当前真实作者续修。新 attempt 冻结方式，writer94 升降级沿 [[sync-migrations]]。

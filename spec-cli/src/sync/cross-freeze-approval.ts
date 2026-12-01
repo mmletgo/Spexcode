@@ -176,6 +176,59 @@ export function behaviorApprovalReviewTree(prompt: string): string | undefined {
   return behaviorReviewPreflightTree.exec(prompt)?.[1]
 }
 
+export const P0_AUTHOR_RULE_EVIDENCE = 'draft-history-v1'
+export type P0AuthorRuleEvidenceBinding = { authorRuleEvidence?: typeof P0_AUTHOR_RULE_EVIDENCE }
+
+export const p0DraftHistory = {
+  create: '首次实际创建该文件。',
+  continue: '已有原草稿已复制到当前seed，在原文件继续修改，不从零重答。',
+  contract: '本段只把上文直接返回业务JSON的交付方式改为草稿文件；',
+  diagnostics: '原草稿的证据预检问题，按位置在原稿集中修正：',
+  feedbackPrefix: '用 git show ',
+  feedbackSuffix: ' 读取本区最近一次真实业务独审的原JSON。沿其具体发现修复原草稿。原审查意见只供返修，不授予批准或新写权。',
+} as const
+
+const authorDiagnosticLocation = /^\/(?:changes\/\d+\/(?:previousBehavior|sourceBehavior|deliveryBehavior|evidence|counterexample)|facts\/\d+\/(?:source|text)|newNodes\/\d+\/basis|acceptanceChanges\/\d+\/reason)$/
+const authorFeedbackObject = /^(?:[a-f0-9]{40}|[a-f0-9]{64}):\.spex-sync-drafts\/[a-f0-9]{64}\.json$/
+
+function isAuthorDiagnosticLine(line: string | undefined): boolean {
+  if (!line?.startsWith(p0DraftHistory.diagnostics)) return false
+  const source = line.slice(p0DraftHistory.diagnostics.length)
+  let issues: unknown
+  try { issues = JSON.parse(source) }
+  catch (error) { if (!(error instanceof SyntaxError)) throw error; return false }
+  return Array.isArray(issues) && issues.length > 0 && JSON.stringify(issues) === source && issues.every(issue =>
+    issue && Object.keys(issue).join(',') === 'message,locations' && typeof issue.message === 'string' && issue.message.length > 0
+      && Array.isArray(issue.locations) && issue.locations.length > 0
+      && issue.locations.every((location: unknown) => typeof location === 'string' && authorDiagnosticLocation.test(location)))
+}
+
+export function behaviorApprovalAuthorRulesDigest(prompt: string, inputDigest: string, version?: P0AuthorRuleEvidenceBinding['authorRuleEvidence']): string | undefined {
+  if (version === undefined) return behaviorApprovalRulesDigest(prompt, inputDigest)
+  if (version !== P0_AUTHOR_RULE_EVIDENCE) return undefined
+  const draft = prompt.indexOf('\n草稿文件=', prompt.indexOf('\n任务:\n'))
+  const lines = prompt.slice(draft + 1).split('\n')
+  const declared = /^草稿文件=(\.spex-sync-drafts\/[a-f0-9]{64})\.json；/.exec(lines[0])
+  if (draft < 0 || !declared || !lines[1]?.startsWith('草稿业务schema只读文件=' + declared[1] + '.schema.json；先读取精确schema并自检，禁止修改schema。')
+    || !lines[2]?.startsWith('作者证据自检：') || !lines[3]?.startsWith('由同一冻结代码事实支撑多项时，'))
+    return behaviorApprovalRulesDigest(prompt, inputDigest)
+
+  const draftPrefix = declared[0]
+  const continued = draftPrefix + p0DraftHistory.continue
+  const created = draftPrefix + p0DraftHistory.create
+  if (!lines[0].startsWith(continued + p0DraftHistory.contract) && !lines[0].startsWith(created + p0DraftHistory.contract))
+    return behaviorApprovalRulesDigest(prompt, inputDigest)
+  let end = 4
+  if (isAuthorDiagnosticLine(lines[end])) end++
+  const feedback = lines[end]
+  if (feedback?.startsWith(p0DraftHistory.feedbackPrefix) && feedback.endsWith(p0DraftHistory.feedbackSuffix)
+    && authorFeedbackObject.test(feedback.slice(p0DraftHistory.feedbackPrefix.length, -p0DraftHistory.feedbackSuffix.length))) end++
+  if (!lines[end]?.startsWith('初始化时即使基线与 HEAD 的 Git 内容相同，')) return behaviorApprovalRulesDigest(prompt, inputDigest)
+  if (lines[0].startsWith(continued)) lines[0] = created + lines[0].slice(continued.length)
+  lines.splice(4, end - 4)
+  return behaviorApprovalRulesDigest(prompt.slice(0, draft + 1) + lines.join('\n'), inputDigest)
+}
+
 export function behaviorApprovalRulesDigest(prompt: string, inputDigest: string, analysisDigest?: string, projectedReviewTree?: string): string | undefined {
   const task = prompt.indexOf('\n任务:\n'), draft = prompt.indexOf('\n草稿文件=', task)
   if (task < 0 || draft < 0) return undefined
