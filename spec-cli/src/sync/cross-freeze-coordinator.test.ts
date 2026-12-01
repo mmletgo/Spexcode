@@ -44,6 +44,8 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', hideCurrentReview: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true, formalImpactRetry: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true, formalImpactRetry: true, scopeAfterFormalRetry: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', retryImpactFormat: true, formalImpactRetry: true, scopeAfterFormalRetry: true, recoverReservedLocalImpact: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retryBeforeImpact: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', pauseAfterLocalApproval: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', challengeApproval: true },
@@ -58,7 +60,7 @@ const scenarios = [
 ] as const
 
 for (const scenario of scenarios) test(
-  '跨冻结正式 P0 ' + ('retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
+  '跨冻结正式 P0 ' + ('recoverReservedLocalImpact' in scenario ? 'formal-impact-retry recovers the same reserved local review' : 'scopeAfterFormalRetry' in scenario ? 'formal-impact-retry uses shared source scope before repeating local review' : 'retryBeforeImpact' in scenario ? '正式重试承接尚未影响复核的原来源' : 'priorFormalRetry' in scenario ? '保留前序正式重试承接的旧作者' : 'formalImpactRetry' in scenario ? 'formal-impact-retry' : 'retryImpactFormat' in scenario ? '影响复核覆盖格式沿原稿续审'
     : 'hideCurrentReview' in scenario ? ('unchangedTree' in scenario ? 'whole 冷恢复缺少承接的原独审' : 'whole 冷恢复缺少当前独审原件')
     : 'challengeApproval' in scenario ? '正式质疑沿原稿派带诊断的独审'
     : 'pauseAfterLocalApproval' in scenario ? '局部已批准后暂停恢复沿用原作者和当前独审'
@@ -73,6 +75,8 @@ for (const scenario of scenarios) test(
   const hideCurrentReview = 'hideCurrentReview' in scenario
   const retryImpactFormat = 'retryImpactFormat' in scenario
   const formalImpactRetry = 'formalImpactRetry' in scenario
+  const scopeAfterFormalRetry = 'scopeAfterFormalRetry' in scenario
+  const recoverReservedLocalImpact = 'recoverReservedLocalImpact' in scenario
   const retryBeforeImpact = 'retryBeforeImpact' in scenario
   const challengeApproval = 'challengeApproval' in scenario
   const unchangedTree = 'unchangedTree' in scenario
@@ -80,7 +84,7 @@ for (const scenario of scenarios) test(
   const scopedOracle = 'scopedOracle' in scenario
   const newReviewRule = 'newReviewRule' in scenario
   const mixedDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor === 'mixed'
-  const scopedTestDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor !== 'impact'
+  const scopedTestDelta = scopeAfterFormalRetry || 'retainedAuthor' in scenario && scenario.retainedAuthor !== 'impact'
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -185,10 +189,10 @@ for (const scenario of scenarios) test(
         const impactFiles = request.purpose === CROSS_FREEZE_IMPACT_PURPOSE ? git(workspace, 'ls-files', '.spex-sync-drafts').split('\n') : []
         const scopePath = impactFiles.find(path => path.endsWith('/scope.json'))
         if (scopePath) {
-          assert.ok(mixedDelta && testDeltaAfter)
+          assert.ok(scopeAfterFormalRetry || mixedDelta && testDeltaAfter)
           assert.equal(seed.mode, 'read')
           const scope = JSON.parse(readFileSync(join(workspace, scopePath), 'utf8')) as { changes: { path: string }[]; previous: { commit: string } }
-          assert.equal(scope.previous.commit, testDeltaAfter.headCommit)
+          assert.equal(scope.previous.commit, (testDeltaAfter ?? oldInput).headCommit)
           assert.deepEqual(scope.changes.map(change => change.path), [importSource])
           owner = 'source-scope'
           output = { inputDigest: request.inputDigest, paths: [{ path: importSource,
@@ -201,7 +205,8 @@ for (const scenario of scenarios) test(
           owner = material.owner
           const scopedImpact = testDeltaAfter && mixedDelta && owner !== oldOwners.IMPORT
           const changedPaths = testDeltaAfter ? [...(mixedDelta ? [importSource] : []),
-            ...(scopedImpact ? [] : [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])])] : unchangedTree ? [] : [importSource, importTest]
+            ...(scopedImpact ? [] : [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])])]
+            : unchangedTree ? [] : scopeAfterFormalRetry && active.retryOf && owner !== oldOwners.IMPORT ? [importSource] : [importSource, importTest]
           assert.deepEqual(material.changes.map(change => change.path), changedPaths)
           const diff = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
           if (testDeltaAfter) {
@@ -273,6 +278,7 @@ for (const scenario of scenarios) test(
   }
   const old = active, oldOwners: Partial<Record<'EXPORT' | 'IMPORT', string>> = {}
   let interruptAfterImpact: string | undefined
+  let interruptBeforeImpact: string | undefined
   let interruptAfterWhole = false
   let interruptBeforeP1 = false
   let pauseAfterWhole = false
@@ -287,6 +293,15 @@ for (const scenario of scenarios) test(
       if (interruptBeforeP1 && wrapper.stage === 'elaboration-draft-protocol') {
         throw new SyncStoreError('SYNC_FENCE_EXPIRED', '测试在冷验 P0 全图通过后停止')
       }
+      if (scopeAfterFormalRetry && active.id !== old.id && !active.retryOf && wrapper.stage === 'behavior-draft-protocol') {
+        const { sourceScopeReview, scopedCrossFreezeImpact, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
+        assert.equal(sourceScopeReview, true)
+        assert.equal(scopedCrossFreezeImpact, true)
+        const replacement = writeEvidence(commonDir, legacyProtocol)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(legacyProtocol, replacement) })
+        restartForReviewProtocol = true
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with the pre-scope P0 protocol')
+      }
       if (newReviewRule && active.id !== old.id && wrapper.stage === 'behavior-draft-protocol') {
         const { reviewDuplicatePreflight, ...differentReviewRules } = read<Record<string, unknown>>(wrapper.resultRef)
         assert.equal(reviewDuplicatePreflight, true)
@@ -295,8 +310,9 @@ for (const scenario of scenarios) test(
         restartForReviewProtocol = true
         throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with frozen P0 review rules')
       }
-      const saved = checkpoint(fence, ref)
       const stage = wrapper.stage
+      if (stage && stage === interruptBeforeImpact) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture stops after native settlement and before local publication')
+      const saved = checkpoint(fence, ref)
       if (stage && stage === pauseAfterLocalApproval) {
         store.requestControl(fence.operationId, 'pause')
         throw new StructuredSessionError('cancelled', '测试在 P0 局部批准持久化后正式暂停')
@@ -442,6 +458,33 @@ for (const scenario of scenarios) test(
     assert.equal(active.input.id, originalCurrent.input.id)
     assert.equal(active.crossFreezeBinding, undefined)
     failBeforeImpact = false
+    if (recoverReservedLocalImpact) {
+      const readAttempt = store.readAttempt.bind(store)
+      // Reproduce the old dispatch order while leaving the real frozen protocol available on restart.
+      store.readAttempt = attemptId => {
+        const attempt = readAttempt(attemptId)
+        if (attempt.operationId !== active.id) return attempt
+        return { ...attempt, checkpointRefs: attempt.checkpointRefs.map(ref => {
+          const wrapper = read<{ stage?: string; resultRef: BlobRef }>(ref)
+          if (wrapper.stage !== 'behavior-draft-protocol') return ref
+          const { sourceScopeReview, ...protocol } = read<Record<string, unknown>>(wrapper.resultRef)
+          assert.equal(sourceScopeReview, true)
+          const replacement = writeEvidence(commonDir, protocol)
+          return { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(protocol, replacement) }
+        }) }
+      }
+      interruptBeforeImpact = impactKey
+      const interrupted = await runUntilP0().finally(() => { store.readAttempt = readAttempt; interruptBeforeImpact = undefined })
+      const [liveAttempt] = store.listAttempts(active.id)
+      assert.equal(interrupted.status, 'recovery_required', JSON.stringify(interrupted.failure))
+      assert.equal(stages(liveAttempt).has(impactKey), false)
+      const [originalDispatch] = liveAttempt.dispatchPlans
+      assert.equal(originalDispatch?.purpose, CROSS_FREEZE_IMPACT_PURPOSE)
+      const originalResource = store.findResource(liveAttempt.id, originalDispatch!.key)
+      assert.equal(originalResource?.phase, 'removed')
+      assert.ok(read<NativeRunCheckpoint>(originalResource!.checkpointRef).result)
+      reopen()
+    }
     second = await runUntilP0()
   }
   if (challengeApproval) {
@@ -458,6 +501,39 @@ for (const scenario of scenarios) test(
   assert.equal(attempts.length, retryImpactFormat ? 2 : 1)
   const currentAttempt = attempts.at(-1)!, currentStages = stages(currentAttempt)
   const currentCalls = calls.filter(call => [originalCurrent.id, active.id].includes(call.freeze))
+  if (scopeAfterFormalRetry) {
+    const rejected = attempts[0]!
+    const originalRejection = stages(rejected).get(impactKey + '-retry')
+    assert.equal(rejected.failure?.code, 'cross_freeze_impact_review_retry')
+    assert.ok(originalRejection)
+    assert.deepEqual(currentAttempt.composedInput, rejected.composedInput)
+    const resumedCalls = currentCalls.filter(call => call.freeze === active.id)
+    const reused = read<CodeBehaviorAnalysis>(currentStages.get(carriedKey)!.resultRef)
+    if (recoverReservedLocalImpact) {
+      assert.deepEqual(resumedCalls.map(call => [call.owner, call.purpose]), [
+        [unaffected, CROSS_FREEZE_IMPACT_PURPOSE], [unaffected, 'code_behavior_review'],
+      ])
+      const local = read<{ evidence: CrossFreezeImpactEvidence }>(currentStages.get(impactKey)!.resultRef).evidence
+      assert.equal(local.trace.sessionId, resumedCalls[0]!.sessionId)
+      assert.deepEqual(reused.traces[0], original.traces[0])
+      assert.equal(reused.traces[1].sessionId, resumedCalls[1]!.sessionId)
+      assert.equal(reused.reviewPassed, true)
+      assert.equal(currentStages.has('cross-freeze-source-scope'), false)
+      assert.equal(store.listAttempts(active.id).length, 1)
+      assert.deepEqual(store.listRecoverableResources(), [])
+      return
+    }
+    assert.deepEqual(resumedCalls.map(call => [call.owner, call.purpose]), [['source-scope', CROSS_FREEZE_IMPACT_PURPOSE]])
+    assert.equal(reused.reviewPassed, true)
+    assert.equal(reused.inheritedReview, true)
+    assert.deepEqual(reused.traces, original.traces)
+    assert.ok(reused.crossFreezeAuthor?.version === 'code-behavior-identical-author-v1')
+    assert.deepEqual(reused.crossFreezeAuthor.inputs.sourceScopeRef, currentStages.get('cross-freeze-source-scope')?.resultRef)
+    assert.equal(currentStages.has(impactKey), false)
+    assert.deepEqual(stages(store.readAttempt(rejected.id)).get(impactKey + '-retry'), originalRejection)
+    assert.deepEqual(store.listRecoverableResources(), [])
+    return
+  }
   if (unchangedTree) {
     assert.equal(active.input.id === old.input.id, sameCommitPolicy)
     assert.equal(currentInput.immutableTree, oldInput.immutableTree)

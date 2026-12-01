@@ -6023,7 +6023,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const current = store.readAttempt(fence!.attemptId), retryKey = `${key}:cross-freeze-impact-retry`
         const { identicalInputs, equivalenceTask } = binding
         let scope: ScopedSources | null = null
-        if (!pendingImpact && identicalInputs && (!existing || existing.version === 'code-behavior-identical-author-v1')) {
+        const loadEquivalentAuthor = async (): Promise<CodeBehaviorCrossFreezeAuthor | null | undefined> => {
+          if (!identicalInputs || existing && existing.version !== 'code-behavior-identical-author-v1') return
           const compare = (scope?: ScopedSources | null) => withReadonlySnapshotQuery(() => identicalCrossFreezeP0Author(store, operation, current, author,
             partition.id, selected.bindingRef, identicalInputs, equivalenceTask, scope))
           const identical = compare()
@@ -6033,6 +6034,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const scoped = scope && compare(scope)
           if (scoped && (!existing || canonical(existing) === canonical(scoped.proof))) return scoped
           if (!existing && scope && [...scope.paths.values()].some(result => !result.unknown && result.affected.has(partition.id))) return null
+        }
+        if (!pendingImpact) {
+          const equivalent = await loadEquivalentAuthor()
+          if (equivalent !== undefined) return equivalent
         }
         if (!selected.source.legacyImpactEligible) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
@@ -6060,9 +6065,19 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             ? { draft: author.draft, trace: author.authorTrace, proof: impact.proof, independentOf: [author.reviewTrace, impact.result.evidence.trace] } : null
         }
         if (existing) return null
+        let reservedLocalReview: CrossFreezeImpactReview | undefined
+        if (pendingImpact && retrying) {
+          const localReview = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, null))
+          if (current.dispatchPlans.some(dispatch => dispatch.key === localReview.request.requestKey)) {
+            reservedLocalReview = localReview
+          } else {
+            const equivalent = await loadEquivalentAuthor()
+            if (equivalent !== undefined) return equivalent
+          }
+        }
         const sizing = stage<{ minimumCalls: number; remainingCalls: number | null }>(store, operation, current, 'partition-budget')
         if (budget && !retrying && (!sizing || sizing.remainingCalls === null || sizing.remainingCalls < sizing.minimumCalls + 2 * plan.partitions.length)) return null
-        const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, scope))
+        const prepared = reservedLocalReview ?? prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, scope))
         const evidence = await runCrossFreezeImpact(runner, store, operation, current.id, prepared, signal, assertMaterialFence,
           checkpointRef => { saveStage(store, fence!, retryKey, { version: 'cross-freeze-impact-retry-v1',
             sourceRef: selected.bindingRef, authorRef: author.approvalRef, currentInputDigest, checkpointRef,
@@ -6098,13 +6113,18 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         let scope: ScopedSources | null = null
         if (existing?.version === 'elaboration-identical-author-v1')
           return readIdenticalCrossFreezeP1Author(store, operation, current, local, author, existing)
-        if (!existing && !pendingImpact && authorRequest) {
+        const loadEquivalentAuthor = async (): Promise<ElaborationCrossFreezeAuthor | null | undefined> => {
+          if (existing || !authorRequest) return
           const identical = identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest())
           if (identical) return identical
           scope = await loadOrReviewSourceScope(selected, current)
           const scoped = scope && identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest(), scope)
           if (scoped) return scoped
           if (scope && [...scope.paths.values()].some(result => !result.unknown && result.affected.has(partition.id))) return null
+        }
+        if (!pendingImpact) {
+          const equivalent = await loadEquivalentAuthor()
+          if (equivalent !== undefined) return equivalent
         }
         if (!selected.source.legacyImpactEligible || input.phase !== author.result.phase) return null
         const commonDir = operation.input.source.commonDir, { tree } = input.worktree
@@ -6128,9 +6148,19 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           if (proof && (!existing || canonical(existing) === canonical(proof.author.proof))) return proof.verdict === 'reuse' ? proof.author : null
         }
         if (existing || tree !== view.composed.tree) return null
+        let reservedLocalReview: CrossFreezeImpactReview | undefined
+        if (pendingImpact && retrying) {
+          const localReview = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, null))
+          if (current.dispatchPlans.some(dispatch => dispatch.key === localReview.request.requestKey)) {
+            reservedLocalReview = localReview
+          } else {
+            const equivalent = await loadEquivalentAuthor()
+            if (equivalent !== undefined) return equivalent
+          }
+        }
         const sizing = stage<{ minimumCalls: number; remainingCalls: number | null }>(store, operation, current, 'partition-budget')
         if (budget && !retrying && (!sizing || sizing.remainingCalls === null || sizing.remainingCalls < sizing.minimumCalls + 2 * plan.partitions.length)) return null
-        const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, scope))
+        const prepared = reservedLocalReview ?? prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, scope))
         const evidence = await runCrossFreezeImpact(runner, store, operation, current.id, prepared, signal, assertMaterialFence,
           checkpointRef => { saveStage(store, fence!, retryKey, { version: 'cross-freeze-impact-retry-v1',
             sourceRef: selected.bindingRef, authorRef: author.resultRef, currentInputDigest: inputDigest, checkpointRef,
