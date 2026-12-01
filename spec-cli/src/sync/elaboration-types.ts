@@ -1,3 +1,4 @@
+import type { TestPathEvidenceBinding } from './cross-freeze-approval.js'
 import { contentHash } from './snapshot.js'
 import type { CodeBehaviorEvidence, ContractNodeChange, SyncDecisionAuthority } from './writeback-types.js'
 import type { RawOnlyInterfaceSeedEvidence } from './partitioning.js'
@@ -168,7 +169,7 @@ type ElaborationPriorAuthor = {
 export type ElaborationApprovalRequest = Pick<ElaborationSessionRequest, 'prompt' | 'schema' | 'worktree' | 'requestKey' | 'purpose' | 'inputDigest'>
 export type ElaborationCrossFreezeAuthorProof = ElaborationPriorAuthor & (
   | { version: 'elaboration-cross-freeze-author-v1'; impactReviewRef: BlobRef }
-  | { version: 'elaboration-identical-author-v1'; authorRequestRef: BlobRef; sourceTree: string; composedTree: string; omittedTestPaths?: readonly string[]; sourceScopeRef?: BlobRef; omittedSourcePaths?: readonly string[] }
+  | (TestPathEvidenceBinding & { version: 'elaboration-identical-author-v1'; authorRequestRef: BlobRef; sourceTree: string; composedTree: string; omittedTestPaths?: readonly string[]; sourceScopeRef?: BlobRef; omittedSourcePaths?: readonly string[] })
 )
 /** 仅由协调器认证、现读的原生作者原件及须保持独立的复核身份。 */
 export type ElaborationCrossFreezeAuthor = {

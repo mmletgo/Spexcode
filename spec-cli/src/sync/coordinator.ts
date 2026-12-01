@@ -18,7 +18,7 @@ import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCros
 import { sourceImpactOwners, sourceScopeChanges, sourceScopeRequest, verifySourceScope, type SourceScope, type SourceScopeInput } from './cross-freeze-source-scope.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
-import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, unrelatedReviewSpecPaths, type TestProjection } from './cross-freeze-approval.js'
+import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths, type TestPathEvidenceBinding, type TestPathEvidenceVersion, type TestProjection } from './cross-freeze-approval.js'
 import { adoptedDeliveryPaths, baselineResourceKey, baselineSelectionDigest, extendsWithUninitializedResources, isUtf8Text, readCompositionEvidence, selectedRetiredIds, verifyBaselineSelection } from './composition.js'
 import { readHistoryRequest, readReceiptHistoryRestorations } from './history-input.js'
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
@@ -1186,7 +1186,7 @@ function inheritedImplementationPlan(
     const oldPartition = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result.partitions.find(item => item.id === context.partitionId)
     const scope = { readPaths: context.files.map(([path]) => path), sourcePaths: proposal.paths, changedPaths: [] }
     const projection = treeChanged && oldPartition && old.origin === 'initial' && operation.origin === 'initial'
-      ? approvalTestProjection(old.input, operation.input, oldPartition, scope, { specs: context.specs, contracts: context.contracts }, [], 'equivalence', sourcePaths) : undefined
+      ? approvalTestProjection(old.input, operation.input, oldPartition, scope, { specs: context.specs, contracts: context.contracts }, [], 'equivalence', sourcePaths, testPathEvidenceVersion(marker)) : undefined
     const sameTree = (before: string, after: string): boolean => before === after || !!projection
       && behaviorApprovalTreeDigest(before, projection) === behaviorApprovalTreeDigest(after, projection)
     if (treeChanged && (!projection || !sameTree(composed, basis.composedTree))) continue
@@ -1313,7 +1313,7 @@ async function inheritedGenerationBuilder(
     const treeChanged = old.input.immutableTree !== input.snapshot.immutableTree
     const projection = treeChanged && old.origin === 'initial' && operation.origin === 'initial'
       ? approvalTestProjection(old.input, input.snapshot, generationTestScope(oldReview), generationTestScope(input),
-        { oldReview: oldReview.elaboratedSpecs, current: input.elaboratedSpecs, changes: result.preparedChanges.changes }, [], 'equivalence', sourcePaths) : undefined
+        { oldReview: oldReview.elaboratedSpecs, current: input.elaboratedSpecs, changes: result.preparedChanges.changes }, [], 'equivalence', sourcePaths, testPathEvidenceVersion(marker)) : undefined
     const projectionDigest = generationBuilderApprovalDigest(input, request, projection)
     if (!projectionDigest || treeChanged && !projection || canonical(localPlan(oldPlan, oldLocal, projection)) !== canonical(localPlan(plan, local, projection))) continue
     if (canonical(oldReview.snapshot) !== canonical(old.input) || canonical(oldReview.composed) !== canonical(prior.composedInput)
@@ -1719,7 +1719,7 @@ function inheritedCandidateReview(
     const sameTree = oldCandidate.tree === candidate.tree && oldCandidate.baseTree === candidate.baseTree
     const projection = !sameTree && old.origin === 'initial' && operation.origin === 'initial'
       ? approvalTestProjection(old.input, input.snapshot, oldScope, scope,
-        { previous: previousInput.elaboratedSpecs, current: input.elaboratedSpecs }, [], 'equivalence', sourcePaths) : undefined
+        { previous: previousInput.elaboratedSpecs, current: input.elaboratedSpecs }, [], 'equivalence', sourcePaths, testPathEvidenceVersion(marker)) : undefined
     if (!sameTree && !projection) continue
     const approved = completedCandidateReviewSource(store, old, prior, key, oldCandidate, oldPlan, previousInput, undefined, false, cache, readRecord)
     if (!approved || sourceScope && !independentSourceScope(sourceScope, ...approved.result.traces)
@@ -2999,7 +2999,8 @@ function codeProjectionFields(projection: TestProjection | undefined, sourcePath
   const omittedTestPaths = [...projection.paths].filter(path => !sourcePaths.has(path))
   const omittedSourcePaths = [...projection.paths].filter(path => sourcePaths.has(path))
   return { ...(omittedTestPaths.length ? { omittedTestPaths } : {}),
-    ...(omittedSourcePaths.length ? { omittedSourcePaths, ...(scope ? { sourceScopeRef: scope.ref } : {}) } : {}) }
+    ...(omittedSourcePaths.length ? { omittedSourcePaths, ...(scope ? { sourceScopeRef: scope.ref } : {}) } : {}),
+    ...(projection.testPathEvidence ? { testPathEvidence: projection.testPathEvidence } : {}) }
 }
 
 function unchangedSourceProof(before: InputSnapshot, after: InputSnapshot, paths: readonly string[] | undefined): string[] {
@@ -3083,16 +3084,18 @@ function authenticateCrossFreezeImpactRetry(
     sessionId: session.sessionId, threadId: session.threadId ?? undefined, turnId: session.turnId ?? undefined })
 }
 
+type ScopedCrossFreezeImpactProtocol = TestPathEvidenceBinding & { scopedCrossFreezeImpact?: true; sourceScopeReview?: true }
+
 function crossFreezeP0ImpactInput(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, source: CrossFreezeSource, partition: SyncPartition,
   author: NonNullable<ReturnType<typeof historicalBehaviorAuthor>>, seed: StageWorktree,
   timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef, scope?: ScopedSources | null,
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
-  const protocol = stage<{ scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'behavior-draft-protocol')
+  const protocol = stage<ScopedCrossFreezeImpactProtocol>(store, operation, attempt, 'behavior-draft-protocol')
   const sourcePaths = omittedSources(scope ?? null, [partition.id])
   const projection = protocol?.scopedCrossFreezeImpact === true && operation.origin === 'initial'
     && author.approvalOperation.origin === 'initial' && author.reviewDraft
-    ? p0ApprovalTestProjection(author, author.approvalOperation.input, operation.input, partition, 'impact', sourcePaths) : undefined
+    ? p0ApprovalTestProjection(author, author.approvalOperation.input, operation.input, partition, 'impact', sourcePaths, testPathEvidenceVersion(protocol)) : undefined
   return {
     operation, attemptId: attempt.id, source: { ...source, operation: author.approvalOperation, attempts: [author.approvalAttempt] },
     owner: partition.id, stage: 'p0', seed, timeoutMs, readPaths: partition.readPaths, ...codeProjectionFields(projection, sourcePaths, scope ?? null),
@@ -3103,12 +3106,12 @@ function crossFreezeP0ImpactInput(
 
 function p0ApprovalTestProjection(
   author: HistoricalBehaviorAuthor, before: InputSnapshot, after: InputSnapshot, partition: SyncPartition,
-  mode: 'equivalence' | 'impact', sourcePaths?: ReadonlySet<string>,
+  mode: 'equivalence' | 'impact', sourcePaths: ReadonlySet<string>, pathEvidence: TestPathEvidenceVersion,
 ): TestProjection | undefined {
   if (!author.reviewDraft) return undefined
   const { checkedPaths } = JSON.parse(readStageDraft(after.source.commonDir, author.reviewDraft, author.reviewDraft)) as { checkedPaths: string[] }
   const { changes, facts, findings, newNodes } = author.approval
-  return approvalTestProjection(before, after, author.partition, partition, { changes, facts, findings, newNodes }, checkedPaths, mode, sourcePaths)
+  return approvalTestProjection(before, after, author.partition, partition, { changes, facts, findings, newNodes }, checkedPaths, mode, sourcePaths, pathEvidence)
 }
 
 function crossFreezeP0AuthorProof(
@@ -3124,7 +3127,8 @@ function crossFreezeP0AuthorProof(
 
 function identicalCrossFreezeP0Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, author: HistoricalBehaviorAuthor,
-  partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs, task?: Record<string, unknown>, sourceScope?: ScopedSources | null,
+  partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs, pathEvidence: TestPathEvidenceVersion,
+  task?: Record<string, unknown>, sourceScope?: ScopedSources | null,
 ): CodeBehaviorCrossFreezeAuthor | null {
   const commonDir = operation.input.source.commonDir
   const oldTree = author.approvalOperation.input.immutableTree, oldComposedTree = author.approvalAttempt.composedInput?.tree
@@ -3144,7 +3148,7 @@ function identicalCrossFreezeP0Author(
     const earlierPaths = previousProof?.version === 'code-behavior-identical-author-v1' ? previousProof.inputs.omittedSourcePaths : undefined
     const sourcePaths = omittedSources(sourceScope ?? null, [partitionId],
       unchangedSourceProof(author.approvalOperation.input, operation.input, earlierPaths), plan)
-    projection = p0ApprovalTestProjection(author, author.reviewInput, operation.input, partition, 'equivalence', sourcePaths)
+    projection = p0ApprovalTestProjection(author, author.reviewInput, operation.input, partition, 'equivalence', sourcePaths, pathEvidence)
     if (!projection
       || behaviorApprovalTreeDigest(author.reviewComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)
       || behaviorApprovalTreeDigest(oldComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)) return null
@@ -3157,6 +3161,7 @@ function identicalCrossFreezeP0Author(
       ...(inputs.omittedTestPaths ? { omittedTestPaths: inputs.omittedTestPaths } : {}),
       ...(inputs.omittedSourcePaths ? { omittedSourcePaths: inputs.omittedSourcePaths } : {}),
       ...(inputs.sourceScopeRef ? { sourceScopeRef: inputs.sourceScopeRef } : {}),
+      ...(inputs.testPathEvidence ? { testPathEvidence: inputs.testPathEvidence } : {}),
     })) return null
   }
   const request = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString('utf8')) as ElaborationSessionRequest
@@ -3220,7 +3225,7 @@ function authenticateCrossFreezeP0Author(
   if (marker.version === 'code-behavior-identical-author-v1') {
     const scope = marker.inputs.sourceScopeRef ? readSourceScope(store, operation, locked.selected, marker.inputs.sourceScopeRef) : null
     if (marker.inputs.sourceScopeRef && !scope) return false
-    const accepted = identicalCrossFreezeP0Author(store, operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs, undefined, scope)
+    const accepted = identicalCrossFreezeP0Author(store, operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs, testPathEvidenceVersion(marker.inputs), undefined, scope)
     if (!accepted || canonical(accepted.proof) !== canonical(marker) || behaviorApprovalCandidateDigest(local) !== accepted.approvalComparison!.candidate) return false
     const reviewer = local.traces[1]
     return local.inheritedReview ? canonical(reviewer) === canonical(author.reviewTrace)
@@ -3386,6 +3391,7 @@ function historicalP1ReviewDigest(
 function identicalCrossFreezeP1Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, plan: SyncPartitionPlan, result: Pick<SavedElaboration, 'inputDigest' | 'partitionBinding'>,
   author: HistoricalElaborationAuthor, bindingRef: BlobRef, authorRequest: ElaborationApprovalRequest, sourceScope?: ScopedSources | null,
+  pathEvidence: TestPathEvidenceVersion = REPOSITORY_TEST_PATH_EVIDENCE,
 ): IdenticalP1Author | null {
   const old = author.result, oldBinding = old.partitionBinding!, binding = result.partitionBinding
   const sourceTree = operation.input.immutableTree, composedTree = attempt.composedInput?.tree
@@ -3406,7 +3412,7 @@ function identicalCrossFreezeP1Author(
   const previousPaths = [...(previousProof?.omittedTestPaths ?? []), ...(previousProof?.omittedSourcePaths ?? [])]
   const sourcePaths = omittedSources(sourceScope ?? null, [binding.partitionId], sourceScope ? previousProof?.omittedSourcePaths : undefined, plan)
   const projection = treeChanged ? operation.origin === 'initial' && author.old.origin === 'initial'
-    ? approvalTestProjection(author.old.input, operation.input, previousLocal, local, { candidate: round.candidate, review: round.review }, [], 'equivalence', sourcePaths) : undefined
+    ? approvalTestProjection(author.old.input, operation.input, previousLocal, local, { candidate: round.candidate, review: round.review }, [], 'equivalence', sourcePaths, pathEvidence) : undefined
     : previousPaths.length ? { commonDir: operation.input.source.commonDir, paths: new Set(previousPaths) } : undefined
   if (treeChanged && (!projection || behaviorApprovalTreeDigest(composedTree, projection) !== behaviorApprovalTreeDigest(previousComposed, projection))) return null
   const partition = (source: SyncPartitionPlan, owner: SyncPartition) => ({
@@ -3459,7 +3465,7 @@ function readIdenticalCrossFreezeP1Author(
   const locked = marker.sourceScopeRef && findLockedCrossFreezeSource(store, operation, marker.bindingRef, 'approved-expansion')
   const scope = locked ? readSourceScope(store, operation, locked.selected, marker.sourceScopeRef) : null
   if (marker.sourceScopeRef && !scope) return null
-  const original = identicalCrossFreezeP1Author(store, operation, attempt, plan, result, author, marker.bindingRef, request, scope)
+  const original = identicalCrossFreezeP1Author(store, operation, attempt, plan, result, author, marker.bindingRef, request, scope, testPathEvidenceVersion(marker))
   return original && canonical(original.proof) === canonical(marker) ? original : null
 }
 
@@ -3470,12 +3476,12 @@ function crossFreezeP1ImpactInput(
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
   // 正式副本仍属于紧邻冻结，Native 作者证据随实际生产者。
   const priorAttempt = author.approvalCopy ?? (author.generation.owner.id === author.old.id ? author.generation.attempt : author.attempt)
-  const protocol = stage<{ scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'elaboration-draft-protocol')
+  const protocol = stage<ScopedCrossFreezeImpactProtocol>(store, operation, attempt, 'elaboration-draft-protocol')
   const previous = author.plan.partitions.find(owner => owner.id === partition.id)
   const round = author.result.rounds.at(-1)
   const sourcePaths = omittedSources(scope ?? null, [partition.id])
   const projection = protocol?.scopedCrossFreezeImpact === true && operation.origin === 'initial' && author.old.origin === 'initial' && previous
-    ? approvalTestProjection(author.old.input, operation.input, previous, partition, { candidate: round?.candidate, review: round?.review }, [], 'impact', sourcePaths) : undefined
+    ? approvalTestProjection(author.old.input, operation.input, previous, partition, { candidate: round?.candidate, review: round?.review }, [], 'impact', sourcePaths, testPathEvidenceVersion(protocol)) : undefined
   return {
     operation, attemptId: attempt.id, source, owner: partition.id, stage: 'p1', seed, timeoutMs, readPaths: partition.readPaths,
     ...codeProjectionFields(projection, sourcePaths, scope ?? null),
@@ -6026,7 +6032,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const loadEquivalentAuthor = async (): Promise<CodeBehaviorCrossFreezeAuthor | null | undefined> => {
           if (!identicalInputs || existing && existing.version !== 'code-behavior-identical-author-v1') return
           const compare = (scope?: ScopedSources | null) => withReadonlySnapshotQuery(() => identicalCrossFreezeP0Author(store, operation, current, author,
-            partition.id, selected.bindingRef, identicalInputs, equivalenceTask, scope))
+            partition.id, selected.bindingRef, identicalInputs, testPathEvidenceVersion(existing?.inputs), equivalenceTask, scope))
           const identical = compare()
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
           scope = existing?.inputs.sourceScopeRef ? readSourceScope(store, operation, selected, existing.inputs.sourceScopeRef)
@@ -6734,10 +6740,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const originalSelection = binding.baselineSelectionRef ? JSON.parse(readEvidence(operation.input.source.commonDir, binding.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection : undefined
             previousDecisionReadPaths = unique([...originalPlan.readPaths, ...originalSelection?.bindings.flatMap(binding => binding.resource.kind === 'path' ? [binding.resource.path] : []) ?? []])
           }
-          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true; scopedCrossFreezeImpact?: true; sourceScopeReview?: true }>(store, operation, attempt, 'behavior-draft-protocol')
+          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true } & ScopedCrossFreezeImpactProtocol>(store, operation, attempt, 'behavior-draft-protocol')
           if (behaviorProtocol && Object.hasOwn(behaviorProtocol, 'contextTransport') && !isCodeBehaviorContextTransport(behaviorProtocol.contextTransport)) fail('behavior_context_transport_unsupported', '持久P0 contextTransport字段存在但不受支持；仅字段缺席允许legacy运输')
           if (!behaviorProtocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_'))) {
-            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true, sourceScopeReview: true }
+            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true, sourceScopeReview: true, testPathEvidence: REPOSITORY_TEST_PATH_EVIDENCE }
             saveStage(store, fence, 'behavior-draft-protocol', behaviorProtocol)
           }
           p0StatusOnly = behaviorProtocol?.contextTransport !== undefined && behaviorProtocol.contextTransport !== 'git-json-v1'
@@ -6938,7 +6944,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (!elaboration) {
         store.renewLease(fence, leaseMs); await yieldToControl(); store.renewLease(fence, leaseMs)
         if (operation.phase === 'analyzing') store.startElaboration(fence)
-        let protocol = stage<{ version: 'elaboration-draft-v1'; scopedCrossFreezeImpact?: true; sourceScopeReview?: true } & SealRepairProtocol & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'crossFreezeDraftRepair' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
+        let protocol = stage<{ version: 'elaboration-draft-v1' } & ScopedCrossFreezeImpactProtocol & SealRepairProtocol & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'crossFreezeDraftRepair' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
         if (!protocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('elaboration_'))) {
           const approved = reviewContinuation?.elaboration
           const propagateAuthoredParentScope = approved
@@ -6952,7 +6958,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             nativeContext = stage<Pick<ElaborationInput, 'nativeContext'>>(store, owner, prior, 'elaboration-draft-protocol')?.nativeContext
             break
           }
-          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealRepairProtocol: 'v1', citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, crossFreezeDraftRepair: 'dangling-reference-v1', parentInterfaceReview: 'scope-v2', scopedCrossFreezeImpact: true, sourceScopeReview: true, ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
+          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealRepairProtocol: 'v1', citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, crossFreezeDraftRepair: 'dangling-reference-v1', parentInterfaceReview: 'scope-v2', scopedCrossFreezeImpact: true, sourceScopeReview: true, testPathEvidence: REPOSITORY_TEST_PATH_EVIDENCE, ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
           saveStage(store, fence, 'elaboration-draft-protocol', protocol)
         }
         if (protocol && Object.hasOwn(protocol, 'generationGuidance') && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V1 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V2 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V3 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V4 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE) fail('elaboration_generation_guidance_unsupported', '持久P1生成提示版本不受支持；仅字段缺席允许原提示')

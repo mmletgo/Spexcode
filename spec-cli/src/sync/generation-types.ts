@@ -1,3 +1,4 @@
+import type { TestPathEvidenceBinding } from './cross-freeze-approval.js'
 import type { CodeBehaviorEvidence, ContractNodeChange, GenerationDirection } from './writeback-types.js'
 import type { Acceptance, Contract, ContractFinding } from '@spexcode/spec-core/contracts'
 import type { ElaborationFact, ElaborationRunner, ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace } from './elaboration-types.js'
@@ -128,7 +129,7 @@ export type GenerationResult = {
   failure: { code: string; message: string; sessionId?: string; threadId?: string; turnId?: string; requestKey?: string; inputDigest?: string } | null
 }
 
-export type CandidateReviewInheritance = {
+export type CandidateReviewInheritance = TestPathEvidenceBinding & {
   version: 'candidate-review-inheritance-v1'; bindingRef: import('./operation-types.js').BlobRef
   fromOperationId: string; fromAttemptId: string; resultRef: import('./operation-types.js').BlobRef
   projectionDigest: string
@@ -138,7 +139,7 @@ export type CandidateReviewInheritance = {
   omittedUnrelatedSpecPaths?: readonly string[]
 }
 
-export type GenerationBuilderInheritance = {
+export type GenerationBuilderInheritance = TestPathEvidenceBinding & {
   version: 'generation-builder-inheritance-v1' | 'generation-builder-formal-retry-v1'
   bindingRef: BlobRef
   fromOperationId: string

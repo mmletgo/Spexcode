@@ -1,3 +1,4 @@
+import type { TestPathEvidenceBinding } from './cross-freeze-approval.js'
 import { Ajv } from 'ajv'
 import { isDeepStrictEqual } from 'node:util'
 import { crossFreezeGitPatch } from './cross-freeze-provenance.js'
@@ -22,7 +23,7 @@ export type CrossFreezeImpactPrior = {
   reviewer?: NativeSessionRef
 }
 
-type ImpactReviewInput = Pick<ElaborationSessionRequest, 'timeoutMs' | 'signal'> & {
+type ImpactReviewInput = Pick<ElaborationSessionRequest, 'timeoutMs' | 'signal'> & TestPathEvidenceBinding & {
   operation: Pick<SyncOperation, 'id' | 'input' | 'policyDigest' | 'model'>
   attemptId: string
   source: CrossFreezeSource
@@ -36,7 +37,7 @@ type ImpactReviewInput = Pick<ElaborationSessionRequest, 'timeoutMs' | 'signal'>
   sourceScopeRef?: BlobRef
 }
 
-type ReviewBinding = {
+type ReviewBinding = TestPathEvidenceBinding & {
   version: typeof version
   current: { operationId: string; attemptId: string; inputId: string; policyDigest: string }
   prior: CrossFreezeImpactPrior & { operationId: string; inputId: string }
@@ -105,7 +106,7 @@ function assertCurrentSeed(commonDir: string, seed: StageWorktree, headCommit: s
 }
 
 function impactFiles(input: ImpactReviewInput) {
-  const { operation, attemptId, source, prior, owner, stage, seed, omittedTestPaths, omittedSourcePaths, sourceScopeRef } = input
+  const { operation, attemptId, source, prior, owner, stage, seed, omittedTestPaths, omittedSourcePaths, sourceScopeRef, testPathEvidence } = input
   const { commonDir } = operation.input.source
   const { operation: oldOperation, provenance } = source, { digest, patch, ...delta } = provenance
   if (!source.legacyImpactEligible || oldOperation.id === operation.id || oldOperation.policyDigest !== operation.policyDigest
@@ -129,6 +130,7 @@ function impactFiles(input: ImpactReviewInput) {
     owner, stage, provenanceDigest: digest, seed, readPaths: [...new Set(input.readPaths ?? [])].sort(),
     ...(omittedTestPaths?.length ? { omittedTestPaths: [...omittedTestPaths].sort() } : {}),
     ...(omittedSourcePaths?.length ? { omittedSourcePaths: [...omittedSourcePaths].sort(), sourceScopeRef } : {}),
+    ...(testPathEvidence ? { testPathEvidence } : {}),
   }
   const folder = `.spex-sync-drafts/cross-freeze-impact-${hash(binding)}`
   const seedEntries = readTree(commonDir, seed.tree)
