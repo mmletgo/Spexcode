@@ -56,6 +56,7 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, sameCommitPolicy: true, scopedOracle: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, newReviewRule: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, authorFeedbackRetry: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, authorFeedbackRetry: true, historicalGitDraftRetry: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'impact' },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'equivalent', unchangedTree: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'mixed', unchangedTree: true },
@@ -69,6 +70,7 @@ for (const scenario of scenarios) test(
     : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
     : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
     : 'newReviewRule' in scenario ? '三次冻结沿用原作者与中间更新规则后完成的独审'
+    : 'historicalGitDraftRetry' in scenario ? '正式同冻结重试承接用原 Git 稿生成的真实旧批准'
     : 'authorFeedbackRetry' in scenario ? '正式同冻结重试重新核验旧通用拒绝与真实作者返修历史'
     : 'retainedAuthor' in scenario ? `第三次冻结复核承接的原作者 (${scenario.retainedAuthor})`
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
@@ -87,7 +89,9 @@ for (const scenario of scenarios) test(
   const scopedOracle = 'scopedOracle' in scenario
   const newReviewRule = 'newReviewRule' in scenario
   const authorFeedbackRetry = 'authorFeedbackRetry' in scenario
+  const historicalGitDraftRetry = 'historicalGitDraftRetry' in scenario
   const legacyRejectionBoundary = 'fixture stopped after the legacy P0 rejection'
+  const historicalDraftBoundary = 'fixture stopped after the authenticated original Git draft'
   const mixedDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor === 'mixed'
   const scopedTestDelta = scopeAfterFormalRetry || 'retainedAuthor' in scenario && scenario.retainedAuthor !== 'impact'
   const canonicalCheckout = mainBranch === checkout
@@ -249,8 +253,9 @@ for (const scenario of scenarios) test(
           const domain = imports ? 'IMPORT' : 'EXPORT'
           const rule = 'RULE-' + domain + '-05'
           const earlier = calls.filter(call => call.freeze === old.id && call.owner === owner && call.purpose === request.purpose).length
-          const history = authorFeedbackRetry && active.id === old.id && !imports
+          const history = authorFeedbackRetry && !historicalGitDraftRetry && active.id === old.id && !imports
           const fallback = authorFeedbackRetry && active.id !== old.id && !active.retryOf && !imports
+          const resumedDraft = historicalGitDraftRetry && old.id !== draftOrigin.id && active.id === old.id && !imports && !pendingAnalysis
           const needsRepair = history && pendingAnalysis && earlier === 0
           const draft = pendingAnalysis ? {
             inputDigest: request.inputDigest, analysisDigest: pendingAnalysis.analysisDigest, verdict: needsRepair ? 'repair' : 'accept',
@@ -260,7 +265,8 @@ for (const scenario of scenarios) test(
             changes: paths.map(path => ({ kind: 'refactor', paths: [path], affectedIds: [rule], ruleIds: [rule],
               originalIntent: '保留原业务', previousBehavior: '原业务行为', sourceBehavior: '现有重构不变更原业务语义',
               deliveryBehavior: '保留原交付行为', evidence: path,
-              counterexample: history && earlier === 1 ? 'ImportError' : fallback ? '本冻结尚未独审的返修草稿' : '保留原任务权限和既有状态事件' })),
+              counterexample: history && earlier === 1 ? 'ImportError' : fallback ? '本冻结尚未独审的返修草稿'
+                : resumedDraft ? '保留导出函数原有权限及状态事件' : '保留原任务权限和既有状态事件' })),
             facts: [], acceptanceChanges: [], newNodes: [], resolutions: [],
           }
           if (history && !pendingAnalysis && earlier === 2) {
@@ -271,6 +277,10 @@ for (const scenario of scenarios) test(
           if (active.id === old.id) oldOwners[domain] = owner
           const draftPath = /草稿文件=([^\s；]+)/.exec(request.prompt)?.[1]
           assert.ok(draftPath)
+          if (resumedDraft) {
+            assert.match(request.prompt, /认证的原Git分析草稿已按原字节复制到当前seed/)
+            assert.equal(readFileSync(join(workspace, draftPath), 'utf8'), historicalDraftBytes)
+          }
           mkdirSync(dirname(join(workspace, draftPath)), { recursive: true })
           writeFileSync(join(workspace, draftPath), JSON.stringify(draft, null, 2) + '\n', 'utf8')
           git(workspace, 'add', draftPath)
@@ -292,7 +302,8 @@ for (const scenario of scenarios) test(
       },
     } },
   }
-  const old = active, oldOwners: Partial<Record<'EXPORT' | 'IMPORT', string>> = {}
+  const draftOrigin = active, oldOwners: Partial<Record<'EXPORT' | 'IMPORT', string>> = {}
+  let old = active, historicalDraftBytes: string | undefined
   let interruptAfterImpact: string | undefined
   let interruptBeforeImpact: string | undefined
   let interruptAfterWhole = false
@@ -311,10 +322,11 @@ for (const scenario of scenarios) test(
       }
       if (authorFeedbackRetry && active.id !== old.id && !active.retryOf && wrapper.stage === 'behavior-draft-protocol') {
         const { authorRuleEvidence: _authorRuleEvidence, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
-        const replacement = writeEvidence(commonDir, legacyProtocol)
-        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(legacyProtocol, replacement) })
+        const protocol = historicalGitDraftRetry ? { ...legacyProtocol, authorRuleEvidence: 'draft-history-v1' } : legacyProtocol
+        const replacement = writeEvidence(commonDir, protocol)
+        checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(protocol, replacement) })
         restartForReviewProtocol = true
-        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with writer101 P0 rules')
+        throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture restarts with legacy P0 author rules')
       }
       if (scopeAfterFormalRetry && active.id !== old.id && !active.retryOf && wrapper.stage === 'behavior-draft-protocol') {
         const { sourceScopeReview, scopedCrossFreezeImpact, testPathEvidence, authorRuleEvidence: _authorRuleEvidence, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
@@ -337,6 +349,14 @@ for (const scenario of scenarios) test(
       const stage = wrapper.stage
       if (stage && stage === interruptBeforeImpact) throw new SyncStoreError('SYNC_FENCE_EXPIRED', 'fixture stops after native settlement and before local publication')
       const saved = checkpoint(fence, ref)
+      if (historicalGitDraftRetry && active.id === draftOrigin.id && stage === 'partition:' + oldOwners.EXPORT + ':analysis:continuation') {
+        const continuation = read<CodeBehaviorContinuation>(wrapper.resultRef)
+        const draft = continuation.drafts.code_behavior_analyze
+        if (draft && !continuation.readyAnalysis) {
+          historicalDraftBytes = readStageDraft(commonDir, draft, draft)
+          throw new StructuredSessionError('unsupported', historicalDraftBoundary)
+        }
+      }
       if (authorFeedbackRetry && active.id !== old.id && !active.retryOf && stage === 'partition:' + oldOwners.EXPORT + ':analysis:continuation') {
         const fallback = read<CodeBehaviorContinuation>(wrapper.resultRef)
         if (fallback.drafts.code_behavior_analyze && !fallback.readyAnalysis) throw new StructuredSessionError('unsupported', legacyRejectionBoundary)
@@ -367,6 +387,15 @@ for (const scenario of scenarios) test(
       return runUntilP0()
     }
     return result
+  }
+  if (historicalGitDraftRetry) {
+    const seeded = await runUntilP0()
+    assert.equal(seeded.failure?.message, historicalDraftBoundary, JSON.stringify(seeded.failure))
+    assert.ok(historicalDraftBytes)
+    assert.deepEqual(store.listRecoverableResources(), [])
+    reopen()
+    active = await admit(oldInput, 'old-formal-draft-retry', draftOrigin.id)
+    old = active
   }
   const first = await runUntilP0()
   assert.equal(first.failure?.message, boundary, JSON.stringify(first.failure))
@@ -438,7 +467,8 @@ for (const scenario of scenarios) test(
   let second = await runUntilP0()
   const originalCurrent = active
   if (authorFeedbackRetry) {
-    assert.deepEqual(calls.filter(call => call.freeze === old.id && call.owner === unaffected).map(call => call.purpose), [
+    assert.deepEqual(calls.filter(call => call.freeze === old.id && call.owner === unaffected).map(call => call.purpose), historicalGitDraftRetry
+      ? ['code_behavior_analyze', 'code_behavior_review'] : [
       'code_behavior_analyze', 'code_behavior_review', 'code_behavior_analyze', 'code_behavior_analyze', 'code_behavior_review',
     ])
     assert.equal(second.failure?.message, legacyRejectionBoundary, JSON.stringify(second.failure))

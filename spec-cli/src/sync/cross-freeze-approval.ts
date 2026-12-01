@@ -176,12 +176,19 @@ export function behaviorApprovalReviewTree(prompt: string): string | undefined {
   return behaviorReviewPreflightTree.exec(prompt)?.[1]
 }
 
-export const P0_AUTHOR_RULE_EVIDENCE = 'draft-history-v1'
-export type P0AuthorRuleEvidenceBinding = { authorRuleEvidence?: typeof P0_AUTHOR_RULE_EVIDENCE }
+export const P0_AUTHOR_RULE_EVIDENCE = 'draft-history-v2'
+const p0AuthorRuleEvidenceVersions = ['draft-history-v1', P0_AUTHOR_RULE_EVIDENCE] as const
+type P0AuthorRuleEvidence = typeof p0AuthorRuleEvidenceVersions[number]
+export type P0AuthorRuleEvidenceBinding = { authorRuleEvidence?: P0AuthorRuleEvidence }
+
+export function isP0AuthorRuleEvidence(value: unknown): value is P0AuthorRuleEvidence {
+  return p0AuthorRuleEvidenceVersions.some(version => version === value)
+}
 
 export const p0DraftHistory = {
   create: '首次实际创建该文件。',
   continue: '已有原草稿已复制到当前seed，在原文件继续修改，不从零重答。',
+  gitDraft: '认证的原Git分析草稿已按原字节复制到当前seed；沿该原文件核实分类并续修，旧批准不继承。',
   contract: '本段只把上文直接返回业务JSON的交付方式改为草稿文件；',
   diagnostics: '原草稿的证据预检问题，按位置在原稿集中修正：',
   feedbackPrefix: '用 git show ',
@@ -205,7 +212,7 @@ function isAuthorDiagnosticLine(line: string | undefined): boolean {
 
 export function behaviorApprovalAuthorRulesDigest(prompt: string, inputDigest: string, version?: P0AuthorRuleEvidenceBinding['authorRuleEvidence']): string | undefined {
   if (version === undefined) return behaviorApprovalRulesDigest(prompt, inputDigest)
-  if (version !== P0_AUTHOR_RULE_EVIDENCE) return undefined
+  if (!isP0AuthorRuleEvidence(version)) return undefined
   const draft = prompt.indexOf('\n草稿文件=', prompt.indexOf('\n任务:\n'))
   const lines = prompt.slice(draft + 1).split('\n')
   const declared = /^草稿文件=(\.spex-sync-drafts\/[a-f0-9]{64})\.json；/.exec(lines[0])
@@ -214,17 +221,18 @@ export function behaviorApprovalAuthorRulesDigest(prompt: string, inputDigest: s
     return behaviorApprovalRulesDigest(prompt, inputDigest)
 
   const draftPrefix = declared[0]
-  const continued = draftPrefix + p0DraftHistory.continue
   const created = draftPrefix + p0DraftHistory.create
-  if (!lines[0].startsWith(continued + p0DraftHistory.contract) && !lines[0].startsWith(created + p0DraftHistory.contract))
-    return behaviorApprovalRulesDigest(prompt, inputDigest)
+  const transports = [p0DraftHistory.create, p0DraftHistory.continue]
+  const knownTransports = version === 'draft-history-v2' ? [...transports, p0DraftHistory.gitDraft] : transports
+  const transport = knownTransports.find(text => lines[0].startsWith(draftPrefix + text + p0DraftHistory.contract))
+  if (transport === undefined) return behaviorApprovalRulesDigest(prompt, inputDigest)
   let end = 4
   if (isAuthorDiagnosticLine(lines[end])) end++
   const feedback = lines[end]
   if (feedback?.startsWith(p0DraftHistory.feedbackPrefix) && feedback.endsWith(p0DraftHistory.feedbackSuffix)
     && authorFeedbackObject.test(feedback.slice(p0DraftHistory.feedbackPrefix.length, -p0DraftHistory.feedbackSuffix.length))) end++
   if (!lines[end]?.startsWith('初始化时即使基线与 HEAD 的 Git 内容相同，')) return behaviorApprovalRulesDigest(prompt, inputDigest)
-  if (lines[0].startsWith(continued)) lines[0] = created + lines[0].slice(continued.length)
+  lines[0] = created + lines[0].slice(draftPrefix.length + transport.length)
   lines.splice(4, end - 4)
   return behaviorApprovalRulesDigest(prompt.slice(0, draft + 1) + lines.join('\n'), inputDigest)
 }

@@ -63,10 +63,19 @@ test('P0 作者规则只投影生成器已知的返修历史，独审和旧版�
   ].join('\n')
   const initial = prompt(p0DraftHistory.create)
   const repaired = prompt(p0DraftHistory.continue, [diagnostic, feedback])
+  const gitDraft = '认证的原Git分析草稿已按原字节复制到当前seed；沿该原文件核实分类并续修，旧批准不继承。'
+  const restored = prompt(gitDraft, [diagnostic, feedback])
   const author = (value: string) => behaviorApprovalAuthorRulesDigest(value, 'input', P0_AUTHOR_RULE_EVIDENCE)
   assert.ok(author(initial))
   for (const value of [prompt(p0DraftHistory.continue), prompt(p0DraftHistory.create, [feedback]),
     prompt(p0DraftHistory.continue, [diagnostic]), repaired]) assert.equal(author(value), author(initial))
+  assert.equal(author(restored), author(initial), '真实原 Git 草稿的固定运输句不属于永久作者规则')
+  const v1 = (value: string) => behaviorApprovalAuthorRulesDigest(value, 'input', 'draft-history-v1')
+  assert.equal(v1(initial), v1(repaired))
+  assert.equal(v1(initial), author(initial))
+  assert.equal(v1(restored), behaviorApprovalRulesDigest(restored, 'input'))
+  assert.notEqual(v1(restored), v1(initial))
+  assert.equal(behaviorApprovalAuthorRulesDigest(restored, 'input', 'draft-history-v999' as never), undefined)
   assert.notEqual(behaviorApprovalAuthorRulesDigest(initial, 'input'), behaviorApprovalAuthorRulesDigest(repaired, 'input'))
   assert.notEqual(behaviorApprovalRulesDigest(initial, 'input', 'analysis'), behaviorApprovalRulesDigest(repaired, 'input', 'analysis'))
   for (const changed of [
@@ -84,6 +93,13 @@ test('P0 作者规则只投影生成器已知的返修历史，独审和旧版�
     prompt(p0DraftHistory.continue, [diagnostic, diagnostic]),
     prompt(p0DraftHistory.create) + '\n' + feedback,
     prompt('使用未认证的材料。', [diagnostic, feedback]),
+    prompt(gitDraft.replace('认证的', ''), [diagnostic, feedback]),
+    prompt(gitDraft + '可改业务文件。', [diagnostic, feedback]),
+    prompt('已认证停止的旧工作树中明确未批准的物理草稿已按原字节复制到当前seed；它未提交，不是历史Git稿、Native final或批准；仅续修此文件，正常提交后重新独审。', [diagnostic, feedback]),
+    prompt('认证的旧只读Native成功结构化输出已序列化为本轮临时材料；它不是历史Git草稿或新批准，在该文件核实分类并续修。', [diagnostic, feedback]),
+    prompt('旧Native原输出材料已按认证CAS原字节复制为本轮临时输入，不是既有Git草稿；在该原文件继续修复。', [diagnostic, feedback]),
+    initial + '\n' + gitDraft,
+    restored.replace('原覆盖预检命令', '改变预检命令'),
   ]) assert.notEqual(author(changed), author(initial), changed)
 })
 
