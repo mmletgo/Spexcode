@@ -16,6 +16,8 @@ code:
 
 协调器可透过 Native 执行接缝提供运行时与 Manager 解析器。正式应用在同一接缝要求新派发具有 Manager 路线。Native 桥负责原调用预留和证据绑定，既有派发继续核原请求，测试接缝可提供受控运行时。
 
+新可信计划记录分区工作集策略。旧计划可携带 `maxParallel`，仅供无 Manager 的历史和测试运行；正式原生协调按 [[llm-manager-host]] 的组租约上限调度。
+
 原生只读候选换模型的接入参数携显式 `inheritRetryBudget`。计划仍由原冻结政策、输入和 scope 构成，调用上限及截止时间沿原预算族核算。
 
 可选 historicalCoverage 仅承载 [[sync-historical-coverage]] 的版本、inputId、摘要和精确 pair/receipt/verificationRef/contractIds 描述，沿整个 plan 参与 policyDigest。它不增加新表、运行范围或显式未执行覆盖许可，旧字段缺席保持严格语义。

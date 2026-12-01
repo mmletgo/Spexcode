@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { approvalTestProjection, behaviorApprovalRulesDigest, candidateReviewApprovalDigest, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
-import { sourceImpactOwners } from './cross-freeze-source-scope.js'
+import { sourceScopeFromGit } from './cross-freeze-source-scope.js'
+import { deriveCrossFreezeProvenance } from './cross-freeze-provenance.js'
 import { captureInputSnapshot } from './snapshot.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
 import type { CandidateRef } from './operation-types.js'
@@ -48,7 +49,7 @@ test('P0 批准的规则摘要包括 Git 草稿和审查预检指令', () => {
   assert.notEqual(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify caller and test assertions'), 'input-new', 'analysis-new'), original)
 })
 
-test('源码影响同时覆盖旧调用链、新调用链和原审查未列出的直接归属', () => {
+test('冻结 Git 的源码删除沿新旧依赖传播，已知无关分区不重新派发', async t => {
   const module = 'src/shared/handler.js'
   const owner = (id: string, sourcePaths: string[] = []): SyncPartition => ({ id, intentNodeId: 'example', targets: [],
     readPaths: [], writePaths: [], sourcePaths, changedPaths: [], contextNodeIds: [], contractIds: [], flowIds: [],
@@ -60,8 +61,42 @@ test('源码影响同时覆盖旧调用链、新调用链和原审查未列出�
   const dependency = (from: string, to: string) => ({ from, to, paths: [], contractIds: [] })
   const old = plan(dependency('former', 'handler'))
   const current = plan(dependency('transitive', 'current'), dependency('current', 'handler'))
-  assert.deepEqual([...sourceImpactOwners(module, [], [old, current])].sort(), ['current', 'former', 'handler', 'transitive'])
-  assert.deepEqual([...sourceImpactOwners('src/isolated.js', [], [old, current])], [])
+  const root = mkdtempSync(join(tmpdir(), 'scope-frozen-dependencies-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', '-C', root, ...args])
+  const write = (path: string, content: string) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), content)
+  }
+  const freeze = async (message: string) => {
+    git('add', '-A')
+    git('commit', '-qm', message)
+    return captureInputSnapshot(root, { committed: true })
+  }
+  git('init', '-q', '-b', 'main')
+  write('.spec/spexcode.json', JSON.stringify({ mainBranch: 'main', sync: { version: 'sync-settings-v1',
+    sourcePaths: ['src'], testPaths: ['tests'], readPaths: [], mandatoryTests: [], verifications: [{
+      definition: { id: 'VERIFY-SCOPE-01', command: ['node', '--test', 'tests/fixed.test.js'], cwd: '.', timeoutMs: 10_000 },
+      environment: { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
+        memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 },
+    }],
+    facts: [], budget: { mode: 'unlimited' },
+  } }))
+  write(module, 'export const handler = 1')
+  const before = await freeze('before')
+  rmSync(join(root, module))
+  write('src/unowned.js', 'export const unknown = 1')
+  write('tests/fixed.test.js', 'export {}')
+  const after = await freeze('after')
+  const provenance = deriveCrossFreezeProvenance(before, after)
+  assert.ok(provenance)
+  const scope = sourceScopeFromGit({ operation: { input: after }, provenance, previous: old, current })
+  assert.deepEqual([...scope.keys()], [module, 'src/unowned.js'])
+  assert.equal(scope.get(module)!.unknown, false)
+  assert.deepEqual([...scope.get(module)!.affected].sort(), ['current', 'former', 'handler', 'transitive'])
+  assert.equal(scope.get('src/unowned.js')!.unknown, true)
+  assert.ok(scope.get('src/unowned.js')!.affected.has('unrelated'))
 })
 
 test('承接精确区分真实 Git 树中另一个目录的同名测试', async t => {
