@@ -1,4 +1,4 @@
-import type { TestPathEvidenceBinding } from './cross-freeze-approval.js'
+import type { P0AuthorRuleEvidenceBinding, TestPathEvidenceBinding } from './cross-freeze-approval.js'
 import type { ElaborationFact, ElaborationTrace } from './elaboration-types.js'
 import type { BlobRef } from './operation-types.js'
 
@@ -30,7 +30,7 @@ type CodeBehaviorPriorAuthor = {
   oldOperationId: string; oldAttemptId: string; oldPartitionId: string; oldResultRef: BlobRef
   oldInputId: string; oldInputDigest: string; bindingRef: BlobRef
 }
-export type CodeBehaviorApprovalInputs = TestPathEvidenceBinding & {
+export type CodeBehaviorApprovalInputs = P0AuthorRuleEvidenceBinding & TestPathEvidenceBinding & {
   sourceTree: string; composedTree: string; taskDigest: string; analysisSchemaDigest: string
   omittedTestPaths?: readonly string[]
   sourceScopeRef?: BlobRef

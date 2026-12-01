@@ -18,7 +18,7 @@ import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCros
 import { sourceImpactOwners, sourceScopeChanges, sourceScopeRequest, verifySourceScope, type SourceScope, type SourceScopeInput } from './cross-freeze-source-scope.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
-import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths, type TestPathEvidenceBinding, type TestPathEvidenceVersion, type TestProjection } from './cross-freeze-approval.js'
+import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalAuthorRulesDigest, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, P0_AUTHOR_RULE_EVIDENCE, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths, type P0AuthorRuleEvidenceBinding, type TestPathEvidenceBinding, type TestPathEvidenceVersion, type TestProjection } from './cross-freeze-approval.js'
 import { adoptedDeliveryPaths, baselineResourceKey, baselineSelectionDigest, extendsWithUninitializedResources, isUtf8Text, readCompositionEvidence, selectedRetiredIds, verifyBaselineSelection } from './composition.js'
 import { readHistoryRequest, readReceiptHistoryRestorations } from './history-input.js'
 import { p0ReviewDiagnosticMatches, p0ReviewDiagnosticRef, readP0ReviewDiagnostic, type P0ReviewChallengeRequest } from './behavior-review-challenge.js'
@@ -3172,7 +3172,7 @@ function identicalCrossFreezeP0Author(
     || reviewTree && behaviorApprovalTreeDigest(reviewTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection))) return null
   if (!projection && behaviorApprovalTaskDigest(authorContext.task) !== inputs.taskDigest || behaviorApprovalTaskDigest(reviewContext.task, projection) !== inputs.taskDigest
     || reviewContext.operatorReviewDiagnostic || !reviewContext.pendingAnalysis) return null
-  const authorRules = behaviorApprovalRulesDigest(originalAuthor.prompt, originalAuthor.inputDigest)
+  const authorRules = behaviorApprovalAuthorRulesDigest(originalAuthor.prompt, originalAuthor.inputDigest, inputs.authorRuleEvidence)
   const reviewRules = behaviorApprovalRulesDigest(originalReview.prompt, originalReview.inputDigest, reviewContext.pendingAnalysis.analysisDigest, reviewTree)
   if (!authorRules || !reviewRules) return null
   const proof: CodeBehaviorIdenticalAuthorProof = { version: 'code-behavior-identical-author-v1', oldOperationId: author.approvalOperation.id,
@@ -5509,6 +5509,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       const p0ReviewChallenges = readP0ReviewChallenges(store, operation)
       const challengeForKey = (key: string) => key === 'analysis' ? undefined : p0ReviewChallenges.get(key.slice('partition:'.length, -':analysis'.length))?.challenge
       let p0StatusOnly = false
+      let p0AuthorRuleEvidence: P0AuthorRuleEvidenceBinding['authorRuleEvidence']
       let behaviorDraftSources: ReturnType<typeof retryDraftSources> | undefined
       const readBehaviorDraftSources = () => behaviorDraftSources ??= retryDraftSources(store, operation, attempt!.number)
       const storedPartitionFailure = ({ error: _error, ...item }: PartitionAnalysisFailure) => p0StatusOnly ? { ...item, message: CODE_BEHAVIOR_FAILURE_STATUS } : item
@@ -6020,19 +6021,26 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       const loadCrossFreezeBehaviorAuthor: NonNullable<PartitionCheckpoints['loadCrossFreezeBehaviorAuthor']> = async (key, plan, partition, currentInputDigest, binding, existing) => {
         const locked = loadCrossFreezeDispatchSource(key, currentInputDigest, existing?.bindingRef)
         if (!locked) return null
+        const current = store.readAttempt(fence!.attemptId)
+        const rejectionKey = key + ':cross-freeze-structure-rejection'
+        const currentKey = 'sync:' + current.id + ':analysis:partition:' + partition.id + ':code_behavior_'
+        if (!existing && (current.dispatchPlans.some(dispatch => dispatch.key.startsWith(currentKey))
+          || stage(store, operation, current, rejectionKey))) return null
         const { owner: bindingOwner, selected, pendingImpact } = locked
         assertMaterialFence()
         const author = historicalBehaviorAuthor(store, selected.source, partition.id, binding.changedPaths)
         if (!author && pendingImpact) fail('cross_freeze_native_binding', 'P0 影响续审缺少可核验的原 Git 作者')
         if (!author) return null
         const commonDir = operation.input.source.commonDir
-        const current = store.readAttempt(fence!.attemptId), retryKey = `${key}:cross-freeze-impact-retry`
+        const retryKey = `${key}:cross-freeze-impact-retry`
         const { identicalInputs, equivalenceTask } = binding
         let scope: ScopedSources | null = null
         const loadEquivalentAuthor = async (): Promise<CodeBehaviorCrossFreezeAuthor | null | undefined> => {
           if (!identicalInputs || existing && existing.version !== 'code-behavior-identical-author-v1') return
+          const authorRuleEvidence = existing ? existing.inputs.authorRuleEvidence : p0AuthorRuleEvidence
+          const inputs = authorRuleEvidence === undefined ? identicalInputs : { ...identicalInputs, authorRuleEvidence }
           const compare = (scope?: ScopedSources | null) => withReadonlySnapshotQuery(() => identicalCrossFreezeP0Author(store, operation, current, author,
-            partition.id, selected.bindingRef, identicalInputs, testPathEvidenceVersion(existing?.inputs), equivalenceTask, scope))
+            partition.id, selected.bindingRef, inputs, testPathEvidenceVersion(existing?.inputs), equivalenceTask, scope))
           const identical = compare()
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
           scope = existing?.inputs.sourceScopeRef ? readSourceScope(store, operation, selected, existing.inputs.sourceScopeRef)
@@ -6063,7 +6071,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             authenticateCrossFreezeImpactRetry(store, owner, prior, retry, timeoutMs => impactInput(owner, prior, timeoutMs, proof), options.nativeExecution?.runtime?.readRecord)
             retrying = true
           }
-          if (stage(store, owner, prior, `${key}:cross-freeze-structure-rejection`, 'automatic', index)) return null
+          if (stage(store, owner, prior, rejectionKey, 'automatic', index)) return null
           const previous = partitionStage<CodeBehaviorContinuation>(store, owner, prior, `${key}:continuation`, undefined, index)?.result
           if (previous?.inputDigest === currentInputDigest && previous.crossFreezeAuthorReviewRepair) return null
           const impact = readCrossFreezeP0Impact(store, owner, prior, key, currentInputDigest, selected, author, options.nativeExecution?.runtime?.readRecord, index)
@@ -6740,12 +6748,14 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const originalSelection = binding.baselineSelectionRef ? JSON.parse(readEvidence(operation.input.source.commonDir, binding.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection : undefined
             previousDecisionReadPaths = unique([...originalPlan.readPaths, ...originalSelection?.bindings.flatMap(binding => binding.resource.kind === 'path' ? [binding.resource.path] : []) ?? []])
           }
-          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true } & ScopedCrossFreezeImpactProtocol>(store, operation, attempt, 'behavior-draft-protocol')
+          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true } & ScopedCrossFreezeImpactProtocol & P0AuthorRuleEvidenceBinding>(store, operation, attempt, 'behavior-draft-protocol')
           if (behaviorProtocol && Object.hasOwn(behaviorProtocol, 'contextTransport') && !isCodeBehaviorContextTransport(behaviorProtocol.contextTransport)) fail('behavior_context_transport_unsupported', '持久P0 contextTransport字段存在但不受支持；仅字段缺席允许legacy运输')
+          if (behaviorProtocol && Object.hasOwn(behaviorProtocol, 'authorRuleEvidence') && behaviorProtocol.authorRuleEvidence !== P0_AUTHOR_RULE_EVIDENCE) fail('behavior_author_rule_evidence_unsupported', '持久P0作者规则判据版本不受支持')
           if (!behaviorProtocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_'))) {
-            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true, sourceScopeReview: true, testPathEvidence: REPOSITORY_TEST_PATH_EVIDENCE }
+            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true, sourceScopeReview: true, testPathEvidence: REPOSITORY_TEST_PATH_EVIDENCE, authorRuleEvidence: P0_AUTHOR_RULE_EVIDENCE }
             saveStage(store, fence, 'behavior-draft-protocol', behaviorProtocol)
           }
+          p0AuthorRuleEvidence = behaviorProtocol?.authorRuleEvidence
           p0StatusOnly = behaviorProtocol?.contextTransport !== undefined && behaviorProtocol.contextTransport !== 'git-json-v1'
           const repairDiagnostics: NonNullable<import('./code-behavior.js').CodeBehaviorInput['repairDiagnostics']>[number][] = []
           if (!p0StatusOnly) {

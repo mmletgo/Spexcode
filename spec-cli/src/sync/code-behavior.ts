@@ -1,5 +1,5 @@
 import { authorEvidenceInstructions, checkAuthorEvidence } from './code-behavior-author-evidence.js'
-import { behaviorApprovalCandidateDigest, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest } from './cross-freeze-approval.js'
+import { behaviorApprovalAuthorRulesDigest, behaviorApprovalCandidateDigest, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, p0DraftHistory } from './cross-freeze-approval.js'
 import { diagnoseFrozenFactAnchors } from './frozen-anchors.js'
 import { requiredBehaviorReviewPaths, type P0ReviewDiagnostic } from './behavior-review-challenge.js'
 import { captureStageDraft, DRAFT_RECEIPT_INSTRUCTIONS, DRAFT_RECEIPT_SCHEMA, overlayStageTree, readStageDraft, StageDraftCommitMissingError, stageWorktree, STAGE_READING_INSTRUCTIONS, type StageDraftBinding } from './stage-worktree.js'
@@ -846,7 +846,7 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
       prompt = prompt.replace(`\n任务:\n${context}`, `\n任务:\n${contextPointer}`)
       if (pendingAnalysis) prompt = prompt.replace(`\n待审分析:\n${JSON.stringify(pendingAnalysis)}`, '')
     }
-    if (draftMode) prompt += `\n草稿文件=${binding.path}；${material ? material.sourceKind === 'physical_draft' ? '已认证停止的旧工作树中明确未批准的物理草稿已按原字节复制到当前seed；它未提交，不是历史Git稿、Native final或批准；仅续修此文件，正常提交后重新独审。' : material.sourceKind === 'git_draft' ? '认证的原Git分析草稿已按原字节复制到当前seed；沿该原文件核实分类并续修，旧批准不继承。' : material.sourceKind === 'native_output' ? '认证的旧只读Native成功结构化输出已序列化为本轮临时材料；它不是历史Git草稿或新批准，在该文件核实分类并续修。' : '旧Native原输出材料已按认证CAS原字节复制为本轮临时输入，不是既有Git草稿；在该原文件继续修复。' : source === undefined ? '首次实际创建该文件。' : '已有原草稿已复制到当前seed，在原文件继续修改，不从零重答。'}本段只把上文直接返回业务JSON的交付方式改为草稿文件；业务文件仍只读，唯一可写例外为此草稿。结构化业务JSON写入此临时文件，Spec、源码、全部测试、其他owner文件保持不变。只允许正常git add和git commit该草稿并保持clean；无需改正文时可正常commit --allow-empty，保留hooks。${DRAFT_RECEIPT_INSTRUCTIONS} 草稿仅为非权威诊断材料，不是raw、事实、批准或新授权。\n草稿业务schema只读文件=${binding.path.replace(/\.json$/, '.schema.json')}；先读取精确schema并自检，禁止修改schema。${contextSource === undefined ? `原具体错误：${JSON.stringify(repairErrors)}；本轮修复诊断：${JSON.stringify(repairDiagnostics)}` : statusOnly ? '读取任务指针指定的只读context JSON。task为原任务，review的pendingAnalysis为本轮完整待审分析。按原JSON草稿与精确schema继续自检和修复。context、schema等临时协议文件不属于业务checkedPaths。保持这些文件只读，仓库仍可自由读取。' : `读取任务指针指定的完整只读context JSON：task为原任务，repairDiagnostics/errors仅为非权威修复诊断，review的pendingAnalysis为本轮完整待审分析，均须保留各项具体拒因；按原JSON草稿继续修复。context、schema等临时协议文件不属于业务checkedPaths，不修改这些只读文件；仓库仍可自由读取。`}`
+    if (draftMode) prompt += `\n草稿文件=${binding.path}；${material ? material.sourceKind === 'physical_draft' ? '已认证停止的旧工作树中明确未批准的物理草稿已按原字节复制到当前seed；它未提交，不是历史Git稿、Native final或批准；仅续修此文件，正常提交后重新独审。' : material.sourceKind === 'git_draft' ? '认证的原Git分析草稿已按原字节复制到当前seed；沿该原文件核实分类并续修，旧批准不继承。' : material.sourceKind === 'native_output' ? '认证的旧只读Native成功结构化输出已序列化为本轮临时材料；它不是历史Git草稿或新批准，在该文件核实分类并续修。' : '旧Native原输出材料已按认证CAS原字节复制为本轮临时输入，不是既有Git草稿；在该原文件继续修复。' : source === undefined ? p0DraftHistory.create : p0DraftHistory.continue}${p0DraftHistory.contract}业务文件仍只读，唯一可写例外为此草稿。结构化业务JSON写入此临时文件，Spec、源码、全部测试、其他owner文件保持不变。只允许正常git add和git commit该草稿并保持clean；无需改正文时可正常commit --allow-empty，保留hooks。${DRAFT_RECEIPT_INSTRUCTIONS} 草稿仅为非权威诊断材料，不是raw、事实、批准或新授权。\n草稿业务schema只读文件=${binding.path.replace(/\.json$/, '.schema.json')}；先读取精确schema并自检，禁止修改schema。${contextSource === undefined ? `原具体错误：${JSON.stringify(repairErrors)}；本轮修复诊断：${JSON.stringify(repairDiagnostics)}` : statusOnly ? '读取任务指针指定的只读context JSON。task为原任务，review的pendingAnalysis为本轮完整待审分析。按原JSON草稿与精确schema继续自检和修复。context、schema等临时协议文件不属于业务checkedPaths。保持这些文件只读，仓库仍可自由读取。' : `读取任务指针指定的完整只读context JSON：task为原任务，repairDiagnostics/errors仅为非权威修复诊断，review的pendingAnalysis为本轮完整待审分析，均须保留各项具体拒因；按原JSON草稿继续修复。context、schema等临时协议文件不属于业务checkedPaths，不修改这些只读文件；仓库仍可自由读取。`}`
     if (purpose === 'code_behavior_review' && input.operatorReviewDiagnostic) {
       const instruction = '\n只读 context 的 operatorReviewDiagnostic 是操作员的待核线索。依据冻结源码、调用、完整测试与原规范独立核查相关主张，并照常审核完整候选。可据证据驳回质疑并 accept；确认缺陷时以真实来源和反例给 repair。此资料不提供业务事实、原意或任何新授权。'
       prompt = challengeEvidencePaths
@@ -861,11 +861,11 @@ export async function analyzeCodeBehavior(supplied: CodeBehaviorInput, runner: E
         catch (error) { if (!(error instanceof SyntaxError)) throw error }
         if (original !== undefined && !outputErrors(original, schema).length) {
           const issues = await inspectAuthorEvidence(original as Proposal)
-          if (issues.length) prompt += `\n原草稿的证据预检问题，按位置在原稿集中修正：${JSON.stringify(issues)}`
+          if (issues.length) prompt += `\n${p0DraftHistory.diagnostics}${JSON.stringify(issues)}`
         }
       }
     }
-    if (reviewFeedback) prompt += `\n用 git show ${reviewFeedback.commit}:${reviewFeedback.path} 读取本区最近一次真实业务独审的原JSON。沿其具体发现修复原草稿。原审查意见只供返修，不授予批准或新写权。`
+    if (reviewFeedback) prompt += `\n${p0DraftHistory.feedbackPrefix}${reviewFeedback.commit}:${reviewFeedback.path}${p0DraftHistory.feedbackSuffix}`
     const exactChangedPaths = input.contextTransport === 'git-json-v6' && input.exactChangedPathsPreflight === true && input.partition !== undefined
     if (purpose === 'code_behavior_analyze' && (input.contextTransport === 'git-json-v3' || input.contextTransport === 'git-json-v4' || acceptancePreflight)) prompt += `
 初始化时即使基线与 HEAD 的 Git 内容相同，task.requiredChangedPaths 仍须全部在 changes[].paths 中归类。可把同一行为的多条实际路径放在一项。每条 task.unownedSourcePaths 要有 newNodes，或有真实重大未知/冲突的对应项。
@@ -927,9 +927,12 @@ const duplicateChangeIds = duplicateValues(checkedChangeIds)
 ` : ''}console.log(JSON.stringify({ invalidCheckedPaths${reviewCoverage ? ', missingCheckedPaths, missingChangeIds, unknownChangeIds' : ''}${reviewDuplicates ? ', duplicateCheckedPaths, duplicateChangeIds' : ''} }, null, 2))
 if (invalidCheckedPaths.length${reviewCoverage ? ' || missingCheckedPaths.length || missingChangeIds.length || unknownChangeIds.length' : ''}${reviewDuplicates ? ' || duplicateCheckedPaths.length || duplicateChangeIds.length' : ''}) process.exitCode = 1
 SPEX_P0_REVIEW_PATHS`
-    if (previewRules) return behaviorApprovalRulesDigest(prompt, inputDigest, pendingAnalysis?.analysisDigest,
-      purpose === 'code_behavior_review' && crossFreezeAuthor?.proof.version === 'code-behavior-identical-author-v1'
-        && (crossFreezeAuthor.proof.inputs.omittedTestPaths || crossFreezeAuthor.proof.inputs.omittedSourcePaths) ? worktree?.tree : undefined)
+    if (previewRules) return purpose === 'code_behavior_analyze'
+      ? behaviorApprovalAuthorRulesDigest(prompt, inputDigest, crossFreezeAuthor?.proof.version === 'code-behavior-identical-author-v1'
+        ? crossFreezeAuthor.proof.inputs.authorRuleEvidence : undefined)
+      : behaviorApprovalRulesDigest(prompt, inputDigest, pendingAnalysis?.analysisDigest,
+        crossFreezeAuthor?.proof.version === 'code-behavior-identical-author-v1'
+          && (crossFreezeAuthor.proof.inputs.omittedTestPaths || crossFreezeAuthor.proof.inputs.omittedSourcePaths) ? worktree?.tree : undefined)
     const seed = draftMode ? stageWorktree(commonDir, input.snapshot.headCommit, overlayStageTree(commonDir, base!.tree, [{ path: binding.path.replace(/\.json$/, '.schema.json'), source: JSON.stringify(schema) }, ...(source === undefined ? [] : [{ path: binding.path, source }]), ...(contextSource === undefined ? [] : [{ path: contextPath, source: contextSource }])]), 'edit') : base
     const nativeSchema = draftMode ? DRAFT_RECEIPT_SCHEMA : schema
     const request = { root: input.snapshot.source.canonicalRoot, base: seed?.baseCommit ?? input.snapshot.headCommit, ...(seed ? { worktree: seed } : {}), requestKey, inputDigest, purpose, prompt, schema: nativeSchema, timeoutMs: input.timeoutMs, signal, model: syncModel(input), effort: 'high' as const, ...(frozenEntries?.length ? { frozenEntries } : {}) }
