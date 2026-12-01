@@ -1,6 +1,6 @@
 # 持续同步编排
 
-- 跨冻结 P0 作者规则承接按 [[cross-freeze-approval]] 冻结返修历史投影；原稿和独审原件按原协议冷验，writer102 升降级沿 [[sync-migrations]]。
+- 跨冻结 P0 作者规则承接按 [[cross-freeze-approval]] 冻结返修历史投影；v2 兼容认证 Git 草稿的固定运输句。原稿及独审按冻结判据冷验，writer103 升降级沿 [[sync-migrations]]。
 
 - 跨冻结证据路径默认按两份完整 Git 树定位。等价标记或 P0/P1 草稿协议缺席新判据时沿 [[cross-freeze-approval]] 重放旧证据，writer101 升降级沿 [[sync-migrations]]。
 

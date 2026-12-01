@@ -50,6 +50,8 @@ writer101 追加无 DDL 标记，保护 [[cross-freeze-approval]] 中新版测�
 
 writer102 追加无 DDL 标记，保护 [[cross-freeze-approval]] 的 P0 作者规则投影及其持久判据。既有尝试和等价批准按原判据冷恢复。升级先停写并结算资源，保存一致 writer101 SQLite online backup 及配套 enabled、Git、CAS。回滚先结算新版，再恢复整套备份和原检查点。
 
+writer103 追加无 DDL 标记，保护 [[cross-freeze-approval]] 对认证原 Git 草稿运输句的 P0 作者投影。新尝试冻结 v2，原尝试和批准保留原版本及冷验规则。升级先停写并结算资源，保存一致 writer102 SQLite online backup 及配套 enabled、Git、CAS。回滚先结算新版，再恢复整套备份和原检查点。
+
 writer84 追加无 DDL 标记，保护 [[sync-coordinator]] 从已结算正式重试祖先认证的跨冻结 P0 原作者证据。升级先停写并结算旧会话，保存一致 writer83 SQLite online backup 及配套 enabled 和 Git/CAS，沿原冻结检查点恢复。回滚先结算新版，再恢复升级前整套备份和原检查点。
 
 writer83 追加无 DDL 标记，保护 [[sync-elaboration]] 的精简原生请求协议与只读分析附件。升级先停写并结算旧会话，保存一致 writer82 SQLite online backup 及配套 enabled 和 Git/CAS。回滚先结算新版，再恢复原备份及检查点。
