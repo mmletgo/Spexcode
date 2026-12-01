@@ -11,7 +11,7 @@ import { prepareFrozenPrompt, readFrozenManifest, claudeFrozenContextPrompt, fre
 import { StructuredSessionError, structuredExecutionPolicy, structuredRealmRoot, type StructuredExecution } from './session-structured-policy.js'
 import { sampleNativeWorktreeProcesses } from './native-worktree-runtime.js'
 import { managedModel } from './llm-manager-route.js'
-import { claudeNativeModel, loadClaudeNativeAdapter, claudeStructuredTurn, observeClaudeWorktreeMissingFinal, observeClaudeStoppedWorktreeFailure, assertClaudeStoppedDraftSource } from './claude-structured.js'
+import { claudeNativeModel, loadClaudeNativeAdapter, claudeStructuredTurn, observeClaudeWorktreeMissingFinal, observeClaudeStoppedWorktreeFailure, assertClaudeManagedQuotaDraftSource, assertClaudeStoppedDraftSource } from './claude-structured.js'
 
 const contentBlocks = (message: ClaudePublicMessage): Exclude<ClaudePublicMessage['content'], string> => {
   assert(Array.isArray(message.content))
@@ -1049,7 +1049,7 @@ test('native CLI configuration accepts opaque selections and omits --model for d
   for (const model of ['claude:', 'claude:   ', 'claude:a\0b', 'codex:model']) assert.throws(() => claudeNativeModel(model, 'cli-config-v1'))
 })
 
-for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], ['default', 'empty', 'success'], ['sonnet', 'explicit', 'success'], ['provider/opaque[1m]', 'explicit', 'success'], ['provider/opaque[1m]', 'manager-relative', 'success'], ['provider/opaque[1m]', 'manager-relative', 'controlled-success-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result-after-sigterm'], ['provider/opaque[1m]', 'explicit', 'controlled-success-143'], ['provider/opaque[1m]', 'explicit', 'controlled-missing-final-143'], ['provider/opaque[1m]', 'explicit', 'controlled-cancel-after-term'], ['provider/opaque[1m]', 'explicit', 'periodic-single-census'], ['provider/opaque[1m]', 'explicit', 'periodic-recovered'], ['provider/opaque[1m]', 'explicit', 'periodic-expired'], ['provider/opaque[1m]', 'explicit', 'periodic-cancelled'], ['provider/opaque[1m]', 'explicit', 'periodic-timeout'], ['provider/opaque[1m]', 'explicit', 'periodic-final-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error'], ['provider/opaque[1m]', 'explicit', 'periodic-error-after-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error-stop-unknown'], ['provider/opaque[1m]', 'explicit', 'periodic-result-first'], ['any/alias + context', 'explicit', 'schema-exhaustion']] as const) test(`native CLI configuration fixture preserves configuration and model observations for ${selected}/${configMode}/${outcome}`, async t => {
+for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], ['default', 'empty', 'success'], ['sonnet', 'explicit', 'success'], ['provider/opaque[1m]', 'explicit', 'success'], ['provider/opaque[1m]', 'manager-relative', 'success'], ['provider/opaque[1m]', 'manager-relative', 'controlled-success-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result-author-draft'], ['provider/opaque[1m]', 'manager-relative', 'managed-quota-closing-result-after-sigterm'], ['provider/opaque[1m]', 'explicit', 'controlled-success-143'], ['provider/opaque[1m]', 'explicit', 'controlled-missing-final-143'], ['provider/opaque[1m]', 'explicit', 'controlled-cancel-after-term'], ['provider/opaque[1m]', 'explicit', 'periodic-single-census'], ['provider/opaque[1m]', 'explicit', 'periodic-recovered'], ['provider/opaque[1m]', 'explicit', 'periodic-expired'], ['provider/opaque[1m]', 'explicit', 'periodic-cancelled'], ['provider/opaque[1m]', 'explicit', 'periodic-timeout'], ['provider/opaque[1m]', 'explicit', 'periodic-final-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error'], ['provider/opaque[1m]', 'explicit', 'periodic-error-after-pending'], ['provider/opaque[1m]', 'explicit', 'periodic-error-stop-unknown'], ['provider/opaque[1m]', 'explicit', 'periodic-result-first'], ['any/alias + context', 'explicit', 'schema-exhaustion']] as const) test(`native CLI configuration fixture preserves configuration and model observations for ${selected}/${configMode}/${outcome}`, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'spex-claude-native-config-')), bin = join(directory, 'bin'), config = selected === 'default' ? join(directory, 'home', '.claude') : join(directory, 'native-config'), workspace = join(directory, 'worktree'), realm = join(directory, 'realm'), root = join(realm, 'native')
   const identityKeys = [...new Set(['SPEXCODE_SESSION_ID', ...HARNESS_IDENTITIES.map(harness => harness.sessionEnvVar)])].filter(Boolean)
   const environmentKeys = [...identityKeys, 'PATH', 'HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'CLAUDE_CODE_USE_BEDROCK', 'ANTHROPIC_MODEL', 'ANTHROPIC_BASE_URL', 'PUBLIC_CLAUDE_FIXTURE_LOG', 'SPEX_LLM_MANAGER_CONFIG', 'SPEX_LLM_MANAGER_PYTHON'] as const
@@ -1057,6 +1057,7 @@ for (const [selected, configMode, outcome] of [['default', 'unset', 'success'], 
   const periodic = outcome.startsWith('periodic-'), release = join(directory, 'release-result')
   const missingFinal = outcome === 'controlled-missing-final-143'
   const quotaWithClose = outcome.startsWith('managed-quota-closing-result')
+  const quotaAuthor = outcome === 'managed-quota-closing-result-author-draft'
   const quotaAfterSigterm = outcome === 'managed-quota-closing-result-after-sigterm'
   const controlled = outcome.startsWith('controlled-') || outcome === 'periodic-recovered' || quotaAfterSigterm, lateCancel = outcome === 'controlled-cancel-after-term', controller = new AbortController()
   let fixtureNative: StructuredExecution['claudeNative']
@@ -1128,7 +1129,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false }
     const timeoutMs = outcome === 'periodic-timeout' ? 1500 : controlled || periodic ? null : 10000
     const requestedModel = quotaWithClose ? managedModel({ routeId: 'b'.repeat(64), vendor: 'claude', model: selected, kind: 'cli' }) : `claude:${selected}`
-    let execution: StructuredExecution = { ...structuredExecutionPolicy({ schema, inputDigest: 'fixture', purpose: 'native-config-fixture', timeoutMs, model: requestedModel, worktree: { baseCommit: 'a'.repeat(40), tree: 'b'.repeat(40), mode: 'read' } }), nativeConfiguration: 'cli-config-v1' }
+    let execution: StructuredExecution = { ...structuredExecutionPolicy({ schema, inputDigest: 'fixture', purpose: quotaAuthor ? 'elaboration_generate' : 'native-config-fixture', timeoutMs, model: requestedModel, worktree: { baseCommit: 'a'.repeat(40), tree: 'b'.repeat(40), mode: quotaAuthor ? 'edit' : 'read' } }), nativeConfiguration: 'cli-config-v1' }
     const callbacks = { signal: controller.signal, onThread: async (threadId: string) => { execution = { ...execution, threadId } }, onTurn: async (turnId: string) => { execution = { ...execution, turnId } }, onNative: async (claudeNative: NonNullable<StructuredExecution['claudeNative']>) => { fixtureNative = claudeNative; execution = { ...execution, claudeNative } } }
     let rejectedProbes = 0, finalProbes = 0, resultProbeClosed = false
     let startupCensusSettled = false, runningCensuses = 0, firstCensusCount: number | undefined
@@ -1224,6 +1225,50 @@ const waiting = setInterval(() => {
           assert.equal(error.code, 'provider_quota_exhausted')
           assert.equal(error.threadId, execution.threadId)
           assert.equal(error.turnId, execution.turnId)
+          if (quotaAuthor) {
+            const stopped: StructuredExecution = {
+              ...execution, state: 'failed', errorCode: error.code, error: error.message,
+              cancellation: { reason: 'cancelled', requestedAt: 1, nativeStopped: true, acknowledged: false, nativeStatus: 'processGroupGone' },
+            }
+            const prompt = 'public native config task'
+            const witnesses = ['plan.json', 'init.json', 'user-echo.json', 'result.json', 'exit.json', 'public-history.json']
+            const original = witnesses.map(name => readFileSync(join(root, name)))
+            assertClaudeManagedQuotaDraftSource(prompt, stopped, workspace)
+            assert.deepEqual(witnesses.map(name => readFileSync(join(root, name))), original)
+            assert.throws(() => assertClaudeStoppedDraftSource(prompt, stopped, workspace), { code: 'stale_result' })
+            assert.throws(() => assertClaudeManagedQuotaDraftSource('foreign prompt', stopped, workspace), { code: 'stale_result' })
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, { ...stopped, purpose: 'elaboration_review' }, workspace), { code: 'stale_result' })
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, { ...stopped, model: `claude:${selected}` }, workspace), { code: 'stale_result' })
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, { ...stopped, output: { ok: true } }, workspace), { code: 'stale_result' })
+
+            const resultPath = join(root, 'result.json')
+            chmodSync(resultPath, 0o600)
+            writeFileSync(resultPath, JSON.stringify({ ...terminal, structured_output: { ok: true } }))
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, stopped, workspace), { code: 'stale_result' })
+            writeFileSync(resultPath, JSON.stringify({ ...terminal, apiErrorStatus: undefined }))
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, stopped, workspace), { code: 'stale_result' })
+            writeFileSync(resultPath, original[3])
+
+            const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+            const plan = JSON.parse(original[0].toString('utf8'))
+            const { apiErrorStatus: _apiErrorStatus, nativeTokenUsage: _usage, ...nativeResult } = terminal
+            const stopRequest = {
+              version: 1, reason: 'terminal_settlement', sessionId: plan.sessionId, userUuid: plan.userUuid, pid: plan.pid,
+              receiptDigest: digest(JSON.parse(readFileSync(plan.receiptFile, 'utf8'))), requestDigest: plan.requestDigest,
+              resultDigest: digest(nativeResult), signal: 'SIGTERM', requestedAt: 1,
+            }
+            writeFileSync(join(root, 'terminal-stop-request.json'), JSON.stringify(stopRequest))
+            const stopPath = join(root, 'terminal-stop.json')
+            const observation = { version: 1, requestObservationDigest: digest(stopRequest), observedAt: 2 }
+            writeFileSync(stopPath, JSON.stringify({ ...observation, outcome: 'gone' }))
+            assertClaudeManagedQuotaDraftSource(prompt, stopped, workspace)
+            writeFileSync(stopPath, JSON.stringify({ ...observation, outcome: 'sent' }))
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, stopped, workspace), { code: 'stale_result' })
+            const historyPath = join(root, 'public-history.json')
+            rmSync(historyPath)
+            assert.throws(() => assertClaudeManagedQuotaDraftSource(prompt, stopped, workspace), /no pinned public history/)
+            assert(!existsSync(historyPath))
+          }
         }
         return true
       })

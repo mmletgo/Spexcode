@@ -55,7 +55,7 @@ import { sessionIdForCreateKey, withArchivedStructuredWorktree } from '../sessio
 import { withoutSessionApplicationExecutionWake } from '../session-application.js'
 import { assertFrozenBinding, readFrozenManifest, readFrozenRange } from '../frozen-context.js'
 import { verifyStructuredFrozenReadProof } from '../structured-frozen-evidence.js'
-import { assertClaudeStoppedDraftSource, isClaudeFailedAnalysisDraftSource, observeClaudeStoppedWorktreeFailure } from '../claude-structured.js'
+import { assertClaudeManagedQuotaDraftSource, assertClaudeStoppedDraftSource, isClaudeFailedAnalysisDraftSource, observeClaudeStoppedWorktreeFailure } from '../claude-structured.js'
 import { assertGrokUnpublishedExitSource, isGrokNativeExitFailure, isGrokPeriodicObservationFailure } from '../grok-structured.js'
 import { assertZCodeSettledProviderFailure, assertZCodeStoppedDraftSource, isZCodeEventsRpcTimeout, isZCodeProviderRejection, type ZCodeStructuredExecution } from '../zcode-structured.js'
 import { NATIVE_PERIODIC_OBSERVATION_FAILURE, NATIVE_PROCESS_OBSERVATION_PENDING, nativeWorktreePrompt, nativeWorktreeResult } from '../native-worktree-runtime.js'
@@ -4880,6 +4880,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
                 && settledApprovalSource(store, owner)
               const providerDraft = providerFailure && (providerRetry || owner.id === operation.id && prior.status === 'superseded')
               const priorGuidance = grok && allowCommitted ? stage<{ generationGuidance?: ElaborationGenerationGuidance }>(store, owner, prior, 'elaboration-draft-protocol', 'automatic', checkpoints)?.generationGuidance : undefined
+              const worktree = native.request.worktree
               const grokDraft = grok && allowCommitted && !binding?.interfaceSeed && request.binding.sourceInputId === operation.input.id
                 && record?.archived && state?.state === 'failed' && isGrokNativeExitFailure({ code: 'failed', message: state.error })
                 && source.result.status === 'failed' && failure?.code === 'failed' && failure.message === state.error && failure.sessionId === native.expectedSessionId
@@ -4887,14 +4888,26 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
                 && canonical(source.result.partitionBinding) === canonical(binding) && priorElaborationInputMatches(prior, binding, owner, checkpoints)
                 && (owner.id === operation.id || settledApprovalSource(store, owner))
                 && native.request.inputDigest === elaborationNativeInputDigest(source.result.inputDigest, native.request)
+              const claudeQuotaDraft = allowCommitted && binding && !binding.interfaceSeed
+                && request.binding.sourceInputId === operation.input.id && source.result.inputDigest === request.inputDigest
+                && record?.archived && record.stopped && state?.state === 'failed' && state.errorCode === 'provider_quota_exhausted'
+                && source.result.status === 'failed' && !source.result.structurePassed && !source.result.reviewPassed
+                && failure?.code === 'provider_quota_exhausted' && failure.sessionId === native.expectedSessionId
+                && !round.candidate && round.output === null && !round.rejectedOutput && !round.traces.length
+                && canonical(source.result.partitionBinding) === canonical(binding) && priorElaborationInputMatches(prior, binding, owner, checkpoints)
+                && (owner.id === operation.id || settledApprovalSource(store, owner))
+                && native.request.inputDigest === elaborationNativeInputDigest(source.result.inputDigest, native.request)
+                && checkpoint.nativeStarted && !checkpoint.result && checkpoint.stop?.nativeStatus === 'processGroupGone'
+                && worktree?.mode === 'edit' && matchesProviderDraftSeed(commonDir, worktree, `sync:${prior.id}:${ownerSuffix}`, request, ownerRequestKey)
+                && store.listResources(prior.id).every(priorResource => priorResource.phase === 'removed')
+                && managedQuotaDispatch(store, owner, prior, requestKey)?.route.vendor === 'claude'
               const otherStoppedDraft = state && (zcode || native.request.model?.startsWith('claude:')) && (state.state === 'cancelled' || zcode && state.state === 'failed')
                 && (!state.errorCode || stoppedTransport || completedEventsRpc) && state.threadId && state.turnId
-              const worktree = native.request.worktree
               const stoppedAuthor = native.request.purpose === 'elaboration_generate' && worktree?.mode === 'edit' && !native.request.frozenContext
                 && state?.cancellation?.nativeStopped && !state.failedWorktree && !state.resultWorktree && !state.rejectedOutput
               if (providerDraft && !stoppedAuthor) fail('draft_material_binding', 'ZCode 原生成失败缺少精确作者请求或停止证明')
-              if (stoppedAuthor && (providerDraft || grokDraft || otherStoppedDraft)) {
-                const proof = authenticateNativeFailure(store, owner, prior, requestKey, providerDraft || grokDraft ? failure! : { code: completedEventsRpc ? 'native_rpc_timeout' : stoppedTransport ? 'native_turn_transport_failed' : 'failed', message: state.state === 'failed' ? state.error! : prior.failure?.message ?? '', sessionId: checkpoint.session.sessionId, threadId: checkpoint.session.threadId ?? undefined, turnId: checkpoint.session.turnId ?? undefined }, readRecord, true)
+              if (stoppedAuthor && (providerDraft || grokDraft || claudeQuotaDraft || otherStoppedDraft)) {
+                const proof = authenticateNativeFailure(store, owner, prior, requestKey, providerDraft || grokDraft || claudeQuotaDraft ? failure! : { code: completedEventsRpc ? 'native_rpc_timeout' : stoppedTransport ? 'native_turn_transport_failed' : 'failed', message: state.state === 'failed' ? state.error! : prior.failure?.message ?? '', sessionId: checkpoint.session.sessionId, threadId: checkpoint.session.threadId ?? undefined, turnId: checkpoint.session.turnId ?? undefined }, readRecord, true)
                 if (providerDraft) {
                   const { session } = checkpoint
                   if (resource.generation !== prior.generation || native.schemaVersion !== 1 || checkpoint.schemaVersion !== 1
@@ -4923,6 +4936,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
                       proof.record.worktreePath, providerRetry ? 'p1-cross-provider-retry' : undefined) : undefined)
                     if (zcode && failed === null) { skipSource = true; return null }
                     if (grokDraft) assertGrokUnpublishedExitSource(proof.record.session, prompt, state, proof.record.worktreePath, 'elaboration_generate')
+                    else if (claudeQuotaDraft) assertClaudeManagedQuotaDraftSource(prompt, proof.state, proof.record.worktreePath)
                     else if (!zcode) assertClaudeStoppedDraftSource(prompt, state, proof.record.worktreePath)
                     assertMaterialFence()
                     store.assertWriteFence(fence!)
@@ -4944,18 +4958,18 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
                       skipSource = true
                       return null
                     }
-                    if (physical && (!(grokDraft || completedEventsRpc) || physical.committedOid)) {
+                    if (physical && (!(grokDraft || claudeQuotaDraft || completedEventsRpc) || physical.committedOid)) {
                       if (providerDraft && (physical.observedHeadCommit !== worktree.baseCommit || physical.observedTree !== worktree.tree)) fail('draft_material_binding', 'ZCode 原生成物理草稿必须位于原 seed')
                       if (zcode && failed !== true) fail('stale_result', 'ZCode物理细化草稿没有原精确失败终态')
                       const errors = [...existingDraft?.errors ?? [], ...round.findings, ...source.result.failure ? [{ code: source.result.failure.code, message: source.result.failure.message }] : []]
                       if (physical.committedOid) {
-                        if (grokDraft) {
+                        if (grokDraft || claudeQuotaDraft) {
                           assertStoppedArchiveTree(commonDir, proof.record.session, physical.observedHeadCommit, physical.observedTree)
                           assertMaterialFence()
                         }
                         const material = { source: physical.source, errors, diagnostics: context.diagnostics, sourceKind: 'stopped_git_draft' as const }
                         const materialRef = writeEvidence(commonDir, { version: 'stopped-git-draft-v1', path: request.binding.path, ...material })
-                        saveStage(store, fence!, provenanceKey, { sourceKind: material.sourceKind, approved: false, observationKind: zcode || proof.observedFailure ? 'native-failure' : 'pause', observedAt: Date.now(), fromOperationId: owner.id, fromAttemptId: prior.id, nativePlanRef: resource.plan.planBlob, checkpointRef: resource.checkpointRef, originalFailure: grokDraft ? failure : prior.failure, canonicalRecordSha256: contentHash(JSON.stringify(proof.record)), resultCommit: physical.observedHeadCommit, resultTree: physical.observedTree, oid: physical.committedOid, indexSha256: physical.indexSha256, readonlyOverlay: { previous: context.previousReadonlyOverlay, current: context.currentReadonlyOverlay }, materialRef, draftSha256: contentHash(physical.source), schemaDigest, originalInputDigest: native.request.inputDigest, currentInputDigest: request.inputDigest, currentSeed: request.worktree })
+                        saveStage(store, fence!, provenanceKey, { sourceKind: material.sourceKind, approved: false, observationKind: zcode || proof.observedFailure ? 'native-failure' : 'pause', observedAt: Date.now(), fromOperationId: owner.id, fromAttemptId: prior.id, nativePlanRef: resource.plan.planBlob, checkpointRef: resource.checkpointRef, originalFailure: grokDraft || claudeQuotaDraft ? failure : prior.failure, canonicalRecordSha256: contentHash(JSON.stringify(proof.record)), resultCommit: physical.observedHeadCommit, resultTree: physical.observedTree, oid: physical.committedOid, indexSha256: physical.indexSha256, readonlyOverlay: { previous: context.previousReadonlyOverlay, current: context.currentReadonlyOverlay }, materialRef, draftSha256: contentHash(physical.source), schemaDigest, originalInputDigest: native.request.inputDigest, currentInputDigest: request.inputDigest, currentSeed: request.worktree })
                         return material
                       }
                       const materialRef = writeEvidence(operation.input.source.commonDir, { version: 'stopped-physical-draft-v1', path: request.binding.path, source: physical.source })

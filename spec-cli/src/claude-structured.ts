@@ -14,6 +14,7 @@ import { rejectedFinalOutput, structuredExecutionTimer, StructuredSessionError, 
 import { sessionIdentityEnvVars } from './harness-shim.js'
 
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const managedQuotaMessage = 'Claude original native turn reported HTTP 429'
 type NativePlan = { version: 1 | 2; root: string; sessionId: string; userUuid: string; requestDigest: string; policyDigest: string; historyPath?: string; cliPath: string; cliVersion: string; binaryDigest: string; pid?: number; receiptFile: string; workspace?: string; configRoot?: string; requestedModel?: string; resolvedModel?: string; historyDigest?: string }
 type WorktreeNativeResult = { threadId: string; turnId: string; text: string; frozenReadProof?: never; nativeTokenUsage?: NativeTokenUsage }
 type NativeExit = { code: number | null; signal: string | null; stopped: boolean }
@@ -80,7 +81,7 @@ type ClaudeAdapter = ClaudeEvidenceAdapter & ClaudeDiagnostics & ClaudeSettlemen
   isClaudeRateLimitTerminal(result: WorktreeTerminalResult, exit: Pick<NativeExit, 'code' | 'signal'>): boolean
 }
 
-const claudeReplayAdapter = claudeReplay as Pick<ClaudeAdapter, 'claudeNativeModel'> & ClaudeEvidenceAdapter & ClaudeDiagnostics & ClaudeSettlement
+const claudeReplayAdapter = claudeReplay as Pick<ClaudeAdapter, 'claudeNativeModel' | 'isClaudeRateLimitTerminal'> & ClaudeEvidenceAdapter & ClaudeDiagnostics & ClaudeSettlement
 const { CLAUDE_LEGACY_CLI_VERSION: CLI_VERSION, CLAUDE_FROZEN_TOOLS: toolNames } = claudeReplayAdapter
 
 export async function loadClaudeNativeAdapter(): Promise<ClaudeAdapter> {
@@ -292,21 +293,43 @@ function readClaudeStoppedErrorTerminal(native: NonNullable<StructuredExecution[
   return null
 }
 
-/** 停止材料须核原计划、已回显输入和同一owned工作树；不签发final。 */
-export function assertClaudeStoppedDraftSource(prompt: string, execution: StructuredExecution, worktreePath: string): void {
-  const native = execution.claudeNative, failedAnalysis = isClaudeFailedAnalysisDraftSource(execution)
-  if (execution.version !== 6 || execution.policy !== 'native-worktree-v1' || !execution.model?.startsWith('claude:') || execution.worktree?.mode !== 'edit' || !native || execution.state !== 'cancelled' && !failedAnalysis || !execution.cancellation?.nativeStopped || execution.threadId !== native.sessionId || execution.turnId !== native.userUuid || existsSync(join(native.root, 'completed.json'))) throw new StructuredSessionError('stale_result', 'stopped draft observation requires its original stopped native worktree')
+function readStoppedClaudeDraftPlan(prompt: string, execution: StructuredExecution, worktreePath: string, eligible: boolean) {
+  const native = execution.claudeNative
+  if (!eligible || execution.version !== 6 || execution.policy !== 'native-worktree-v1' || !execution.model?.startsWith('claude:') || execution.worktree?.mode !== 'edit' || !native || !execution.cancellation?.nativeStopped || execution.threadId !== native.sessionId || execution.turnId !== native.userUuid || existsSync(join(native.root, 'completed.json'))) throw new StructuredSessionError('stale_result', 'stopped draft observation requires its original stopped native worktree')
   const plan = JSON.parse(readFileSync(join(native.root, 'plan.json'), 'utf8')) as NativePlan
   assertClaudeWorktreePlan(plan, prompt, execution)
-  if (plan.root !== native.root || realpathSync(claudeWorktreeProcessPlan(plan).workspace!) !== realpathSync(worktreePath) || !plan.pid || !detachedRuntimeIsGone(plan.pid, plan.receiptFile)) throw new StructuredSessionError('stale_result', 'stopped draft observation differs from its recorded native worktree/process')
+  if (plan.root !== native.root || realpathSync(claudeWorktreeProcessPlan(plan).workspace!) !== realpathSync(worktreePath)) throw new StructuredSessionError('stale_result', 'stopped draft observation differs from its recorded native worktree/process')
+  return { plan, native }
+}
+
+/** 停止材料须核原计划、已回显输入和同一owned工作树；不签发final。 */
+export function assertClaudeStoppedDraftSource(prompt: string, execution: StructuredExecution, worktreePath: string): void {
+  const failedAnalysis = isClaudeFailedAnalysisDraftSource(execution)
+  const { plan, native } = readStoppedClaudeDraftPlan(prompt, execution, worktreePath, execution.state === 'cancelled' || failedAnalysis)
+  if (!plan.pid || !detachedRuntimeIsGone(plan.pid, plan.receiptFile)) throw new StructuredSessionError('stale_result', 'stopped draft observation differs from its recorded native worktree/process')
   const init = JSON.parse(readFileSync(join(plan.root, 'init.json'), 'utf8')) as ClaudeInit, echo = JSON.parse(readFileSync(join(plan.root, 'user-echo.json'), 'utf8')) as ClaudeFrozenWitness['echo']
   claudeWorktreeModel(plan, execution, init)
   if (init.session_id !== plan.sessionId || echo.uuid !== plan.userUuid || echo.session_id !== plan.sessionId || !claudeReplayAdapter.claudeMessageMatchesPrompt(echo.message, prompt)) throw new StructuredSessionError('stale_result', 'stopped draft observation lost its original native input')
   if (failedAnalysis) {
     const terminal = readClaudeStoppedErrorTerminal(native)
-    if (execution.cancellation.nativeStatus !== 'processGroupGone' || !terminal || execution.error !== claudeReplayAdapter.claudeUnsuccessfulExitMessage(terminal.exit, claudeReplayAdapter.claudeWorktreeTerminal(terminal.result).reportedError)
+    if (execution.cancellation?.nativeStatus !== 'processGroupGone' || !terminal || execution.error !== claudeReplayAdapter.claudeUnsuccessfulExitMessage(terminal.exit, claudeReplayAdapter.claudeWorktreeTerminal(terminal.result).reportedError)
       || terminalStopOutcome(plan, terminal.result) === 'sent') throw new StructuredSessionError('stale_result', 'Claude failed analysis draft lacks its exact stopped error terminal')
   }
+}
+
+/** 托管额度作者仅凭已封存的原生失败承接可编辑材料。 */
+export function assertClaudeManagedQuotaDraftSource(prompt: string, execution: StructuredExecution, worktreePath: string): void {
+  const eligible = execution.state === 'failed' && execution.purpose === 'elaboration_generate'
+    && execution.errorCode === 'provider_quota_exhausted' && execution.error === managedQuotaMessage
+    && execution.cancellation?.nativeStopped === true && execution.cancellation.nativeStatus === 'processGroupGone'
+    && execution.nativeConfiguration === 'cli-config-v1' && !execution.frozenContext && !execution.readerRuntime
+    && execution.output === undefined && execution.resultDigest === undefined && managedRoute(execution.model)?.vendor === 'claude'
+  const { plan } = readStoppedClaudeDraftPlan(prompt, execution, worktreePath, eligible)
+  const { result, exit } = authenticateClaudeWorktreeResult(plan, prompt, execution, true)
+  const { apiErrorStatus: _apiErrorStatus, ...nativeResult } = result
+  if (!claudeReplayAdapter.isClaudeRateLimitTerminal(result, exit) || result.structured_output !== undefined
+    || terminalStopOutcome(plan, nativeResult) === 'sent' || existsSync(join(plan.root, 'interrupt-request.json')))
+    throw new StructuredSessionError('stale_result', 'Claude managed quota draft lacks its exact natural 429 terminal')
 }
 
 /** 新attempt只观察已停止的原缺final失败；不派发、不补签或改写旧Native证据。 */
@@ -663,7 +686,7 @@ export async function claudeStructuredTurn(realm: string, id: string, prompt: st
       const publicResult = JSON.parse(readFileSync(join(root, 'result.json'), 'utf8')) as WorktreeTerminalResult
       if (provider.isClaudeRateLimitTerminal(publicResult, exit) && terminalStopOutcome(plan, result) !== 'sent') {
         authenticateClaudeWorktreeResult(plan, prompt, { ...execution, claudeNative: { ...native, pid: plan.pid, receiptFile: plan.receiptFile } }, false, provider)
-        throw new StructuredSessionError('provider_quota_exhausted', 'Claude original native turn reported HTTP 429',
+        throw new StructuredSessionError('provider_quota_exhausted', managedQuotaMessage,
           { threadId: plan.sessionId, turnId: plan.userUuid, nativeTokenUsage: publicResult.nativeTokenUsage })
       }
     }
