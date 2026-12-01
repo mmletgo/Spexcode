@@ -4,8 +4,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { behaviorApprovalRulesDigest, candidateReviewApprovalDigest, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
+import { approvalTestProjection, behaviorApprovalRulesDigest, candidateReviewApprovalDigest, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
 import { sourceImpactOwners } from './cross-freeze-source-scope.js'
+import { captureInputSnapshot } from './snapshot.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
 import type { CandidateRef } from './operation-types.js'
 import type { SyncPartition, SyncPartitionPlan } from './partitioning.js'
@@ -61,6 +62,66 @@ test('源码影响同时覆盖旧调用链、新调用链和原审查未列出�
   const current = plan(dependency('transitive', 'current'), dependency('current', 'handler'))
   assert.deepEqual([...sourceImpactOwners(module, [], [old, current])].sort(), ['current', 'former', 'handler', 'transitive'])
   assert.deepEqual([...sourceImpactOwners('src/isolated.js', [], [old, current])], [])
+})
+
+test('承接精确区分真实 Git 树中另一个目录的同名测试', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'scope-qualified-test-evidence-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgsign=false', '-C', root, ...args], { encoding: 'utf8' }).trim()
+  const write = (path: string, source: string) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), source)
+  }
+  const snapshot = async (message: string) => {
+    git('add', '-A')
+    git('commit', '-qm', message)
+    return captureInputSnapshot(root, { committed: true })
+  }
+  git('init', '-q', '-b', 'main')
+  write('.spec/spexcode.json', JSON.stringify({ sync: { version: 'sync-settings-v1',
+    sourcePaths: ['src', 'tests/research'], testPaths: ['tests'], readPaths: [], mandatoryTests: [],
+    verifications: [{
+      definition: { id: 'VERIFY-API-01', command: ['node', '--test', 'tests/shared/api.test.ts'], cwd: '.', timeoutMs: 10_000 },
+      environment: { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
+        memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 },
+    }],
+    facts: [], budget: { mode: 'unlimited' },
+  } }))
+  const changed = 'tests/research/api.test.ts'
+  const shared = 'tests/shared/api.test.ts'
+  const device = 'tests/devices/api.test.ts'
+  const nested = 'nested/tests/research/api.test.ts'
+  for (const path of [changed, shared, device]) write(path, 'old test')
+  const before = await snapshot('old tests')
+  write(changed, 'new test')
+  write(nested, 'new same-name test copy')
+  const after = await snapshot('change research test')
+  const scope = { readPaths: [shared], sourcePaths: [], changedPaths: [] }
+  const evidence = { paths: [shared, nested], reason: `复核 ${shared}#TEST-A 和 ${device}、以及其他用例。${shared}#TEST-B。` }
+  const sourceProof = new Set([changed])
+  const project = (approved: unknown, checkedPaths: string[] = [shared, device]) =>
+    approvalTestProjection(before, after, scope, scope, approved, checkedPaths, 'impact', sourceProof)
+  const current = project(evidence)
+  assert.deepEqual([...(current?.paths ?? [])], [changed])
+  assert.equal(current?.testPathEvidence, REPOSITORY_TEST_PATH_EVIDENCE)
+  const replay = (marker: Parameters<typeof testPathEvidenceVersion>[0]) =>
+    approvalTestProjection(before, after, scope, scope, evidence, [shared, device], 'impact', sourceProof,
+      testPathEvidenceVersion(marker))
+  assert.deepEqual(replay(current), current)
+  assert.equal(replay({}), undefined, '历史标记缺席按旧规则保留同名路径')
+  assert.equal(approvalTestProjection(before, after, scope, scope, evidence, [shared], 'impact'), undefined,
+    '同属源码的测试仍须先获得独立源码范围认证')
+
+  for (const reason of [changed, 'api.test.ts', 'research/api.test.ts', '/external/tests/shared/api.test.ts',
+    'pretests/shared/api.test.ts', 'tests/shared/api.test.ts.extra']) {
+    assert.equal(project({ ...evidence, reason }), undefined, reason)
+  }
+  assert.equal(project(evidence, [changed]), undefined, '保留原真实 checkedPaths')
+  for (const exact of [{ ...scope, readPaths: [changed] }, { ...scope, changedPaths: [changed] }]) {
+    assert.equal(approvalTestProjection(before, after, exact, scope, evidence, [], 'impact', sourceProof), undefined, '保留原计划')
+    assert.equal(approvalTestProjection(before, after, scope, exact, evidence, [], 'impact', sourceProof), undefined, '保留新计划')
+  }
 })
 
 test('测试改动带来外区 Spec 候选变化时，P2 的独立依赖边保留原审', t => {

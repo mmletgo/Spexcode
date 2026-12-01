@@ -12,7 +12,14 @@ import type { ElaborationSessionRequest } from './elaboration-types.js'
 import type { GenerationInput } from './generation-types.js'
 import type { SyncPartition, SyncPartitionPlan } from './partitioning.js'
 
-export type TestProjection = { commonDir: string; paths: ReadonlySet<string> }
+export const REPOSITORY_TEST_PATH_EVIDENCE = 'repo-relative-v1'
+export type TestPathEvidenceVersion = 'basename-v1' | typeof REPOSITORY_TEST_PATH_EVIDENCE
+export type TestPathEvidenceBinding = { testPathEvidence?: typeof REPOSITORY_TEST_PATH_EVIDENCE }
+export type TestProjection = { commonDir: string; paths: ReadonlySet<string> } & TestPathEvidenceBinding
+
+export function testPathEvidenceVersion(binding?: TestPathEvidenceBinding): TestPathEvidenceVersion {
+  return binding ? binding.testPathEvidence ?? 'basename-v1' : REPOSITORY_TEST_PATH_EVIDENCE
+}
 export type TestDependencyScope = Pick<SyncPartition, 'readPaths' | 'sourcePaths' | 'changedPaths'>
 
 export function generationTestScope(input: GenerationInput): TestDependencyScope {
@@ -70,10 +77,30 @@ export function behaviorApprovalTaskDigest(task: Record<string, unknown>, projec
   return contentHash(JSON.stringify({ ...meaning, historicalRoles: roles }))
 }
 
+function repositoryPathReferences(evidence: string, knownPaths: ReadonlySet<string>): ReadonlyMap<number, string> {
+  const references = new Map<number, string>()
+  // Index the basename position so a separate bare mention still keeps the test in scope.
+  const pathToken = /(?:^|[\s"'`([{=,;，；、。！？：])([\p{L}\p{N}\p{M}_.@+-]+(?:\/[\p{L}\p{N}\p{M}_.@+-]+)+)(?=$|[\s"'`)\]},;:#!?，；、。！？：])/gu
+  for (const match of evidence.matchAll(pathToken)) {
+    const path = match[1]
+    if (knownPaths.has(path)) references.set(match.index + match[0].length - posix.basename(path).length, path)
+  }
+  return references
+}
+
+function hasLocalEvidence(evidence: string, path: string, references: ReadonlyMap<number, string>): boolean {
+  const basename = posix.basename(path)
+  for (let index = evidence.indexOf(basename); index >= 0; index = evidence.indexOf(basename, index + 1)) {
+    const qualified = references.get(index)
+    if (qualified === undefined || qualified === path) return true
+  }
+  return false
+}
+
 export function approvalTestProjection(
   before: InputSnapshot, after: InputSnapshot, oldScope: TestDependencyScope, scope: TestDependencyScope, approved: unknown,
   reviewedPaths: readonly string[] = [], mode: 'equivalence' | 'impact' = 'equivalence',
-  provenSourcePaths?: ReadonlySet<string>,
+  provenSourcePaths?: ReadonlySet<string>, pathEvidence: TestPathEvidenceVersion = REPOSITORY_TEST_PATH_EVIDENCE,
 ): TestProjection | undefined {
   const previous = verifySnapshot(before), current = verifySnapshot(after)
   const changes = actualTreeDiff(previous, current)
@@ -90,6 +117,8 @@ export function approvalTestProjection(
   const localPaths = new Set([...oldScope.readPaths, ...scope.readPaths])
   const ownedPaths = [...oldScope.sourcePaths, ...scope.sourcePaths, ...scope.changedPaths, ...oldScope.changedPaths]
   const evidence = JSON.stringify(approved) ?? ''
+  const references = pathEvidence === REPOSITORY_TEST_PATH_EVIDENCE
+    ? repositoryPathReferences(evidence, new Set([...previous, ...current].map(entry => entry.path))) : undefined
   const changedPaths = changes.map(({ path }) => path)
   const changed = new Set(changedPaths)
   const specClaims = new Set<string>()
@@ -109,7 +138,8 @@ export function approvalTestProjection(
     coveredPath(path, ownedPaths) || [...specClaims].some(claim => relationClaimsPath(claim, path))
   const localTest = (path: string): boolean =>
     localPaths.has(path) || explicitlyBound(path) || reviewedPaths.includes(path)
-      || evidence.includes(path) || evidence.includes(posix.basename(path))
+    || (references && coveredPath(path, roles.testPaths) ? hasLocalEvidence(evidence, path, references)
+      : evidence.includes(path) || evidence.includes(posix.basename(path)))
   const paths = new Set(changes.filter(({ path, preMode, postMode }) => {
     if (preMode === '120000' || postMode === '120000') return false
     if (mode === 'impact') {
@@ -129,7 +159,8 @@ export function approvalTestProjection(
     return targets?.every(target => coveredPath(target, roles.testPaths) && !coveredPath(target, roles.sourcePaths)
       && current.some(item => item.path === target && item.mode !== '120000') && !localTest(target)) === true
   }).map(change => change.path))
-  return paths.size && (mode === 'impact' || paths.size === changes.length) ? { commonDir, paths } : undefined
+  return paths.size && (mode === 'impact' || paths.size === changes.length)
+    ? { commonDir, paths, ...(pathEvidence === REPOSITORY_TEST_PATH_EVIDENCE ? { testPathEvidence: pathEvidence } : {}) } : undefined
 }
 
 export function behaviorApprovalCandidateDigest(analysis: CodeBehaviorAnalysis): string {

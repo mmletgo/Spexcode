@@ -1,3 +1,4 @@
+import type { TestPathEvidenceBinding } from './cross-freeze-approval.js'
 import type { P0ReviewDiagnostic } from './behavior-review-challenge.js'
 import type { StageDraftMaterialRequest } from './stage-worktree.js'
 import { setImmediate as yieldToControl } from 'node:timers/promises'
@@ -860,7 +861,7 @@ export type ImplementationPlanBasis = {
   sourceTree: string
   composedTree: string
 }
-export type ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1'; bindingRef: BlobRef; fromOperationId: string; fromAttemptId: string; resultRef: BlobRef; omittedTestPaths?: readonly string[]; omittedSourcePaths?: readonly string[]; sourceScopeRef?: BlobRef }
+export type ImplementationPlanInheritance = TestPathEvidenceBinding & { version: 'implementation-plan-inheritance-v1'; bindingRef: BlobRef; fromOperationId: string; fromAttemptId: string; resultRef: BlobRef; omittedTestPaths?: readonly string[]; omittedSourcePaths?: readonly string[]; sourceScopeRef?: BlobRef }
 export type ImplementationPlanProposal = { paths: string[]; trace: ElaborationTrace; inheritedPlan?: ImplementationPlanInheritance }
 export type FileWriterPlan = {
   version: 'sync-file-writers-v1'

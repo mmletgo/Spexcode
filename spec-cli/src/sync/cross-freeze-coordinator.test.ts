@@ -294,9 +294,10 @@ for (const scenario of scenarios) test(
         throw new SyncStoreError('SYNC_FENCE_EXPIRED', '测试在冷验 P0 全图通过后停止')
       }
       if (scopeAfterFormalRetry && active.id !== old.id && !active.retryOf && wrapper.stage === 'behavior-draft-protocol') {
-        const { sourceScopeReview, scopedCrossFreezeImpact, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
+        const { sourceScopeReview, scopedCrossFreezeImpact, testPathEvidence, ...legacyProtocol } = read<Record<string, unknown>>(wrapper.resultRef)
         assert.equal(sourceScopeReview, true)
         assert.equal(scopedCrossFreezeImpact, true)
+        assert.equal(testPathEvidence, 'repo-relative-v1')
         const replacement = writeEvidence(commonDir, legacyProtocol)
         checkpoint(fence, { ...writeEvidence(commonDir, { ...wrapper, resultRef: replacement }), artifacts: syncCheckpointArtifacts(legacyProtocol, replacement) })
         restartForReviewProtocol = true
@@ -528,6 +529,7 @@ for (const scenario of scenarios) test(
     assert.equal(reused.inheritedReview, true)
     assert.deepEqual(reused.traces, original.traces)
     assert.ok(reused.crossFreezeAuthor?.version === 'code-behavior-identical-author-v1')
+    assert.equal(reused.crossFreezeAuthor.inputs.testPathEvidence, 'repo-relative-v1')
     assert.deepEqual(reused.crossFreezeAuthor.inputs.sourceScopeRef, currentStages.get('cross-freeze-source-scope')?.resultRef)
     assert.equal(currentStages.has(impactKey), false)
     assert.deepEqual(stages(store.readAttempt(rejected.id)).get(impactKey + '-retry'), originalRejection)

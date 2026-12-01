@@ -9,6 +9,7 @@ import { managedModel, type ManagedRoute } from '../llm-manager-route.js'
 import { nativeWorktreePrompt } from '../native-worktree-runtime.js'
 import { structuredExecutionPolicy } from '../session-structured-policy.js'
 import { sessionIdForCreateKey } from '../sessions.js'
+import { REPOSITORY_TEST_PATH_EVIDENCE } from './cross-freeze-approval.js'
 import { lockCrossFreezeSource } from './cross-freeze-binding.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, prepareCrossFreezeImpactReview, restoreCrossFreezeImpactReview, verifyCrossFreezeImpactReview, type CrossFreezeImpactOutput } from './cross-freeze-impact-review.js'
 import type { ElaborationSessionResult } from './elaboration-types.js'
@@ -167,6 +168,22 @@ test('readonly Manager runner freezes original refs and every changed object in 
   assert.equal(evidence.trace.resultDigest, record?.structuredExecution?.resultDigest)
   assert.equal(evidence.binding.prior.operationId, f.input.source.operation.id)
   assert.equal(f.store.readOperation(f.input.source.operation.id).revision, f.input.source.operation.revision)
+})
+
+test('跨冻结影响范围按历史和当前各自的原规则逐字冷验', async t => {
+  const { input } = await fixture(t)
+  const legacy = { ...input, omittedTestPaths: ['registered.test.mjs'] }
+  const current = { ...legacy, testPathEvidence: REPOSITORY_TEST_PATH_EVIDENCE } satisfies Parameters<typeof prepareCrossFreezeImpactReview>[0]
+  const oldReview = prepareCrossFreezeImpactReview(legacy)
+  const newReview = prepareCrossFreezeImpactReview(current)
+  assert.deepEqual(oldReview.changedPaths, newReview.changedPaths)
+  assert.equal(oldReview.binding.testPathEvidence, undefined)
+  assert.equal(newReview.binding.testPathEvidence, REPOSITORY_TEST_PATH_EVIDENCE)
+  assert.notEqual(oldReview.request.requestKey, newReview.request.requestKey)
+  assert.deepEqual(restoreCrossFreezeImpactReview(legacy, oldReview.request.worktree), oldReview)
+  assert.deepEqual(restoreCrossFreezeImpactReview(current, newReview.request.worktree), newReview)
+  assert.throws(() => restoreCrossFreezeImpactReview(current, oldReview.request.worktree), /不匹配原材料/)
+  assert.throws(() => restoreCrossFreezeImpactReview(legacy, newReview.request.worktree), /不匹配原材料/)
 })
 
 test('requires exact path coverage and independent canonical result even outside the old read set', async t => {
