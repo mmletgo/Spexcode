@@ -2218,6 +2218,215 @@ function committedDraftFixture(f: Awaited<ReturnType<typeof fixture>>, request: 
   return nativeWorktreeResult(workspace, seed)
 }
 
+test('托管 Claude 作者额度失败正式归档后，P1 正式 retry 承接同冻结已提交草稿', async t => {
+  const { managedModel } = await import('../llm-manager-route.js')
+  const initial = { vendor: 'claude', model: 'fixture-first', kind: 'anthropic-messages', routeId: '1'.repeat(64) } as const
+  const successor = { ...initial, model: 'fixture-successor', routeId: '2'.repeat(64) } as const
+  const budget = { maxAttempts: 1, maxCalls: 16, maxRepairs: 0, timeoutMs: 120_000 }
+  const definitions = ['export', 'archive', 'import'].map(name => {
+    const upper = name.toUpperCase(), nodeId = `${name}-contract`, path = name === 'export' ? contractPath : `.spec/project/${name}/${nodeId}/spec.md`
+    const sourcePath = name === 'export' ? 'src/export.js' : `src/${name}/${name}.js`, testPath = `tests/${name}.test.mjs`
+    const source = original.replaceAll('export-job', `${name}-job`).replaceAll('EXPORT', upper).replaceAll('export-contract', nodeId)
+      .replaceAll('src/export.js', sourcePath).replaceAll('tests/export.test.mjs', testPath).replaceAll(`decision:${upper}-POLICY`, 'decision:EXPORT-POLICY')
+    return { upper, nodeId, path, sourcePath, testPath, source }
+  })
+  const extras = Object.fromEntries(definitions.slice(1).flatMap(item => [[item.path, item.source],
+    [item.sourcePath, readFileSync(new URL('src/export.js', fixturePath), 'utf8')],
+    [item.testPath, readFileSync(new URL('tests/export.test.mjs', fixturePath), 'utf8').replaceAll('EXPORT', item.upper).replaceAll('src/export.js', item.sourcePath)]]))
+  const verifications = definitions.map(item => {
+    const definition = parseContract({ nodeId: item.nodeId, path: item.path, source: item.source }).contract!.items.find(rule => rule.kind === 'VERIFY')!
+    assert.equal(definition.kind, 'VERIFY')
+    return { definition: { id: definition.id, command: definition.command, cwd: definition.cwd, timeoutMs: definition.timeoutMs },
+      environment: { version: 'trusted-test-v1' as const, image: 'node@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392',
+        platform: 'linux/arm64' as const, memoryBytes: 134217728, cpus: 1, pidsLimit: 64, scratchBytes: 16777216, logBytes: 131072 } }
+  })
+  const f = await fixture(t, budget, false, original, 'project', original, {
+    version: 'sync-coordinator-v2', direction: 'spec_to_code', sourcePaths: ['src'], agentWorkflow: 'native-worktree-v1',
+    targets: definitions.map(({ nodeId, path }) => ({ nodeId, path })), verifications,
+    mandatoryTests: definitions.map(item => ({ verificationId: `VERIFY-${item.upper}-01`, testPath: item.testPath, testId: `AC-${item.upper}-03` })),
+    partitionPolicy: { version: 'sync-partition-policy-v1', maxReadBytes: 524_288, maxParallel: 1 },
+  }, undefined, 'spec', managedModel(initial), false, extras)
+  const commonDir = f.input.source.commonDir, bin = join(f.parent, 'bin'), config = join(f.parent, 'claude-config')
+  const manager = join(bin, 'fixture-manager'), seedCapture = join(f.parent, 'retry-seed.json'), quotaClaim = join(f.parent, 'quota-claim.json')
+  const rpcLog = join(f.parent, 'manager.ndjson'), ownerOrder = join(f.parent, 'owner-order.json'), nativeLog = join(f.parent, 'native.ndjson')
+  const originalDraft = join(f.parent, 'original-draft.json'), editorCli = incrementalDraftCommand().cli
+  mkdirSync(bin); mkdirSync(config)
+  writeFileSync(join(bin, 'claude'), `#!${process.execPath}\nif (process.argv.includes('--version')) console.log('9.8.7 (Claude Code)'); else process.exit(2)\n`, { mode: 0o700 })
+  const drafts = Object.fromEntries(definitions.map(item => {
+    const { changes, applicability } = rows(item.source, item.path)
+    const output = { version: 'elaboration-target-rows-v3',
+      changes: changes.map(({ nodeId: _nodeId, path: _path, ...change }) => ({ ...change, targetIndex: 0, description: '正式归档的托管 Claude 作者原稿' })),
+      applicability: applicability.map(boundary => ({ ...boundary, affectedIds: [`REQ-${item.upper}-01`] })) }
+    return [item.nodeId, { output, id: `RULE-${item.upper}-05`, path: item.sourcePath }]
+  }))
+  const nativeRuntime = fileURLToPath(new URL('../../llm-manager/native-runtime.mjs', import.meta.url))
+  writeFileSync(manager, `#!${process.execPath}
+const fs = require('node:fs')
+const path = require('node:path')
+const { createHash } = require('node:crypto')
+const { execFileSync } = require('node:child_process')
+const { createInterface } = require('node:readline')
+const [, operation, action, , routeId, sessionId] = process.argv.slice(2)
+const quotaClaim = ${JSON.stringify(quotaClaim)}
+if (operation === '-m' && action === 'llm_manager.native_runtime') {
+  console.log(JSON.stringify({ version: 1, path: ${JSON.stringify(nativeRuntime)} }))
+} else if (action === 'rpc') {
+  const request = JSON.parse(fs.readFileSync(0, 'utf8'))
+  fs.appendFileSync(${JSON.stringify(rpcLog)}, JSON.stringify(request) + '\\n')
+  if (request.action !== 'reserve' && request.action !== 'settle') process.exit(2)
+  const original = fs.existsSync(quotaClaim) && JSON.parse(fs.readFileSync(quotaClaim, 'utf8'))
+  const settled = request.outcome === 'quota' && original?.sessionId === request.sessionId && original?.routeId === request.route.routeId
+  console.log(JSON.stringify({ ok: true, value: request.action === 'reserve' ? {} : { outcome: settled ? 'quota' : request.outcome === 'completed' ? 'completed' : 'stopped' } }))
+} else if (action === 'claude') {
+  const emit = event => console.log(JSON.stringify(event))
+  const inputStream = createInterface({ input: process.stdin })
+  inputStream.on('line', line => {
+    const input = JSON.parse(line)
+    if (input.type !== 'user') return
+    inputStream.close()
+    const session = input.session_id, uuid = input.uuid
+    const prompt = typeof input.message.content === 'string' ? input.message.content : input.message.content.map(part => part.text).join('')
+    const draft = /草稿文件=([^\\s；。]+)/.exec(prompt)?.[1]
+    const candidateReview = !draft && prompt.includes('候选范围及适用性:')
+    const owner = (draft || candidateReview) ? JSON.parse(prompt.split('任务:\\n')[1].split('\\n')[0]).targets[0].nodeId : null
+    const drafts = ${JSON.stringify(drafts)}, first = routeId === ${JSON.stringify(initial.routeId)}
+    const ownerOrder = ${JSON.stringify(ownerOrder)}, owners = fs.existsSync(ownerOrder) ? JSON.parse(fs.readFileSync(ownerOrder, 'utf8')) : []
+    if (first && draft && !owners.includes(owner)) { owners.push(owner); fs.writeFileSync(ownerOrder, JSON.stringify(owners)) }
+    const quota = Boolean(draft) && first && owner === owners[2]
+    if (draft) {
+      const existing = fs.existsSync(draft) ? fs.readFileSync(draft) : null
+      if (!first && owner === owners[2]) fs.writeFileSync(${JSON.stringify(seedCapture)}, existing ?? Buffer.from('<ABSENT>'))
+      const seed = execFileSync('/usr/bin/git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+      const editor = [${JSON.stringify(editorCli)}, 'internal', 'elaboration-draft', seed, path.basename(draft, '.json')]
+      const supplied = JSON.stringify(drafts[owner].output)
+      fs.writeFileSync(draft, supplied)
+      const revision = createHash('sha256').update(supplied).digest('hex')
+      try {
+        execFileSync(process.execPath, [...editor, 'apply'], { input: JSON.stringify({ revision }) })
+        execFileSync(process.execPath, [...editor, 'check'])
+      } catch (error) {
+        fs.appendFileSync(${JSON.stringify(nativeLog)}, JSON.stringify({ owner, failure: String(error), stdout: String(error.stdout), stderr: String(error.stderr) }) + '\\n')
+        throw error
+      }
+      if (quota) fs.copyFileSync(draft, ${JSON.stringify(originalDraft)})
+      execFileSync('/usr/bin/git', ['add', draft])
+      execFileSync('/usr/bin/git', ['commit', '--allow-empty', '-m', 'commit native fixture draft'])
+    }
+    const needsRepair = candidateReview && first && owner === owners[0]
+    const findings = needsRepair ? [{ kind: 'repair', code: 'fixture_business_repair', affectedIds: [drafts[owner].id],
+      message: '只修此分区独立业务问题', evidence: '核对冻结实现 ' + drafts[owner].path, decision: '保持原冻结授权与测试' }] : []
+    const value = draft ? { summary: '已正常提交草稿' } : { verdict: needsRepair ? 'repair' : 'accept', checkedBoundaries: ${JSON.stringify(ELABORATION_BOUNDARIES)}, findings }
+    fs.appendFileSync(${JSON.stringify(nativeLog)}, JSON.stringify({ owner, input: draft ? 'author' : 'review', routeId }) + '\\n')
+    const projects = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'fixture')
+    const history = [{ type: 'user', sessionId: session, uuid, parentUuid: null, promptId: 'fixture-prompt', message: input.message }]
+    if (!quota) history.push({ type: 'assistant', sessionId: session, uuid: 'fixture-final', parentUuid: uuid, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'final', name: 'StructuredOutput', input: value }] } })
+    fs.mkdirSync(projects, { recursive: true })
+    fs.writeFileSync(path.join(projects, session + '.jsonl'), history.map(row => JSON.stringify(row)).join('\\n') + '\\n')
+    emit({ type: 'system', subtype: 'init', session_id: session, model: 'fixture-native-model', tools: ['Read', 'Bash', 'StructuredOutput'] })
+    emit({ type: 'user', uuid, session_id: session, message: input.message })
+    if (quota) fs.writeFileSync(quotaClaim, JSON.stringify({ sessionId, routeId }))
+    emit({ type: 'result', subtype: 'success', session_id: session, user_message_uuid: uuid, user_message_uuids: [uuid], is_error: quota, ...(quota ? { api_error_status: 429 } : { structured_output: value }) })
+    process.exitCode = quota ? 1 : 0
+    process.stdin.unref()
+  })
+} else process.exit(2)
+`, { mode: 0o700 })
+  const previousCwd = process.cwd(); process.chdir(f.root); t.after(() => process.chdir(previousCwd))
+  for (const [name, value] of Object.entries({ PATH: `${bin}:${process.env.PATH ?? ''}`, CLAUDE_CONFIG_DIR: config,
+    SPEX_LLM_MANAGER_CONFIG: join(f.parent, 'manager.json'), SPEX_LLM_MANAGER_PYTHON: manager })) {
+    const previous = process.env[name]
+    process.env[name] = value
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous })
+  }
+  f.options.runner = undefined
+  let selectedRoute: import('../llm-manager-route.js').ManagedRoute = initial
+  f.options.nativeExecution = { resolveManagedRoute: async () => selectedRoute, pollMs: 2 }
+
+  const first = await runSyncOperation(f.store, f.operation.id, f.options)
+  const prior = f.store.readAttempt(first.operation.currentAttemptId!)
+  const results = (attempt: SyncAttempt) => attempt.checkpointRefs.map(ref => JSON.parse(readEvidence(commonDir, ref).toString()) as { stage: string; resultRef: BlobRef })
+  const locals = (attempt: SyncAttempt) => results(attempt).filter(item => item.stage.startsWith('partition:') && item.stage.endsWith(':elaboration'))
+    .map(item => ({ ...item, result: JSON.parse(readEvidence(commonDir, item.resultRef).toString()) as ElaborationResult }))
+  const originalLocals = locals(prior), materialOwner = originalLocals.find(item => item.result.failure?.code === 'provider_quota_exhausted')
+  const siblingApproval = originalLocals.find(item => item.result.reviewPassed)
+  assert.ok(materialOwner && siblingApproval, JSON.stringify({ failure: first.failure,
+    locals: originalLocals.map(item => ({ stage: item.stage, failure: item.result.failure, rounds: item.result.rounds.map(round => round.findings) })),
+    calls: existsSync(nativeLog) ? readFileSync(nativeLog, 'utf8') : undefined }))
+  assert.equal(originalLocals.length, 3)
+  assert.equal(prior.failure?.code, 'repair_budget_exhausted', '整轮失败来自兄弟分区的独审返修')
+  const originalResult = materialOwner.result
+  const originalSession = originalResult.failure?.sessionId
+  assert.equal(originalResult.failure?.code, 'provider_quota_exhausted', JSON.stringify(first.failure))
+  assert.ok(originalSession)
+  assert.equal(originalResult.reviewPassed, false)
+  assert.equal(originalResult.rounds[0].draft, undefined)
+  const oldDispatch = prior.dispatchPlans.find(dispatch => dispatch.session?.sessionId === originalSession)!
+  const quotaDispatch = managedQuotaDispatch(f.store, first.operation, prior, oldDispatch.key)
+  assert.equal(quotaDispatch?.failedSessionId, originalSession)
+  const resource = f.store.findResource(prior.id, oldDispatch.key)!
+  const nativePlan = JSON.parse(readEvidence(commonDir, resource.plan.planBlob).toString()) as NativeRunPlan
+  const record = readRecord(originalSession)!, oldExecution = record.structuredExecution!
+  assert.equal(record.archived, true); assert.equal(record.stopped, true)
+  assert.equal(existsSync(record.worktreePath), false)
+  const oldNativeRoot = oldExecution.claudeNative!.root
+  assert.equal(existsSync(join(oldNativeRoot, 'completed.json')), false)
+  const oldHistory = readFileSync(join(oldNativeRoot, 'public-history.json'))
+  const oldTerminal = readFileSync(join(oldNativeRoot, 'result.json'))
+  assert.equal(JSON.parse(oldTerminal.toString()).apiErrorStatus, 429)
+  const oldArchive = f.git('rev-parse', `refs/spex-archive/${originalSession}`)
+  const committed = f.git('rev-parse', `${oldArchive}^`)
+  const path = /草稿文件=([^\s；。]+)/.exec(nativePlan.request.prompt)![1]
+  assert.equal(f.git('diff', '--name-only', nativePlan.request.worktree!.baseCommit, committed), path)
+  assert.equal(f.git('rev-parse', `${oldArchive}^{tree}`), f.git('rev-parse', `${committed}^{tree}`))
+  const blob = readTree(commonDir, f.git('rev-parse', `${committed}^{tree}`)).find(entry => entry.path === path)!
+  const [, approvedOwner] = JSON.parse(readFileSync(ownerOrder, 'utf8')) as string[]
+  const bytes = readFileSync(originalDraft)
+  assert.deepEqual(readObject(commonDir, blob.oid), bytes)
+  const originalResource = JSON.stringify(resource), originalRecord = JSON.stringify(record), originalAttempt = JSON.stringify(prior)
+  const afterQuotaRpc = readFileSync(rpcLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as { action: string; outcome?: string; sessionId: string })
+  assert(afterQuotaRpc.some(request => request.action === 'settle' && request.outcome === 'quota' && request.sessionId === originalSession))
+
+  f.closeForRestart()
+  const protocol = openProtocol(join(f.parent, 'sync.sqlite')); t.after(() => protocol.close())
+  const store = new SyncStore(protocol, { readBlob: ref => readEvidence(commonDir, ref) }); f.useStore(store)
+  selectedRoute = successor
+  const ingressKey = 'managed-claude-author-quota-formal-retry'
+  let operation = store.admitAndEnqueue(await prepareSyncAdmission(f.input, f.plan, { ingressKey, rootCauseId: ingressKey,
+    retryOf: first.operation.id, model: managedModel(initial), origin: first.operation.origin, budget, managedRoot: f.managedRoot }))
+  operation = store.ackDispatch(f.input.source.repositoryId, operation.dispatchMessageId); f.useOperation(operation)
+  const retried = await runSyncOperation(store, operation.id, f.options)
+  assert.ok(existsSync(seedCapture), JSON.stringify(retried.failure))
+  const observed = readFileSync(seedCapture)
+  assert.equal(observed.equals(bytes), true, `后继作者须收到原 Git 稿，实际 ${observed.toString() === '<ABSENT>' ? '<ABSENT>' : contentHash(observed)}`)
+  const next = store.readAttempt(retried.operation.currentAttemptId!)
+  const material = results(next).find(item => item.stage === `${materialOwner.stage}:stopped-git-material-provenance`)
+  assert.ok(material)
+  const saved = JSON.parse(readEvidence(commonDir, material.resultRef).toString())
+  assert.equal(saved.approved, false)
+  assert.equal(saved.sourceKind, 'stopped_git_draft')
+  assert.equal(saved.resultCommit, committed)
+  assert.equal(saved.draftSha256, contentHash(bytes))
+  const finalLocal = results(next).find(item => item.stage === materialOwner.stage)!
+  const reviewed = JSON.parse(readEvidence(commonDir, finalLocal.resultRef).toString()) as ElaborationResult
+  assert.equal(reviewed.structurePassed, true)
+  assert.equal(reviewed.reviewPassed, true, JSON.stringify(reviewed.failure ?? reviewed.rounds.at(-1)?.findings))
+  const traces = reviewed.rounds.at(-1)!.traces
+  assert.deepEqual(traces.map(trace => trace.purpose), ['elaboration_generate', 'elaboration_review'])
+  assert.equal(new Set([originalSession, ...traces.map(trace => trace.sessionId)]).size, 3)
+  const newSibling = locals(next).find(item => item.stage === siblingApproval.stage)
+  assert.equal(newSibling?.resultRef.sha256, siblingApproval.resultRef.sha256)
+  const nativeCalls = readFileSync(nativeLog, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { owner: string; routeId: string })
+  assert.equal(nativeCalls.filter(call => call.owner === approvedOwner && call.routeId === successor.routeId).length, 0)
+  assert.equal(JSON.stringify(store.readAttempt(prior.id)), originalAttempt)
+  assert.equal(JSON.stringify(store.findResource(prior.id, oldDispatch.key)), originalResource)
+  assert.equal(JSON.stringify(readRecord(originalSession)), originalRecord)
+  assert.equal(f.git('rev-parse', `refs/spex-archive/${originalSession}`), oldArchive)
+  assert.deepEqual(readFileSync(join(oldNativeRoot, 'public-history.json')), oldHistory)
+  assert.deepEqual(readFileSync(join(oldNativeRoot, 'result.json')), oldTerminal)
+  assert.equal(existsSync(record.worktreePath), false)
+  assert.deepEqual(readFileSync(join(f.root, '.git/index')), f.index)
+})
+
 for (const scenario of ['exit-timeout', 'missing-launch', 'preterminal', 'preterminal-missing-stop', 'preterminal-foreign-cancel', 'preterminal-published',
   'periodic-observer', 'periodic-missing-stop', 'periodic-foreign-archive', 'periodic-missing-observation'] as const) test(`Grok P1 独审结算后只重审原Git候选 ${scenario}`, async t => {
   const preterminal = scenario.startsWith('preterminal'), missingLaunch = scenario === 'missing-launch'
