@@ -18,6 +18,8 @@ code:
 
 跨冻结准备结果可保存 `inheritedBuilder`，引用原操作、尝试和 prepared 检查点，以及当前等价证明摘要。最终候选使用 `inheritedBuilders` 记录各实际使用的局部引用，随同候选续审保留。构建者 trace 始终属于实际完成编辑与 Git 提交的原生会话。
 
+构建及局部候选独审的等价标记分别记录已排除的测试和源码路径。源码路径从 [[cross-freeze-source-scope]] 的正式已认证原件重建，候选边须覆盖其两端适用范围。
+
 GenerationInput可携nativeWorktree:true与明确stageTree；前者只由已冻结新workflow计划派生，后者让各分区继承同一个已审全局Spec overlay。files仍是核真的相关业务数据，不是读取授权；worktree builder结果不返回完整文件补丁，preparedChanges由真实Git diff导入并保持原CandidateChanges结构。无标记输入仅作历史协议和旧纯单测接缝，不改变新生产默认。
 
 模型调用期限沿 [[structured-session-runtime]] 原样传递，明确 null 不装调用计时器；生成与独审、完整读取及各自业务门禁保持。

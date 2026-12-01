@@ -46,6 +46,14 @@ function changesEmptyDirectory(commonDir: string, beforeTree: string, afterTree:
   return raw.toString('utf8').split('\0').some((record, index) => index % 2 === 0 && record.split(' ').includes(emptyTree))
 }
 
+export function crossFreezeGitPatch(commonDir: string, beforeTree: string, afterTree: string, paths?: readonly string[]): Buffer {
+  if (paths?.length === 0) return Buffer.alloc(0)
+  return objectGit(commonDir, [...(paths ? ['--literal-pathspecs'] : []), 'diff', '--binary', '--full-index', '--no-renames', '--no-relative',
+    '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', '-O/dev/null',
+    '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', '--no-indent-heuristic', '--unified=3', '--inter-hunk-context=0',
+    beforeTree, afterTree, '--', ...(paths ?? [])])
+}
+
 /** 提供两次冻结的精确 Git 差量，同提交只供程序核对等价性。 */
 export function deriveCrossFreezeProvenance(previous: InputSnapshot, current: InputSnapshot, options: { allowSameCommit?: true } = {}): CrossFreezeProvenance | null {
   const source = canonicalSnapshotSource(current.source), { commonDir } = source
@@ -66,10 +74,7 @@ export function deriveCrossFreezeProvenance(previous: InputSnapshot, current: In
   if (previous.immutableTree !== current.immutableTree
     && (!changes.length || changesEmptyDirectory(commonDir, previous.immutableTree, current.immutableTree))) return null
 
-  const patch = objectGit(commonDir, ['diff', '--binary', '--full-index', '--no-renames', '--no-relative',
-    '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', '-O/dev/null',
-    '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', '--no-indent-heuristic', '--unified=3', '--inter-hunk-context=0',
-    previous.immutableTree, current.immutableTree, '--'])
+  const patch = crossFreezeGitPatch(commonDir, previous.immutableTree, current.immutableTree)
   if (patch.length > MAX_EVIDENCE_BYTES || !isUtf8Text(patch)
     || (patch.length === 0) !== (changes.length === 0) || !hasOriginalHistory(source)) return null
   const body = {

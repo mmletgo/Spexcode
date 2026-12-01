@@ -55,14 +55,25 @@ export function addedVerificationTargetPaths(before: string, after: string, regi
   for (const [index, { id, module, selectors }] of current.targets.entries()) {
     const original = old.targets[index]
     if (original.id !== id || original.module !== module) return undefined
-    let matched = 0
-    for (const selector of selectors) {
-      if (selector === original.selectors[matched]) { matched++; continue }
-      const relative = selector.split('::')[0]
-      if (!isRepositoryPath(relative)) return undefined
-      additions.add(module === '.' ? relative : `${module}/${relative}`)
+    const addedPaths = (expandFile: boolean): string[] | undefined => {
+      let matched = 0
+      const paths: string[] = []
+      for (const selector of selectors) {
+        if (selector === original.selectors[matched]) { matched++; continue }
+        const relative = selector.split('::')[0]
+        if (!isRepositoryPath(relative)) return undefined
+        if (expandFile && selector === relative) {
+          const prefix = `${relative}::`
+          while (original.selectors[matched]?.startsWith(prefix) && original.selectors[matched].length > prefix.length)
+            matched++
+        }
+        paths.push(module === '.' ? relative : `${module}/${relative}`)
+      }
+      return matched === original.selectors.length ? paths : undefined
     }
-    if (matched !== original.selectors.length) return undefined
+    const paths = addedPaths(false) ?? addedPaths(true)
+    if (!paths) return undefined
+    for (const path of paths) additions.add(path)
   }
   return additions.size ? [...additions].sort() : undefined
 }

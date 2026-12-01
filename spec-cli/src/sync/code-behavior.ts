@@ -929,7 +929,7 @@ if (invalidCheckedPaths.length${reviewCoverage ? ' || missingCheckedPaths.length
 SPEX_P0_REVIEW_PATHS`
     if (previewRules) return behaviorApprovalRulesDigest(prompt, inputDigest, pendingAnalysis?.analysisDigest,
       purpose === 'code_behavior_review' && crossFreezeAuthor?.proof.version === 'code-behavior-identical-author-v1'
-        && crossFreezeAuthor.proof.inputs.omittedTestPaths ? worktree?.tree : undefined)
+        && (crossFreezeAuthor.proof.inputs.omittedTestPaths || crossFreezeAuthor.proof.inputs.omittedSourcePaths) ? worktree?.tree : undefined)
     const seed = draftMode ? stageWorktree(commonDir, input.snapshot.headCommit, overlayStageTree(commonDir, base!.tree, [{ path: binding.path.replace(/\.json$/, '.schema.json'), source: JSON.stringify(schema) }, ...(source === undefined ? [] : [{ path: binding.path, source }]), ...(contextSource === undefined ? [] : [{ path: contextPath, source: contextSource }])]), 'edit') : base
     const nativeSchema = draftMode ? DRAFT_RECEIPT_SCHEMA : schema
     const request = { root: input.snapshot.source.canonicalRoot, base: seed?.baseCommit ?? input.snapshot.headCommit, ...(seed ? { worktree: seed } : {}), requestKey, inputDigest, purpose, prompt, schema: nativeSchema, timeoutMs: input.timeoutMs, signal, model: syncModel(input), effort: 'high' as const, ...(frozenEntries?.length ? { frozenEntries } : {}) }

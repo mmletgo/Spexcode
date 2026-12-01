@@ -1,5 +1,6 @@
 import { Ajv } from 'ajv'
 import { isDeepStrictEqual } from 'node:util'
+import { crossFreezeGitPatch } from './cross-freeze-provenance.js'
 import type { CrossFreezeSource } from './cross-freeze-source.js'
 import type { ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace } from './elaboration-types.js'
 import { syncModel } from './model-selection.js'
@@ -30,6 +31,9 @@ type ImpactReviewInput = Pick<ElaborationSessionRequest, 'timeoutMs' | 'signal'>
   stage: 'p0' | 'p1'
   seed: StageWorktree
   readPaths?: readonly string[]
+  omittedTestPaths?: readonly string[]
+  omittedSourcePaths?: readonly string[]
+  sourceScopeRef?: BlobRef
 }
 
 type ReviewBinding = {
@@ -41,6 +45,9 @@ type ReviewBinding = {
   provenanceDigest: string
   seed: StageWorktree
   readPaths: string[]
+  omittedTestPaths?: string[]
+  omittedSourcePaths?: string[]
+  sourceScopeRef?: BlobRef
 }
 
 type Verdict = 'reuse' | 'affected'
@@ -98,7 +105,7 @@ function assertCurrentSeed(commonDir: string, seed: StageWorktree, headCommit: s
 }
 
 function impactFiles(input: ImpactReviewInput) {
-  const { operation, attemptId, source, prior, owner, stage, seed } = input
+  const { operation, attemptId, source, prior, owner, stage, seed, omittedTestPaths, omittedSourcePaths, sourceScopeRef } = input
   const { commonDir } = operation.input.source
   const { operation: oldOperation, provenance } = source, { digest, patch, ...delta } = provenance
   if (!source.legacyImpactEligible || oldOperation.id === operation.id || oldOperation.policyDigest !== operation.policyDigest
@@ -109,12 +116,19 @@ function impactFiles(input: ImpactReviewInput) {
     || prior.approvalRef && !prior.reviewer?.sessionId || prior.reviewer && !prior.reviewer.sessionId)
     throw new Error('影响复核缺少精确的双冻结来源、原候选或原审查身份')
 
+  const omitted = new Set([...(omittedTestPaths ?? []), ...(omittedSourcePaths ?? [])])
+  const changes = delta.changes.filter(change => !omitted.has(change.path))
+  if (delta.changes.length - changes.length !== omitted.size || !!omittedSourcePaths?.length !== !!sourceScopeRef)
+    throw new Error('影响复核的排除范围必须来自完整冻结差量和已认证的源码范围')
+  const changedPaths = changes.map(change => change.path)
   assertCurrentSeed(commonDir, seed, operation.input.headCommit)
   const binding: ReviewBinding = {
     version,
     current: { operationId: operation.id, attemptId, inputId: operation.input.id, policyDigest: operation.policyDigest },
     prior: { ...prior, operationId: oldOperation.id, inputId: oldOperation.input.id },
     owner, stage, provenanceDigest: digest, seed, readPaths: [...new Set(input.readPaths ?? [])].sort(),
+    ...(omittedTestPaths?.length ? { omittedTestPaths: [...omittedTestPaths].sort() } : {}),
+    ...(omittedSourcePaths?.length ? { omittedSourcePaths: [...omittedSourcePaths].sort(), sourceScopeRef } : {}),
   }
   const folder = `.spex-sync-drafts/cross-freeze-impact-${hash(binding)}`
   const seedEntries = readTree(commonDir, seed.tree)
@@ -125,35 +139,40 @@ function impactFiles(input: ImpactReviewInput) {
 
   const approvalFile = prior.approvalRef?.sha256 === prior.resultRef.sha256 ? 'candidate.json' : 'approval.json'
   const files = [
-    { path: `${folder}/review.json`, source: JSON.stringify({ ...binding, ...delta, digest, candidateFile: 'candidate.json', approvalFile: prior.approvalRef ? approvalFile : null }, null, 2) },
-    { path: `${folder}/changes.diff`, source: patch },
+    { path: `${folder}/review.json`, source: JSON.stringify({ ...binding, ...delta, changes, digest, candidateFile: 'candidate.json', approvalFile: prior.approvalRef ? approvalFile : null }, null, 2) },
+    { path: `${folder}/changes.diff`, source: omitted.size
+      ? crossFreezeGitPatch(commonDir, delta.previous.tree, delta.current.tree, changedPaths).toString('utf8') : patch },
     { path: `${folder}/candidate.json`, source: readReviewMaterial(commonDir, prior.resultRef) },
     ...(prior.approvalRef && approvalFile === 'approval.json' ? [{ path: `${folder}/approval.json`, source: readReviewMaterial(commonDir, prior.approvalRef) }] : []),
   ]
-  return { binding, files, seedEntries, folder }
+  return { binding, files, seedEntries, folder, changedPaths }
 }
 
 function impactRequest(input: ImpactReviewInput, material: ReturnType<typeof impactFiles>, worktree: StageWorktree): CrossFreezeImpactReview {
   const { operation, attemptId, source: { provenance }, stage, timeoutMs, signal } = input
   const { commonDir, canonicalRoot } = operation.input.source
-  const { binding, folder } = material
+  const { binding, folder, changedPaths } = material
   const inputDigest = hash({ binding, worktree })
   const requestKey = `sync:${attemptId}:${CROSS_FREEZE_IMPACT_PURPOSE}:${stage}:${inputDigest}`
   const prompt = [
     '独立复核旧候选对当前冻结分区的适用性。', STAGE_READING_INSTRUCTIONS,
     `读取 ${folder}/review.json、同目录 changes.diff 和引用的原候选及原批准文件。`,
-    '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查完整 changes 中的路径，包括旧读集之外的调用、共享依赖、契约、配置和测试发现。删除与新增分别报告。',
+    binding.omittedSourcePaths
+      ? '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查 changes 内剩余路径。程序已绑定 omittedSourcePaths 的正式源码影响范围及 omittedTestPaths 的局部依赖证据，无须逐路径输出。若发现其中任何路径仍影响本区，在 history 说明并给出 affected。'
+      : binding.omittedTestPaths
+      ? '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查 changes 内剩余路径，包括旧读集之外的调用、共享依赖、契约、配置和测试发现。删除与新增分别报告。omittedTestPaths 已由程序按当前分区核验，无须逐路径输出。发现这些测试实际影响本区时仍须给出 affected，并在 history 说明。'
+      : '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查完整 changes 中的路径，包括旧读集之外的调用、共享依赖、契约、配置和测试发现。删除与新增分别报告。',
     '每个 paths 条目写精确仓库路径、实际观察到的文件位置或符号及事实 evidence、对当前分区义务的理由 reason 和 verdict。即使无路径变化，history 也须给出实际检查的历史证据和适用理由。',
     '所有变化均已查明且旧候选仍适用时给 reuse；有变化影响本区或证据不足时给 affected，并写出具体影响。只读复核，常规阶段审批由当前操作决定。',
   ].join('\n')
   return {
     request: { root: canonicalRoot, base: worktree.baseCommit, worktree, requestKey, inputDigest, purpose: CROSS_FREEZE_IMPACT_PURPOSE, prompt,
-      schema: impactSchema(inputDigest, provenance.previous.commit, provenance.current.commit, provenance.changes.length), timeoutMs, model: syncModel(operation), signal },
-    binding, changedPaths: provenance.changes.map(change => change.path), commonDir,
+      schema: impactSchema(inputDigest, provenance.previous.commit, provenance.current.commit, changedPaths.length), timeoutMs, model: syncModel(operation), signal },
+    binding, changedPaths, commonDir,
   }
 }
 
-/** 以已认证的旧候选和完整差量冻结当前 owner 的只读 Native 请求。 */
+/** 以已认证的旧候选和完整差量冻结当前 owner 的只读范围及 Native 请求。 */
 export function prepareCrossFreezeImpactReview(input: ImpactReviewInput): CrossFreezeImpactReview {
   const material = impactFiles(input), { commonDir } = input.operation.input.source
   const worktree = stageWorktree(commonDir, input.seed.baseCommit, overlayStageTree(commonDir, input.seed.tree, material.files))
@@ -163,20 +182,27 @@ export function prepareCrossFreezeImpactReview(input: ImpactReviewInput): CrossF
 /** 冷读只接受原 stage 的精确额外文件和父提交，不重建或修改 Git 对象。 */
 export function restoreCrossFreezeImpactReview(input: ImpactReviewInput, worktree: StageWorktree): CrossFreezeImpactReview {
   const material = impactFiles(input), { commonDir } = input.operation.input.source
+  assertImpactWorktree(commonDir, input.seed, worktree, material.seedEntries, material.files)
+  return impactRequest(input, material, worktree)
+}
+
+export function assertImpactWorktree(
+  commonDir: string, seed: StageWorktree, worktree: StageWorktree,
+  seedEntries: ReturnType<typeof readTree>, files: readonly { path: string; source: string }[],
+): void {
   const exactCommit = objectGit(commonDir, ['rev-parse', '--verify', `${worktree.baseCommit}^{commit}`]).toString().trim()
   const actualTree = objectGit(commonDir, ['rev-parse', '--verify', `${worktree.baseCommit}^{tree}`]).toString().trim()
   const parents = objectGit(commonDir, ['rev-list', '--parents', '-n', '1', exactCommit]).toString().trim().split(' ')
   if (exactCommit !== worktree.baseCommit || actualTree !== worktree.tree || worktree.mode !== 'read'
-      || parents.length !== 2 || parents[1] !== input.seed.baseCommit)
+      || parents.length !== 2 || parents[1] !== seed.baseCommit)
     throw new Error('影响复核停止记录没有原阶段证据提交')
-  const expected = new Map(material.seedEntries.map(entry => [entry.path, { mode: entry.mode, digest: entry.digest }]))
-  for (const entry of material.files) expected.set(entry.path, { mode: '100644', digest: contentHash(entry.source) })
+  const expected = new Map(seedEntries.map(entry => [entry.path, { mode: entry.mode, digest: entry.digest }]))
+  for (const entry of files) expected.set(entry.path, { mode: '100644', digest: contentHash(entry.source) })
   const actual = readTree(commonDir, worktree.tree)
   if (actual.length !== expected.size || actual.some(entry => {
     const original = expected.get(entry.path)
     return !original || original.mode !== entry.mode || original.digest !== entry.digest
   })) throw new Error('影响复核的保留工作树不匹配原材料')
-  return impactRequest(input, material, worktree)
 }
 
 /** 认证已由调用者核实正式派发及资源的独立结论，并生成可保存的精确证据。 */

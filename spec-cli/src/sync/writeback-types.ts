@@ -32,6 +32,8 @@ type CodeBehaviorPriorAuthor = {
 export type CodeBehaviorApprovalInputs = {
   sourceTree: string; composedTree: string; taskDigest: string; analysisSchemaDigest: string
   omittedTestPaths?: readonly string[]
+  sourceScopeRef?: BlobRef
+  omittedSourcePaths?: readonly string[]
 }
 export type CodeBehaviorIdenticalAuthorProof = CodeBehaviorPriorAuthor & {
   version: 'code-behavior-identical-author-v1'; inputs: CodeBehaviorApprovalInputs; oldReviewInputDigest?: string

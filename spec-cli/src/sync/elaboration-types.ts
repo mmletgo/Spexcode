@@ -168,7 +168,7 @@ type ElaborationPriorAuthor = {
 export type ElaborationApprovalRequest = Pick<ElaborationSessionRequest, 'prompt' | 'schema' | 'worktree' | 'requestKey' | 'purpose' | 'inputDigest'>
 export type ElaborationCrossFreezeAuthorProof = ElaborationPriorAuthor & (
   | { version: 'elaboration-cross-freeze-author-v1'; impactReviewRef: BlobRef }
-  | { version: 'elaboration-identical-author-v1'; authorRequestRef: BlobRef; sourceTree: string; composedTree: string; omittedTestPaths?: readonly string[] }
+  | { version: 'elaboration-identical-author-v1'; authorRequestRef: BlobRef; sourceTree: string; composedTree: string; omittedTestPaths?: readonly string[]; sourceScopeRef?: BlobRef; omittedSourcePaths?: readonly string[] }
 )
 /** 仅由协调器认证、现读的原生作者原件及须保持独立的复核身份。 */
 export type ElaborationCrossFreezeAuthor = {

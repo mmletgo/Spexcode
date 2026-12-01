@@ -54,6 +54,7 @@ const scenarios = [
   { useBaseline: true, mainBranch: 'main', checkout: 'main', unchangedTree: true, newReviewRule: true },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'impact' },
   { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'equivalent', unchangedTree: true },
+  { useBaseline: true, mainBranch: 'main', checkout: 'main', retainedAuthor: 'mixed', unchangedTree: true },
 ] as const
 
 for (const scenario of scenarios) test(
@@ -64,7 +65,7 @@ for (const scenario of scenarios) test(
     : 'scopedOracle' in scenario ? '同一 HEAD 修改局部验收绑定仅重跑受影响分区'
     : 'sameCommitPolicy' in scenario ? '同一 HEAD 修改并发政策后直接承接原批准'
     : 'newReviewRule' in scenario ? '三次冻结沿用原作者与中间更新规则后完成的独审'
-    : 'retainedAuthor' in scenario ? `第三次冻结仅改变业务测试，复核承接的原作者 (${scenario.retainedAuthor})`
+    : 'retainedAuthor' in scenario ? `第三次冻结复核承接的原作者 (${scenario.retainedAuthor})`
     : 'unchangedTree' in scenario ? '不同 HEAD 下同一完整 Git 树直接承接原批准'
     : `configured=${scenario.mainBranch} checkout=${scenario.checkout} baseline=${scenario.useBaseline}`),
   async t => {
@@ -78,7 +79,8 @@ for (const scenario of scenarios) test(
   const sameCommitPolicy = 'sameCommitPolicy' in scenario
   const scopedOracle = 'scopedOracle' in scenario
   const newReviewRule = 'newReviewRule' in scenario
-  const scopedTestDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor === 'equivalent'
+  const mixedDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor === 'mixed'
+  const scopedTestDelta = 'retainedAuthor' in scenario && scenario.retainedAuthor !== 'impact'
   const canonicalCheckout = mainBranch === checkout
   assert.ok(process.env.SPEXCODE_TEST_HOME, '必须通过 test-home 隔离正式会话夹具')
   assert.equal(process.env.SPEX_SESSION_DATABASE_PATH, join(process.env.SPEXCODE_TEST_HOME, 'sessions.sqlite'))
@@ -111,7 +113,7 @@ for (const scenario of scenarios) test(
   write(importTest, 'import assert from "node:assert/strict"\nimport test from "node:test"\nimport { ImportService } from "../src/import.js"\ntest("import-oracle", () => assert.equal(ImportService.name, "ImportService"))\n')
   const registry = (selectors: string[]): string => 'export const suites = [{ id: "VERIFY-IMPORT-01", module: ".", targets: '
     + JSON.stringify(selectors) + ' }]\n'
-  if (scopedTestDelta) write(verificationRegistry, registry([importTest]))
+  if (scopedTestDelta) write(verificationRegistry, registry([mixedDelta ? `${importTest}::import-oracle` : importTest]))
   write('.spec/spexcode.json', JSON.stringify({ mainBranch, harnesses: [],
     ...(scopedTestDelta ? { sync: {
       version: 'sync-settings-v1', sourcePaths: ['src'], testPaths: ['tests'], readPaths: [verificationRegistry], facts: [],
@@ -180,18 +182,38 @@ for (const scenario of scenarios) test(
         const branch = 'codex/cross-freeze-fixture-' + sessionId, workspace = join(parent, sessionId)
         git(root, 'worktree', 'add', '-q', '-b', branch, workspace, seed.baseCommit)
         let owner: string, output: unknown
-        if (request.purpose === CROSS_FREEZE_IMPACT_PURPOSE) {
+        const impactFiles = request.purpose === CROSS_FREEZE_IMPACT_PURPOSE ? git(workspace, 'ls-files', '.spex-sync-drafts').split('\n') : []
+        const scopePath = impactFiles.find(path => path.endsWith('/scope.json'))
+        if (scopePath) {
+          assert.ok(mixedDelta && testDeltaAfter)
           assert.equal(seed.mode, 'read')
-          const materialPath = git(workspace, 'ls-files', '.spex-sync-drafts').split('\n').find(path => path.endsWith('/review.json'))!
+          const scope = JSON.parse(readFileSync(join(workspace, scopePath), 'utf8')) as { changes: { path: string }[]; previous: { commit: string } }
+          assert.equal(scope.previous.commit, testDeltaAfter.headCommit)
+          assert.deepEqual(scope.changes.map(change => change.path), [importSource])
+          owner = 'source-scope'
+          output = { inputDigest: request.inputDigest, paths: [{ path: importSource,
+            affectedOwners: [oldOwners.IMPORT], evidence: 'ImportService is used only in the import test and import contract.' }] }
+        } else if (request.purpose === CROSS_FREEZE_IMPACT_PURPOSE) {
+          assert.equal(seed.mode, 'read')
+          const materialPath = impactFiles.find(path => path.endsWith('/review.json'))!
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as
             CrossFreezeImpactEvidence['binding'] & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[] }
           owner = material.owner
-          const changedPaths = testDeltaAfter ? [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])] : unchangedTree ? [] : [importSource, importTest]
+          const scopedImpact = testDeltaAfter && mixedDelta && owner !== oldOwners.IMPORT
+          const changedPaths = testDeltaAfter ? [...(mixedDelta ? [importSource] : []),
+            ...(scopedImpact ? [] : [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])])] : unchangedTree ? [] : [importSource, importTest]
           assert.deepEqual(material.changes.map(change => change.path), changedPaths)
           const diff = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
           if (testDeltaAfter) {
             assert.equal(material.previous.commit, testDeltaAfter.headCommit)
-            assert.match(diff, /import-instance-oracle/)
+            if (scopedImpact) {
+              assert.deepEqual(material.omittedTestPaths, [importTest, verificationRegistry])
+              assert.doesNotMatch(diff, /import-instance-oracle|mandatory\.test/)
+              assert.match(diff, /changed import production/)
+            } else {
+              assert.equal(material.omittedTestPaths, undefined)
+              assert.match(diff, /import-instance-oracle/)
+            }
             assert.doesNotMatch(diff, /H2 import dependency/)
           } else if (unchangedTree) assert.equal(diff, '')
           else assert.match(diff, /H2 import dependency/)
@@ -654,11 +676,12 @@ for (const scenario of scenarios) test(
       ? 'code-behavior-cross-freeze-author-v1' : 'code-behavior-identical-author-v1')
     testDeltaAfter = currentInput
     write(importTest, readFileSync(join(root, importTest), 'utf8') + 'test("import-instance-oracle", () => assert.ok(new ImportService() instanceof ImportService))\n')
-    if (scopedTestDelta) write(verificationRegistry, registry([importTest, `${importTest}::import-instance-oracle`]))
-    commit('third freeze changes only a business test')
+    if (scopedTestDelta) write(verificationRegistry, registry(mixedDelta ? [importTest] : [importTest, `${importTest}::import-instance-oracle`]))
+    if (mixedDelta) write(importSource, 'export class ImportService { name = "changed import production" }\n')
+    commit('third freeze changes a business test and its verification selection')
     const finalInput = await captureInputSnapshot(root, { committed: true })
     assert.deepEqual(git(root, 'diff', '--name-only', currentInput.headCommit, finalInput.headCommit).split('\n'),
-      [importTest, ...(scopedTestDelta ? [verificationRegistry] : [])])
+      [...(mixedDelta ? [importSource] : []), importTest, ...(scopedTestDelta ? [verificationRegistry] : [])])
     reopen()
     active = await admit(finalInput, 'third-initial')
     interruptAfterWhole = true
@@ -668,9 +691,10 @@ for (const scenario of scenarios) test(
     const lastStages = stages(lastAttempt)
     const lastCalls = calls.filter(call => call.freeze === active.id)
     assert.deepEqual(lastCalls.filter(call => call.owner === unaffected).map(call => call.purpose),
-      scenario.retainedAuthor === 'equivalent' ? [] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
+      scenario.retainedAuthor !== 'impact' ? [] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
     assert.deepEqual(lastCalls.filter(call => call.owner === affected).map(call => call.purpose),
-      [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_analyze', 'code_behavior_review'])
+      mixedDelta ? ['code_behavior_analyze', 'code_behavior_review'] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_analyze', 'code_behavior_review'])
+    assert.equal(lastCalls.filter(call => call.owner === 'source-scope').length, mixedDelta ? 1 : 0)
     const whole = read<CodeBehaviorAnalysis>(lastStages.get('analysis')!.resultRef)
     const retained = whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysis
     assert.ok(retained?.reviewPassed)
@@ -681,11 +705,15 @@ for (const scenario of scenarios) test(
     assert.deepEqual(retained.crossFreezeAuthor.oldResultRef, currentStages.get(carriedKey)!.resultRef)
     assert.equal(retained.crossFreezeAuthor.oldInputId, oldInput.id)
     assert.equal(retained.crossFreezeAuthor.oldInputDigest, original.inputDigest)
-    if (scenario.retainedAuthor === 'equivalent') {
+    if (scenario.retainedAuthor !== 'impact') {
       assert.equal(retained.inheritedReview, true)
       assert.deepEqual(retained.traces[1], middleLocal.traces[1])
       assert.equal(retained.crossFreezeAuthor.version, 'code-behavior-identical-author-v1')
       assert.deepEqual(retained.crossFreezeAuthor.inputs.omittedTestPaths, [importTest, verificationRegistry])
+      if (mixedDelta) {
+        assert.deepEqual(retained.crossFreezeAuthor.inputs.omittedSourcePaths, [importSource])
+        assert.deepEqual(retained.crossFreezeAuthor.inputs.sourceScopeRef, lastStages.get('cross-freeze-source-scope')?.resultRef)
+      }
       assert.equal(lastStages.has(impactKey), false)
     } else {
       assert.equal(retained.inheritedReview, undefined)
@@ -719,15 +747,19 @@ for (const scenario of scenarios) test(
     reopen()
     const findResource = store.findResource.bind(store)
     const reserveDispatch = store.reserveDispatch.bind(store)
+    const scopeCall = lastCalls.find(call => call.owner === 'source-scope')
+    const scopeDispatch = scopeCall && lastAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === scopeCall.sessionId
+      && dispatch.purpose === CROSS_FREEZE_IMPACT_PURPOSE)
     const requiredProof = middleImpact
       ? { attemptId: currentAttempt.id, key: read<{ evidence: CrossFreezeImpactEvidence }>(middleImpact.resultRef).evidence.requestKey }
-      : { attemptId: oldAttempt.id, key: oldAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === original.traces[0].sessionId)!.key }
+      : scopeDispatch ? { attemptId: lastAttempt.id, key: scopeDispatch.key }
+        : { attemptId: oldAttempt.id, key: oldAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === original.traces[0].sessionId)!.key }
     const resource = findResource(requiredProof.attemptId, requiredProof.key)
     assert.ok(resource)
     assert.equal(resource.phase, 'removed')
     const checkpoint = read<NativeRunCheckpoint>(resource.checkpointRef)
     assert.ok(checkpoint.result)
-    const invalidResource = middleImpact ? null : {
+    const invalidResource = middleImpact || scopeDispatch ? null : {
       ...resource,
       checkpointRef: writeEvidence(commonDir, { ...checkpoint, result: { ...checkpoint.result, threadId: 'foreign-author-thread' } }),
     }
@@ -740,7 +772,7 @@ for (const scenario of scenarios) test(
     try {
       const cold = await runSyncOperation(store, active.id, options)
       assert.deepEqual(attempted, [])
-      assert.equal(cold.failure?.code, middleImpact ? 'cross_freeze_native_binding' : 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
+      assert.equal(cold.failure?.code, middleImpact || scopeDispatch ? 'cross_freeze_native_binding' : 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
       assert.equal(cold.operation.callsUsed, third.operation.callsUsed)
       assert.deepEqual(store.readAttempt(lastAttempt.id).dispatchPlans, lastAttempt.dispatchPlans)
       assert.deepEqual(stages(store.readAttempt(lastAttempt.id)).get('analysis'), lastStages.get('analysis'))
