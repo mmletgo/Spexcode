@@ -182,9 +182,20 @@ for (const scenario of scenarios) test(
         const branch = 'codex/cross-freeze-fixture-' + sessionId, workspace = join(parent, sessionId)
         git(root, 'worktree', 'add', '-q', '-b', branch, workspace, seed.baseCommit)
         let owner: string, output: unknown
-        if (request.purpose === CROSS_FREEZE_IMPACT_PURPOSE) {
+        const impactFiles = request.purpose === CROSS_FREEZE_IMPACT_PURPOSE ? git(workspace, 'ls-files', '.spex-sync-drafts').split('\n') : []
+        const scopePath = impactFiles.find(path => path.endsWith('/scope.json'))
+        if (scopePath) {
+          assert.ok(mixedDelta && testDeltaAfter)
           assert.equal(seed.mode, 'read')
-          const materialPath = git(workspace, 'ls-files', '.spex-sync-drafts').split('\n').find(path => path.endsWith('/review.json'))!
+          const scope = JSON.parse(readFileSync(join(workspace, scopePath), 'utf8')) as { changes: { path: string }[]; previous: { commit: string } }
+          assert.equal(scope.previous.commit, testDeltaAfter.headCommit)
+          assert.deepEqual(scope.changes.map(change => change.path), [importSource])
+          owner = 'source-scope'
+          output = { inputDigest: request.inputDigest, paths: [{ path: importSource,
+            affectedOwners: [oldOwners.IMPORT], evidence: 'ImportService is used only in the import test and import contract.' }] }
+        } else if (request.purpose === CROSS_FREEZE_IMPACT_PURPOSE) {
+          assert.equal(seed.mode, 'read')
+          const materialPath = impactFiles.find(path => path.endsWith('/review.json'))!
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as
             CrossFreezeImpactEvidence['binding'] & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[] }
           owner = material.owner
@@ -680,9 +691,10 @@ for (const scenario of scenarios) test(
     const lastStages = stages(lastAttempt)
     const lastCalls = calls.filter(call => call.freeze === active.id)
     assert.deepEqual(lastCalls.filter(call => call.owner === unaffected).map(call => call.purpose),
-      scenario.retainedAuthor === 'equivalent' ? [] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
+      scenario.retainedAuthor !== 'impact' ? [] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review'])
     assert.deepEqual(lastCalls.filter(call => call.owner === affected).map(call => call.purpose),
-      [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_analyze', 'code_behavior_review'])
+      mixedDelta ? ['code_behavior_analyze', 'code_behavior_review'] : [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_analyze', 'code_behavior_review'])
+    assert.equal(lastCalls.filter(call => call.owner === 'source-scope').length, mixedDelta ? 1 : 0)
     const whole = read<CodeBehaviorAnalysis>(lastStages.get('analysis')!.resultRef)
     const retained = whole.partitionEvidence?.find(item => item.partitionId === unaffected)?.analysis
     assert.ok(retained?.reviewPassed)
@@ -693,11 +705,15 @@ for (const scenario of scenarios) test(
     assert.deepEqual(retained.crossFreezeAuthor.oldResultRef, currentStages.get(carriedKey)!.resultRef)
     assert.equal(retained.crossFreezeAuthor.oldInputId, oldInput.id)
     assert.equal(retained.crossFreezeAuthor.oldInputDigest, original.inputDigest)
-    if (scenario.retainedAuthor === 'equivalent') {
+    if (scenario.retainedAuthor !== 'impact') {
       assert.equal(retained.inheritedReview, true)
       assert.deepEqual(retained.traces[1], middleLocal.traces[1])
       assert.equal(retained.crossFreezeAuthor.version, 'code-behavior-identical-author-v1')
       assert.deepEqual(retained.crossFreezeAuthor.inputs.omittedTestPaths, [importTest, verificationRegistry])
+      if (mixedDelta) {
+        assert.deepEqual(retained.crossFreezeAuthor.inputs.omittedSourcePaths, [importSource])
+        assert.deepEqual(retained.crossFreezeAuthor.inputs.sourceScopeRef, lastStages.get('cross-freeze-source-scope')?.resultRef)
+      }
       assert.equal(lastStages.has(impactKey), false)
     } else {
       assert.equal(retained.inheritedReview, undefined)
@@ -716,10 +732,6 @@ for (const scenario of scenarios) test(
       assert.equal(impact.output.history.previousCommit, currentInput.headCommit)
       assert.equal(impact.output.history.currentCommit, finalInput.headCommit)
       assert.equal(impact.verdict, 'reuse')
-      if (mixedDelta) {
-        assert.deepEqual(impact.binding.omittedTestPaths, [importTest, verificationRegistry])
-        assert.deepEqual(impact.output.paths.map(path => path.path), [importSource])
-      }
       const originalDraft = oldContinuation.drafts.code_behavior_analyze!
       assert.deepEqual(impactMaterials.get(impact.trace.sessionId), Buffer.from(readStageDraft(commonDir, originalDraft, originalDraft)))
     }
@@ -735,15 +747,19 @@ for (const scenario of scenarios) test(
     reopen()
     const findResource = store.findResource.bind(store)
     const reserveDispatch = store.reserveDispatch.bind(store)
+    const scopeCall = lastCalls.find(call => call.owner === 'source-scope')
+    const scopeDispatch = scopeCall && lastAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === scopeCall.sessionId
+      && dispatch.purpose === CROSS_FREEZE_IMPACT_PURPOSE)
     const requiredProof = middleImpact
       ? { attemptId: currentAttempt.id, key: read<{ evidence: CrossFreezeImpactEvidence }>(middleImpact.resultRef).evidence.requestKey }
-      : { attemptId: oldAttempt.id, key: oldAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === original.traces[0].sessionId)!.key }
+      : scopeDispatch ? { attemptId: lastAttempt.id, key: scopeDispatch.key }
+        : { attemptId: oldAttempt.id, key: oldAttempt.dispatchPlans.find(dispatch => dispatch.session?.sessionId === original.traces[0].sessionId)!.key }
     const resource = findResource(requiredProof.attemptId, requiredProof.key)
     assert.ok(resource)
     assert.equal(resource.phase, 'removed')
     const checkpoint = read<NativeRunCheckpoint>(resource.checkpointRef)
     assert.ok(checkpoint.result)
-    const invalidResource = middleImpact ? null : {
+    const invalidResource = middleImpact || scopeDispatch ? null : {
       ...resource,
       checkpointRef: writeEvidence(commonDir, { ...checkpoint, result: { ...checkpoint.result, threadId: 'foreign-author-thread' } }),
     }
@@ -756,7 +772,7 @@ for (const scenario of scenarios) test(
     try {
       const cold = await runSyncOperation(store, active.id, options)
       assert.deepEqual(attempted, [])
-      assert.equal(cold.failure?.code, middleImpact ? 'cross_freeze_native_binding' : 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
+      assert.equal(cold.failure?.code, middleImpact || scopeDispatch ? 'cross_freeze_native_binding' : 'cross_freeze_approval_binding', JSON.stringify(cold.failure))
       assert.equal(cold.operation.callsUsed, third.operation.callsUsed)
       assert.deepEqual(store.readAttempt(lastAttempt.id).dispatchPlans, lastAttempt.dispatchPlans)
       assert.deepEqual(stages(store.readAttempt(lastAttempt.id)).get('analysis'), lastStages.get('analysis'))

@@ -73,6 +73,7 @@ export function behaviorApprovalTaskDigest(task: Record<string, unknown>, projec
 export function approvalTestProjection(
   before: InputSnapshot, after: InputSnapshot, oldScope: TestDependencyScope, scope: TestDependencyScope, approved: unknown,
   reviewedPaths: readonly string[] = [], mode: 'equivalence' | 'impact' = 'equivalence',
+  provenSourcePaths?: ReadonlySet<string>,
 ): TestProjection | undefined {
   const previous = verifySnapshot(before), current = verifySnapshot(after)
   const changes = actualTreeDiff(previous, current)
@@ -110,12 +111,13 @@ export function approvalTestProjection(
     localPaths.has(path) || explicitlyBound(path) || reviewedPaths.includes(path)
       || evidence.includes(path) || evidence.includes(posix.basename(path))
   const paths = new Set(changes.filter(({ path, preMode, postMode }) => {
-    if (preMode === '120000' || postMode === '120000' || coveredPath(path, roles.sourcePaths)) return false
+    if (preMode === '120000' || postMode === '120000') return false
     if (mode === 'impact') {
       // A literal Git pathspec also selects descendants when a file becomes a directory.
       for (let parent = posix.dirname(path); parent !== '.'; parent = posix.dirname(parent))
         if (changed.has(parent)) return false
     }
+    if (coveredPath(path, roles.sourcePaths)) return provenSourcePaths?.has(path) === true && !localTest(path)
     const ids = mandatory.get(path)
     if (!ids) return coveredPath(path, roles.testPaths) && !localTest(path)
     if (explicitlyBound(path)) return false

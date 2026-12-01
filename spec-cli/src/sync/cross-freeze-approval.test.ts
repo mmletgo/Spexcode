@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { behaviorApprovalRulesDigest, candidateReviewApprovalDigest, unrelatedReviewSpecPaths } from './cross-freeze-approval.js'
+import { sourceImpactOwners } from './cross-freeze-source-scope.js'
 import type { ElaborationSessionRequest } from './elaboration-types.js'
 import type { CandidateRef } from './operation-types.js'
 import type { SyncPartition, SyncPartitionPlan } from './partitioning.js'
@@ -44,6 +45,22 @@ test('P0 批准的规则摘要包括 Git 草稿和审查预检指令', () => {
   const original = behaviorApprovalRulesDigest(prompt('input-old', 'analysis-old', 'verify every changed path'), 'input-old', 'analysis-old')
   assert.equal(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify every changed path'), 'input-new', 'analysis-new'), original)
   assert.notEqual(behaviorApprovalRulesDigest(prompt('input-new', 'analysis-new', 'verify caller and test assertions'), 'input-new', 'analysis-new'), original)
+})
+
+test('源码影响同时覆盖旧调用链、新调用链和原审查未列出的直接归属', () => {
+  const module = 'src/shared/handler.js'
+  const owner = (id: string, sourcePaths: string[] = []): SyncPartition => ({ id, intentNodeId: 'example', targets: [],
+    readPaths: [], writePaths: [], sourcePaths, changedPaths: [], contextNodeIds: [], contractIds: [], flowIds: [],
+    readBytes: 0, readLimitBytes: 1024, oversizedReads: [] })
+  const plan = (...dependencies: SyncPartitionPlan['dependencies']): SyncPartitionPlan => ({
+    version: 'sync-partitions-v1', digest: 'fixture', expectedPaths: [],
+    partitions: [owner('handler', ['src/shared']), owner('former'), owner('current'), owner('transitive'), owner('unrelated')], dependencies,
+  })
+  const dependency = (from: string, to: string) => ({ from, to, paths: [], contractIds: [] })
+  const old = plan(dependency('former', 'handler'))
+  const current = plan(dependency('transitive', 'current'), dependency('current', 'handler'))
+  assert.deepEqual([...sourceImpactOwners(module, [], [old, current])].sort(), ['current', 'former', 'handler', 'transitive'])
+  assert.deepEqual([...sourceImpactOwners('src/isolated.js', [], [old, current])], [])
 })
 
 test('测试改动带来外区 Spec 候选变化时，P2 的独立依赖边保留原审', t => {

@@ -15,6 +15,7 @@ import type { CrossFreezeSource } from './cross-freeze-source.js'
 import { lockCrossFreezeSource } from './cross-freeze-binding.js'
 import { frozenSyncCanonicalBranch } from './settings.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCrossFreezeImpactReview, restoreCrossFreezeImpactReview, verifyCrossFreezeImpactReview, type CrossFreezeImpactEvidence, type CrossFreezeImpactReview } from './cross-freeze-impact-review.js'
+import { sourceImpactOwners, sourceScopeChanges, sourceScopeRequest, verifySourceScope, type SourceScope, type SourceScopeInput } from './cross-freeze-source-scope.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
 import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, unrelatedReviewSpecPaths, type TestProjection } from './cross-freeze-approval.js'
@@ -1165,6 +1166,9 @@ function inheritedImplementationPlan(
   const locked = findLockedCrossFreezeSource(store, operation, marker?.bindingRef, 'approved-expansion')?.selected
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
+  const sourceScope = !marker || marker.sourceScopeRef ? readSourceScope(store, operation, locked, marker?.sourceScopeRef) : null
+  if (marker?.sourceScopeRef && !sourceScope) return null
+  const sourcePaths = omittedSources(sourceScope, [context.partitionId])
   const prompt = request.prompt.split('\n任务:\n')
   if (prompt.length !== 2
     || objectGit(commonDir, ['rev-list', '--parents', '-n', '1', request.worktree.baseCommit]).toString().trim() !== `${request.worktree.baseCommit} ${operation.input.headCommit}`
@@ -1182,7 +1186,7 @@ function inheritedImplementationPlan(
     const oldPartition = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result.partitions.find(item => item.id === context.partitionId)
     const scope = { readPaths: context.files.map(([path]) => path), sourcePaths: proposal.paths, changedPaths: [] }
     const projection = treeChanged && oldPartition && old.origin === 'initial' && operation.origin === 'initial'
-      ? approvalTestProjection(old.input, operation.input, oldPartition, scope, { specs: context.specs, contracts: context.contracts }) : undefined
+      ? approvalTestProjection(old.input, operation.input, oldPartition, scope, { specs: context.specs, contracts: context.contracts }, [], 'equivalence', sourcePaths) : undefined
     const sameTree = (before: string, after: string): boolean => before === after || !!projection
       && behaviorApprovalTreeDigest(before, projection) === behaviorApprovalTreeDigest(after, projection)
     if (treeChanged && (!projection || !sameTree(composed, basis.composedTree))) continue
@@ -1203,11 +1207,12 @@ function inheritedImplementationPlan(
     const index = writerPlan.writers.findIndex(writer => writer.partitionId === context.partitionId)
     if (index < 0 || writerPlan.writers.filter(writer => writer.partitionId === context.partitionId).length !== 1
       || canonical(proposal.paths) !== canonical(writerPlan.writers[index].paths)
-      || canonical(proposal.trace) !== canonical(writerPlan.traces[index])) return null
+      || canonical(proposal.trace) !== canonical(writerPlan.traces[index])
+      || sourceScope && !independentSourceScope(sourceScope, proposal.trace)) return null
     const nativeKey = `sync:${prior.id}:generation:partition:${context.partitionId}:implementation_plan`
     const proof: ImplementationPlanInheritance = { version: 'implementation-plan-inheritance-v1', bindingRef: locked.bindingRef,
       fromOperationId: old.id, fromAttemptId: prior.id, resultRef: writeEvidence(commonDir, proposal),
-      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}) }
+      ...codeProjectionFields(projection, sourcePaths, sourceScope) }
     if (marker && canonical(marker) !== canonical(proof)) return null
     if (proposal.inheritedPlan) {
       const previous = stage<ImplementationPlanBasis>(store, old, prior, `${key}:input`, 'automatic', checkpoints)
@@ -1287,6 +1292,9 @@ async function inheritedGenerationBuilder(
   if (!locked) return null
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const reviewKey = `partition:${partitionId}:candidate-review`
+  const sourceScope = !marker || marker.sourceScopeRef ? readSourceScope(store, operation, locked, marker?.sourceScopeRef) : null
+  if (marker?.sourceScopeRef && !sourceScope) return null
+  const sourcePaths = omittedSources(sourceScope, [partitionId], undefined, plan)
   const localPlan = (plan: SyncPartitionPlan, partition: SyncPartition, projection?: TestProjection) =>
     ({ partition: approvalPartitionBasis(partition, projection), dependencies: plan.dependencies.filter(edge => edge.from === partitionId || edge.to === partitionId) })
   for (const prior of [...locked.source.attempts].reverse()) {
@@ -1298,13 +1306,14 @@ async function inheritedGenerationBuilder(
     if (!aggregate?.candidateValidated || !aggregate.reviewPassed || !aggregate.candidate || !oldPlan || !oldLocal || !oldBuilder || !oldReviewInput) continue
     const { result } = oldBuilder, trace = result.traces[0]
     if (result.status !== 'prepared' || result.failure || !result.preparedChanges || trace?.purpose !== 'code_generate'
-      || result.traces.length !== 1 || aggregate.traces.filter(item => canonical(item) === canonical(trace)).length !== 1) return null
+      || result.traces.length !== 1 || aggregate.traces.filter(item => canonical(item) === canonical(trace)).length !== 1
+      || sourceScope && !independentSourceScope(sourceScope, trace)) return null
     const oldReview = restoreGenerationInput(oldReviewInput), { reviewRepair: _reviewRepair, ...builder } = oldReview
     const builderInput = { ...builder, requestKey: `sync:${prior.id}:generation:partition:${partitionId}` }
     const treeChanged = old.input.immutableTree !== input.snapshot.immutableTree
     const projection = treeChanged && old.origin === 'initial' && operation.origin === 'initial'
       ? approvalTestProjection(old.input, input.snapshot, generationTestScope(oldReview), generationTestScope(input),
-        { oldReview: oldReview.elaboratedSpecs, current: input.elaboratedSpecs, changes: result.preparedChanges.changes }) : undefined
+        { oldReview: oldReview.elaboratedSpecs, current: input.elaboratedSpecs, changes: result.preparedChanges.changes }, [], 'equivalence', sourcePaths) : undefined
     const projectionDigest = generationBuilderApprovalDigest(input, request, projection)
     if (!projectionDigest || treeChanged && !projection || canonical(localPlan(oldPlan, oldLocal, projection)) !== canonical(localPlan(plan, local, projection))) continue
     if (canonical(oldReview.snapshot) !== canonical(old.input) || canonical(oldReview.composed) !== canonical(prior.composedInput)
@@ -1333,7 +1342,7 @@ async function inheritedGenerationBuilder(
       || !generationBuilderChangesMatch(aggregate.candidate, commonDir, result.preparedChanges)) return null
     const proof: GenerationBuilderInheritance = { version: 'generation-builder-inheritance-v1', bindingRef: locked.bindingRef,
       fromOperationId: old.id, fromAttemptId: prior.id, resultRef: oldBuilder.resultRef, projectionDigest,
-      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}) }
+      ...codeProjectionFields(projection, sourcePaths, sourceScope) }
     if (marker && canonical(proof) !== canonical(marker)) return null
     return { proof, request: original, native, trace }
   }
@@ -1691,6 +1700,11 @@ function inheritedCandidateReview(
   const old = locked.source.operation, commonDir = operation.input.source.commonDir
   const policy = JSON.parse(readEvidence(commonDir, old.planBlob!).toString()) as SyncCoordinatorPlan
   const canInferReadOnly = policy.version === 'sync-coordinator-v2' && policy.direction === 'code_to_spec'
+  const unit = key.slice('partition:'.length, -':candidate-review'.length)
+  const owners = unit.startsWith('edge:') ? unit.split(':').slice(1) : [unit]
+  const sourceScope = !marker || marker.sourceScopeRef ? readSourceScope(store, operation, locked, marker?.sourceScopeRef) : null
+  if (marker?.sourceScopeRef && !sourceScope) return null
+  const sourcePaths = omittedSources(sourceScope, owners, undefined, plan)
   for (const prior of [...locked.source.attempts].reverse()) {
     const aggregate = partitionStage<SavedGeneration>(store, old, prior, 'generation')?.result
     const oldPlan = reviewPlanStage(store, old, prior, 'candidate-partition-plan')?.result
@@ -1705,17 +1719,18 @@ function inheritedCandidateReview(
     const sameTree = oldCandidate.tree === candidate.tree && oldCandidate.baseTree === candidate.baseTree
     const projection = !sameTree && old.origin === 'initial' && operation.origin === 'initial'
       ? approvalTestProjection(old.input, input.snapshot, oldScope, scope,
-        { previous: previousInput.elaboratedSpecs, current: input.elaboratedSpecs }) : undefined
+        { previous: previousInput.elaboratedSpecs, current: input.elaboratedSpecs }, [], 'equivalence', sourcePaths) : undefined
     if (!sameTree && !projection) continue
     const approved = completedCandidateReviewSource(store, old, prior, key, oldCandidate, oldPlan, previousInput, undefined, false, cache, readRecord)
-    if (!approved || approved.result.traces.some(trace => builders.some(builder => builder.sessionId === trace.sessionId || builder.threadId === trace.threadId || builder.turnId === trace.turnId))) continue
+    if (!approved || sourceScope && !independentSourceScope(sourceScope, ...approved.result.traces)
+      || approved.result.traces.some(trace => builders.some(builder => builder.sessionId === trace.sessionId || builder.threadId === trace.threadId || builder.turnId === trace.turnId))) continue
     const currentRequest = generationReviewRequest(input, candidate, true, specWritePaths, cache, sameTree ? approved.request.worktree : undefined).request
     const unrelatedSpecs = projection ? unrelatedReviewSpecPaths(key, oldPlan, plan, oldScope, scope, oldCandidate, candidate, projection) : []
     const projectionDigest = candidateReviewApprovalDigest(currentRequest, candidate, specWritePaths, projection, unrelatedSpecs)
     if (!projectionDigest || projectionDigest !== candidateReviewApprovalDigest(approved.request, oldCandidate, oldWritePaths, projection, unrelatedSpecs)) continue
     const inheritance: CandidateReviewInheritance = { version: 'candidate-review-inheritance-v1', bindingRef: locked.bindingRef,
       fromOperationId: approved.operation.id, fromAttemptId: approved.attempt.id, resultRef: approved.resultRef, projectionDigest,
-      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}), ...(unrelatedSpecs.length ? { omittedUnrelatedSpecPaths: unrelatedSpecs } : {}) }
+      ...codeProjectionFields(projection, sourcePaths, sourceScope), ...(unrelatedSpecs.length ? { omittedUnrelatedSpecPaths: unrelatedSpecs } : {}) }
     if (marker && canonical(inheritance) !== canonical(marker)) continue
     return { result: { ...approved.result, candidate, inputId: input.snapshot.id, inputDigest: currentRequest.inputDigest,
       inheritedReview: inheritance, p2SpecWritePaths: [...specWritePaths] }, request: currentRequest }
@@ -2701,6 +2716,7 @@ type CrossFreezeImpactRetry = {
   authorRef: BlobRef
   currentInputDigest: string
   checkpointRef: BlobRef
+  sourceScopeRef?: BlobRef
 }
 
 function matchesCrossFreezeImpactRetry(
@@ -2914,6 +2930,96 @@ function findLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation,
   return null
 }
 
+type SavedSourceScope = {
+  bindingRef: BlobRef; seed: StageWorktree; worktree: StageWorktree
+  timeoutMs: ElaborationSessionRequest['timeoutMs']; trace: ElaborationTrace; output: unknown
+}
+type ScopedSources = { ref: BlobRef; paths: SourceScope; trace: ElaborationTrace; owners: ReadonlySet<string> }
+const sourceScopeStage = 'cross-freeze-source-scope'
+const scopeOwners = (basis: Pick<SourceScopeInput, 'current' | 'previous'>): Set<string> =>
+  new Set(basis.current.partitions.map(owner => owner.id).filter(id => basis.previous.partitions.some(owner => owner.id === id)))
+
+function sourceScopeBasis(
+  store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, selected: NonNullable<ReturnType<typeof readLockedCrossFreezeSource>>,
+): Omit<SourceScopeInput, 'seed' | 'timeoutMs'> | null {
+  const { source, bindingRef } = selected
+  if (!source.legacyImpactEligible || operation.origin !== 'initial' || source.operation.origin !== 'initial'
+    || !sourceScopeChanges(operation.input, source.provenance).length) return null
+  const current = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result
+  if (!current) return null
+  for (const prior of [...source.attempts].reverse()) {
+    const previous = partitionStage<SyncPartitionPlan>(store, source.operation, prior, 'partition-plan')?.result
+    if (previous) return { operation, attemptId: attempt.id, bindingRef, provenance: source.provenance, previous, current }
+  }
+  return null
+}
+
+function readSourceScope(
+  store: SyncStore, operation: SyncOperation, selected: NonNullable<ReturnType<typeof readLockedCrossFreezeSource>>,
+  ref?: BlobRef, readNativeRecord: (id: string) => NativeRunRecord | null = readRecord,
+): ScopedSources | null {
+  for (const owner of crossFreezeRetryOwners(store, operation, 'approved-expansion')) {
+    for (const attempt of store.listAttempts(owner.id).reverse()) {
+      const original = partitionStage<SavedSourceScope>(store, owner, attempt, sourceScopeStage)
+      if (!original || ref && original.resultRef.sha256 !== ref.sha256 || original.result.bindingRef.sha256 !== selected.bindingRef.sha256) continue
+      const basis = sourceScopeBasis(store, owner, attempt, selected)
+      const { seed, worktree, timeoutMs, trace, output } = original.result
+      const { commonDir } = owner.input.source
+      if (!basis || seed.tree !== attempt.composedInput?.tree
+        || objectGit(commonDir, ['rev-parse', `${seed.baseCommit}^{tree}`]).toString().trim() !== seed.tree
+        || objectGit(commonDir, ['rev-parse', `${seed.baseCommit}^@`]).toString().trim() !== owner.input.headCommit)
+        fail('cross_freeze_native_binding', '保留的源码影响范围缺少原分区计划或冻结树')
+      const input = { ...basis, seed, timeoutMs }
+      const prepared = sourceScopeRequest(input, worktree)
+      const result = prepared && store.findResource(attempt.id, prepared.request.requestKey)
+        && completedNativeStageResult(store, owner, attempt, prepared.request, trace, output, '', undefined, readNativeRecord)
+      if (!prepared || !result) fail('cross_freeze_native_binding', '保留的源码影响范围缺少原 Native 结算')
+      return { ref: original.resultRef, paths: verifySourceScope(input, prepared, result), trace, owners: scopeOwners(basis) }
+    }
+  }
+  return null
+}
+
+function omittedSources(scope: ScopedSources | null, owners: readonly string[], previous: readonly string[] = [], plan?: SyncPartitionPlan): Set<string> {
+  const paths = new Set(previous)
+  if (!scope || owners.some(owner => !scope.owners.has(owner))) return paths
+  for (const [path, { affected }] of scope.paths) {
+    const current = plan ? sourceImpactOwners(path, affected, [plan]) : affected
+    if (owners.some(owner => current.has(owner))) paths.delete(path)
+    else paths.add(path)
+  }
+  return paths
+}
+
+const independentSourceScope = (scope: ScopedSources, ...prior: NativeSessionRef[]): boolean => prior.every(trace =>
+  trace.sessionId !== scope.trace.sessionId && trace.threadId !== scope.trace.threadId && trace.turnId !== scope.trace.turnId)
+
+function codeProjectionFields(projection: TestProjection | undefined, sourcePaths: ReadonlySet<string>, scope: ScopedSources | null) {
+  if (!projection) return {}
+  const omittedTestPaths = [...projection.paths].filter(path => !sourcePaths.has(path))
+  const omittedSourcePaths = [...projection.paths].filter(path => sourcePaths.has(path))
+  return { ...(omittedTestPaths.length ? { omittedTestPaths } : {}),
+    ...(omittedSourcePaths.length ? { omittedSourcePaths, ...(scope ? { sourceScopeRef: scope.ref } : {}) } : {}) }
+}
+
+function unchangedSourceProof(before: InputSnapshot, after: InputSnapshot, paths: readonly string[] | undefined): string[] {
+  if (!paths?.length) return []
+  const { commonDir } = after.source
+  if (before.immutableTree === after.immutableTree) return [...paths]
+  const changes = new Set(actualTreeDiff(readTree(commonDir, before.immutableTree), readTree(commonDir, after.immutableTree)).map(change => change.path))
+  return paths.filter(path => !changes.has(path))
+}
+
+function impactSourceScope(
+  store: SyncStore, operation: SyncOperation, selected: NonNullable<ReturnType<typeof readLockedCrossFreezeSource>>,
+  ref: BlobRef | undefined, readNativeRecord?: (id: string) => NativeRunRecord | null,
+): ScopedSources | null {
+  if (!ref) return null
+  const scope = readSourceScope(store, operation, selected, ref, readNativeRecord)
+  if (!scope) fail('cross_freeze_native_binding', '影响复核缺少已冻结的源码范围')
+  return scope
+}
+
 /** 从原分区失败记录找回同一份已开始影响复核的原稿。 */
 function pendingCrossFreezeImpactSource(store: SyncStore, operation: SyncOperation, key: string, inputDigest: string, composed: ComposedInputRef) {
   if (!operation.retryOf) return null
@@ -2980,15 +3086,16 @@ function authenticateCrossFreezeImpactRetry(
 function crossFreezeP0ImpactInput(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, source: CrossFreezeSource, partition: SyncPartition,
   author: NonNullable<ReturnType<typeof historicalBehaviorAuthor>>, seed: StageWorktree,
-  timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef,
+  timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef, scope?: ScopedSources | null,
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
   const protocol = stage<{ scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'behavior-draft-protocol')
+  const sourcePaths = omittedSources(scope ?? null, [partition.id])
   const projection = protocol?.scopedCrossFreezeImpact === true && operation.origin === 'initial'
     && author.approvalOperation.origin === 'initial' && author.reviewDraft
-    ? p0ApprovalTestProjection(author, author.approvalOperation.input, operation.input, partition, 'impact') : undefined
+    ? p0ApprovalTestProjection(author, author.approvalOperation.input, operation.input, partition, 'impact', sourcePaths) : undefined
   return {
     operation, attemptId: attempt.id, source: { ...source, operation: author.approvalOperation, attempts: [author.approvalAttempt] },
-    owner: partition.id, stage: 'p0', seed, timeoutMs, readPaths: partition.readPaths, omittedTestPaths: projection?.paths,
+    owner: partition.id, stage: 'p0', seed, timeoutMs, readPaths: partition.readPaths, ...codeProjectionFields(projection, sourcePaths, scope ?? null),
     prior: { attemptId: author.approvalAttempt.id, candidateDigest: rawRef.sha256, resultRef: rawRef, approvalRef: author.approvalRef,
       author: author.authorTrace, reviewer: author.reviewTrace },
   }
@@ -2996,12 +3103,12 @@ function crossFreezeP0ImpactInput(
 
 function p0ApprovalTestProjection(
   author: HistoricalBehaviorAuthor, before: InputSnapshot, after: InputSnapshot, partition: SyncPartition,
-  mode: 'equivalence' | 'impact',
+  mode: 'equivalence' | 'impact', sourcePaths?: ReadonlySet<string>,
 ): TestProjection | undefined {
   if (!author.reviewDraft) return undefined
   const { checkedPaths } = JSON.parse(readStageDraft(after.source.commonDir, author.reviewDraft, author.reviewDraft)) as { checkedPaths: string[] }
   const { changes, facts, findings, newNodes } = author.approval
-  return approvalTestProjection(before, after, author.partition, partition, { changes, facts, findings, newNodes }, checkedPaths, mode)
+  return approvalTestProjection(before, after, author.partition, partition, { changes, facts, findings, newNodes }, checkedPaths, mode, sourcePaths)
 }
 
 function crossFreezeP0AuthorProof(
@@ -3017,30 +3124,40 @@ function crossFreezeP0AuthorProof(
 
 function identicalCrossFreezeP0Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, author: HistoricalBehaviorAuthor,
-  partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs, task?: Record<string, unknown>,
+  partitionId: string, bindingRef: BlobRef, inputs: CodeBehaviorApprovalInputs, task?: Record<string, unknown>, sourceScope?: ScopedSources | null,
 ): CodeBehaviorCrossFreezeAuthor | null {
   const commonDir = operation.input.source.commonDir
   const oldTree = author.approvalOperation.input.immutableTree, oldComposedTree = author.approvalAttempt.composedInput?.tree
   if (!author.reviewRequestRef || author.approval.reviewDiagnosticRef || !oldComposedTree
+    || sourceScope && !independentSourceScope(sourceScope, author.authorTrace, author.reviewTrace)
     || inputs.sourceTree !== operation.input.immutableTree || inputs.composedTree !== attempt.composedInput?.tree
     || inputs.analysisSchemaDigest !== author.draft.schemaDigest) return null
   let projection: TestProjection | undefined
-  if (inputs.sourceTree !== oldTree || inputs.composedTree !== oldComposedTree || inputs.omittedTestPaths
+  if (inputs.sourceTree !== oldTree || inputs.composedTree !== oldComposedTree || inputs.omittedTestPaths || inputs.omittedSourcePaths
     || author.reviewComposedTree !== inputs.composedTree && author.approval.inheritedReview) {
     if (operation.origin !== 'initial' || author.approvalOperation.origin !== 'initial' || !author.reviewDraft
-      || !task && !inputs.omittedTestPaths) return null
-    const partition = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result.partitions.find(item => item.id === partitionId)
+      || !task && !inputs.omittedTestPaths && !inputs.omittedSourcePaths) return null
+    const plan = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result
+    const partition = plan?.partitions.find(item => item.id === partitionId)
     if (!partition) return null
-    projection = p0ApprovalTestProjection(author, author.reviewInput, operation.input, partition, 'equivalence')
+    const previousProof = author.approval.crossFreezeAuthor
+    const earlierPaths = previousProof?.version === 'code-behavior-identical-author-v1' ? previousProof.inputs.omittedSourcePaths : undefined
+    const sourcePaths = omittedSources(sourceScope ?? null, [partitionId],
+      unchangedSourceProof(author.approvalOperation.input, operation.input, earlierPaths), plan)
+    projection = p0ApprovalTestProjection(author, author.reviewInput, operation.input, partition, 'equivalence', sourcePaths)
     if (!projection
       || behaviorApprovalTreeDigest(author.reviewComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)
       || behaviorApprovalTreeDigest(oldComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)) return null
-    const omittedTestPaths = [...projection.paths]
+    const fields = codeProjectionFields(projection, sourcePaths, sourceScope ?? null)
     if (task) {
       const taskDigest = behaviorApprovalTaskDigest(task, projection)
       if (!taskDigest) return null
-      inputs = { ...inputs, taskDigest, omittedTestPaths }
-    } else if (canonical(inputs.omittedTestPaths) !== canonical(omittedTestPaths)) return null
+      inputs = { ...inputs, taskDigest, ...fields }
+    } else if (canonical(fields) !== canonical({
+      ...(inputs.omittedTestPaths ? { omittedTestPaths: inputs.omittedTestPaths } : {}),
+      ...(inputs.omittedSourcePaths ? { omittedSourcePaths: inputs.omittedSourcePaths } : {}),
+      ...(inputs.sourceScopeRef ? { sourceScopeRef: inputs.sourceScopeRef } : {}),
+    })) return null
   }
   const request = (ref: BlobRef) => JSON.parse(readEvidence(commonDir, ref).toString('utf8')) as ElaborationSessionRequest
   const originalAuthor = request(author.authorRequestRef), originalReview = request(author.reviewRequestRef)
@@ -3080,7 +3197,8 @@ function readCrossFreezeP0Impact(
       || !store.findResource(origin.id, evidence.requestKey))
     fail('cross_freeze_native_binding', '保留的影响复核缺少同一个分区来源、当前树或正式 Native 资源')
   const rawRef = { sha256: contentHash(readStageDraft(operation.input.source.commonDir, author.draft, author.draft)) }
-  const input = crossFreezeP0ImpactInput(store, operation, origin, selected.source, partition, author, evidence.binding.seed, timeoutMs, rawRef)
+  const scope = impactSourceScope(store, operation, selected, evidence.binding.sourceScopeRef, readRecordForResult)
+  const input = crossFreezeP0ImpactInput(store, operation, origin, selected.source, partition, author, evidence.binding.seed, timeoutMs, rawRef, scope)
   const prepared = restoreCrossFreezeImpactReview(input, worktree)
   const actual = authenticateCrossFreezeImpact(store, operation, origin, prepared, evidence.trace, evidence.output, readRecordForResult)
   if (canonical(actual) !== canonical(evidence)) fail('cross_freeze_native_binding', '保留影响复核与原 Native 结论不同')
@@ -3100,7 +3218,9 @@ function authenticateCrossFreezeP0Author(
   const author = historicalBehaviorAuthor(store, locked.selected.source, marker.oldPartitionId, changedPaths, history)
   if (!author || canonical(author.authorTrace) !== canonical(local.traces[0])) return false
   if (marker.version === 'code-behavior-identical-author-v1') {
-    const accepted = identicalCrossFreezeP0Author(store, operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs)
+    const scope = marker.inputs.sourceScopeRef ? readSourceScope(store, operation, locked.selected, marker.inputs.sourceScopeRef) : null
+    if (marker.inputs.sourceScopeRef && !scope) return false
+    const accepted = identicalCrossFreezeP0Author(store, operation, owner, author, marker.oldPartitionId, marker.bindingRef, marker.inputs, undefined, scope)
     if (!accepted || canonical(accepted.proof) !== canonical(marker) || behaviorApprovalCandidateDigest(local) !== accepted.approvalComparison!.candidate) return false
     const reviewer = local.traces[1]
     return local.inheritedReview ? canonical(reviewer) === canonical(author.reviewTrace)
@@ -3265,13 +3385,14 @@ function historicalP1ReviewDigest(
 
 function identicalCrossFreezeP1Author(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, plan: SyncPartitionPlan, result: Pick<SavedElaboration, 'inputDigest' | 'partitionBinding'>,
-  author: HistoricalElaborationAuthor, bindingRef: BlobRef, authorRequest: ElaborationApprovalRequest,
+  author: HistoricalElaborationAuthor, bindingRef: BlobRef, authorRequest: ElaborationApprovalRequest, sourceScope?: ScopedSources | null,
 ): IdenticalP1Author | null {
   const old = author.result, oldBinding = old.partitionBinding!, binding = result.partitionBinding
   const sourceTree = operation.input.immutableTree, composedTree = attempt.composedInput?.tree
   const round = old.rounds.at(-1)!, reviewer = author.reviewer
   const currentBaseline = store.readBusinessBaselineSelection(operation.id), oldBaseline = store.readBusinessBaselineSelection(author.old.id)
   if (!binding || !reviewer || !round.review || round.review.verdict !== 'accept' || !round.candidate || old.rounds.length !== 1
+    || sourceScope && !independentSourceScope(sourceScope, author.trace, reviewer)
     || old.readonlySpecRepair || old.gapRepair || old.repairDiagnostics || !composedTree
     || attempt.composedInput?.previousBaselinePairId !== author.attempt.composedInput?.previousBaselinePairId
     || canonical(currentBaseline) !== canonical(oldBaseline)) return null
@@ -3281,10 +3402,12 @@ function identicalCrossFreezeP1Author(
   const previousLocal = author.plan.partitions.find(item => item.id === oldBinding.partitionId)
   if (!local || !previousLocal) return null
   const treeChanged = sourceTree !== author.old.input.immutableTree || composedTree !== previousComposed
-  const previousPaths = round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' && round.crossFreezeAuthor.omittedTestPaths
+  const previousProof = round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1' ? round.crossFreezeAuthor : undefined
+  const previousPaths = [...(previousProof?.omittedTestPaths ?? []), ...(previousProof?.omittedSourcePaths ?? [])]
+  const sourcePaths = omittedSources(sourceScope ?? null, [binding.partitionId], sourceScope ? previousProof?.omittedSourcePaths : undefined, plan)
   const projection = treeChanged ? operation.origin === 'initial' && author.old.origin === 'initial'
-    ? approvalTestProjection(author.old.input, operation.input, previousLocal, local, { candidate: round.candidate, review: round.review }) : undefined
-    : previousPaths ? { commonDir: operation.input.source.commonDir, paths: new Set(previousPaths) } : undefined
+    ? approvalTestProjection(author.old.input, operation.input, previousLocal, local, { candidate: round.candidate, review: round.review }, [], 'equivalence', sourcePaths) : undefined
+    : previousPaths.length ? { commonDir: operation.input.source.commonDir, paths: new Set(previousPaths) } : undefined
   if (treeChanged && (!projection || behaviorApprovalTreeDigest(composedTree, projection) !== behaviorApprovalTreeDigest(previousComposed, projection))) return null
   const partition = (source: SyncPartitionPlan, owner: SyncPartition) => ({
     owner: approvalPartitionBasis(owner, treeChanged ? projection : undefined),
@@ -3297,9 +3420,12 @@ function identicalCrossFreezeP1Author(
   const currentP0 = binding.analysisRef ? elaborationApprovalP0(store, operation, attempt, plan, binding) ?? undefined : undefined
   const oldP0 = oldBinding.analysisRef ? author.comparison?.p0 ?? elaborationApprovalP0(store, author.bound, author.attempt, author.plan, oldBinding) ?? undefined : undefined
   if (binding.analysisRef || oldBinding.analysisRef) {
-    if (!currentP0 || !oldP0 || behaviorApprovalCandidateDigest(currentP0.analysis) !== behaviorApprovalCandidateDigest(oldP0.analysis)
-      || currentP0.analysis.crossFreezeAuthor?.version !== 'code-behavior-identical-author-v1'
-      || currentP0.analysis.crossFreezeAuthor.oldOperationId !== author.old.id) return null
+    if (!currentP0 || !oldP0 || behaviorApprovalCandidateDigest(currentP0.analysis) !== behaviorApprovalCandidateDigest(oldP0.analysis)) return null
+    const p0 = currentP0.analysis.crossFreezeAuthor
+    const inheritedP0 = p0?.version === 'code-behavior-identical-author-v1' && p0.oldOperationId === author.old.id
+    const scopedP0 = sourceScope && projection && [...projection.paths].some(path => sourcePaths.has(path))
+      && independentSourceScope(sourceScope, ...currentP0.analysis.traces, ...oldP0.analysis.traces)
+    if (!inheritedP0 && !scopedP0) return null
   }
   const authorDigest = elaborationApprovalRequestDigest(commonDir, authorRequest, result.inputDigest, operation.input, binding, currentP0, author.draft, projection)
   const lastAuthor = projection && round.crossFreezeAuthor?.version === 'elaboration-identical-author-v1'
@@ -3316,7 +3442,9 @@ function identicalCrossFreezeP1Author(
     proof: { version: 'elaboration-identical-author-v1', oldOperationId: author.old.id, oldAttemptId: generation.attempt.id,
       oldPartitionId: binding.partitionId, oldResultRef: author.resultRef, oldInputId: generation.owner.input.id, oldInputDigest: author.generationInputDigest,
       oldAuthorRequestDigest: author.trace.inputDigest, bindingRef, authorRequestRef: writeEvidence(commonDir, authorRequest), sourceTree, composedTree,
-      ...(projection ? { omittedTestPaths: [...projection.paths] } : {}) },
+      ...(treeChanged ? codeProjectionFields(projection, sourcePaths, sourceScope ?? null)
+        : { ...(previousProof?.omittedTestPaths ? { omittedTestPaths: previousProof.omittedTestPaths } : {}),
+          ...(previousProof?.omittedSourcePaths ? { omittedSourcePaths: previousProof.omittedSourcePaths } : {}) }) },
     independentOf: [reviewer], approval: { candidate: elaborationApprovalCandidateDigest(round.candidate), reviewDigest,
       trace: reviewer, review: round.review, output: round.reviewOutput, ...(projection ? { testProjection: projection } : {}) } }
 }
@@ -3328,19 +3456,29 @@ function readIdenticalCrossFreezeP1Author(
   const plan = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result
   if (!plan) return null
   const request = JSON.parse(readEvidence(operation.input.source.commonDir, marker.authorRequestRef).toString('utf8')) as ElaborationApprovalRequest
-  const original = identicalCrossFreezeP1Author(store, operation, attempt, plan, result, author, marker.bindingRef, request)
+  const locked = marker.sourceScopeRef && findLockedCrossFreezeSource(store, operation, marker.bindingRef, 'approved-expansion')
+  const scope = locked ? readSourceScope(store, operation, locked.selected, marker.sourceScopeRef) : null
+  if (marker.sourceScopeRef && !scope) return null
+  const original = identicalCrossFreezeP1Author(store, operation, attempt, plan, result, author, marker.bindingRef, request, scope)
   return original && canonical(original.proof) === canonical(marker) ? original : null
 }
 
 function crossFreezeP1ImpactInput(
-  operation: SyncOperation, attemptId: string, source: CrossFreezeSource, partitionId: string,
-  author: HistoricalElaborationAuthor, seed: StageWorktree, readPaths: readonly string[],
-  timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef,
+  store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, source: CrossFreezeSource, partition: SyncPartition,
+  author: HistoricalElaborationAuthor, seed: StageWorktree,
+  timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef, scope?: ScopedSources | null,
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
   // 正式副本仍属于紧邻冻结，Native 作者证据随实际生产者。
   const priorAttempt = author.approvalCopy ?? (author.generation.owner.id === author.old.id ? author.generation.attempt : author.attempt)
+  const protocol = stage<{ scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'elaboration-draft-protocol')
+  const previous = author.plan.partitions.find(owner => owner.id === partition.id)
+  const round = author.result.rounds.at(-1)
+  const sourcePaths = omittedSources(scope ?? null, [partition.id])
+  const projection = protocol?.scopedCrossFreezeImpact === true && operation.origin === 'initial' && author.old.origin === 'initial' && previous
+    ? approvalTestProjection(author.old.input, operation.input, previous, partition, { candidate: round?.candidate, review: round?.review }, [], 'impact', sourcePaths) : undefined
   return {
-    operation, attemptId, source, owner: partitionId, stage: 'p1', seed, timeoutMs, readPaths,
+    operation, attemptId: attempt.id, source, owner: partition.id, stage: 'p1', seed, timeoutMs, readPaths: partition.readPaths,
+    ...codeProjectionFields(projection, sourcePaths, scope ?? null),
     prior: { attemptId: priorAttempt.id, candidateDigest: rawRef.sha256, resultRef: rawRef, author: author.trace,
       ...(author.result.reviewPassed && author.reviewer ? { approvalRef: author.resultRef, reviewer: author.reviewer } : {}) },
   }
@@ -3374,8 +3512,9 @@ function readCrossFreezeP1Impact(
       || canonical([...partition.readPaths].sort()) !== canonical(checkedPaths) || !store.findResource(origin.id, evidence.requestKey))
     fail('cross_freeze_native_binding', '保留的 P1 影响复核缺少同一个分区、组合输入或正式 Native 资源')
   const raw = readStageDraft(operation.input.source.commonDir, author.draft, author.draft)
-  const input = crossFreezeP1ImpactInput(operation, origin.id, selected.source, partition.id, author, evidence.binding.seed, checkedPaths,
-    timeoutMs, { sha256: contentHash(raw) })
+  const scope = impactSourceScope(store, operation, selected, evidence.binding.sourceScopeRef, readRecordForResult)
+  const input = crossFreezeP1ImpactInput(store, operation, origin, selected.source, partition, author, evidence.binding.seed,
+    timeoutMs, { sha256: contentHash(raw) }, scope)
   const prepared = restoreCrossFreezeImpactReview(input, worktree)
   const actual = authenticateCrossFreezeImpact(store, operation, origin, prepared, evidence.trace, evidence.output, readRecordForResult)
   if (canonical(actual) !== canonical(evidence)) fail('cross_freeze_native_binding', '保留的 P1 影响结论与原 Native 结算不同')
@@ -5827,6 +5966,51 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         }
         return null
       }
+      const sourceScopeRequests = new Map<string, Promise<ScopedSources | null>>()
+      const loadOrReviewSourceScope = (selected: NonNullable<ReturnType<typeof readLockedCrossFreezeSource>>, current: SyncAttempt) => {
+        const cached = sourceScopeRequests.get(selected.bindingRef.sha256)
+        if (cached) return cached
+        const result = (async () => {
+          const saved = readSourceScope(store, operation, selected, undefined, options.nativeExecution?.runtime?.readRecord)
+          if (saved) return saved
+          if (options.runner || !fence) return null
+          const p0 = stage<{ sourceScopeReview?: true }>(store, operation, current, 'behavior-draft-protocol')
+          const p1 = stage<{ sourceScopeReview?: true }>(store, operation, current, 'elaboration-draft-protocol')
+          if (p0?.sourceScopeReview !== true && p1?.sourceScopeReview !== true) return null
+          const basis = sourceScopeBasis(store, operation, current, selected)
+          if (!basis) return null
+          assertMaterialFence()
+          const commonDir = operation.input.source.commonDir
+          const seed = stageWorktree(commonDir, operation.input.headCommit, view.composed.tree)
+          const input = { ...basis, seed, timeoutMs: callTimeoutMs }
+          const prepared = sourceScopeRequest(input)
+          if (!prepared) return null
+          const { request } = prepared
+          try {
+            const supplied = await runner({ ...request, signal })
+            assertMaterialFence()
+            const trace = { purpose: request.purpose, inputDigest: request.inputDigest, sessionId: supplied.sessionId,
+              threadId: supplied.threadId, turnId: supplied.turnId, resultDigest: supplied.resultDigest }
+            const origin = store.readAttempt(current.id)
+            const result = store.findResource(current.id, request.requestKey)
+              && completedNativeStageResult(store, operation, origin, request, trace, supplied.output, '', undefined, options.nativeExecution?.runtime?.readRecord ?? readRecord)
+            if (!result) fail('cross_freeze_native_binding', '源码影响范围缺少当前 Native 结算')
+            const paths = verifySourceScope(input, prepared, result)
+            const ref = saveStage(store, fence, sourceScopeStage, { bindingRef: selected.bindingRef, seed, worktree: request.worktree,
+              timeoutMs: request.timeoutMs, trace, output: supplied.output } satisfies SavedSourceScope,
+            operation.baselineSelection ? undefined : { readSetDigest: operation.readSetDigest })
+            return { ref, paths, trace, owners: scopeOwners(basis) }
+          } catch (error) {
+            const resource = store.findResource(current.id, request.requestKey)
+            if (resource?.phase === 'removed' && !signal.aborted && (error instanceof CrossFreezeImpactVerdictError
+              || error instanceof StructuredSessionError && reviewFormatRepairCodes.has(error.code)))
+              fail('cross_freeze_impact_review_retry', '源码影响复核格式失败，保留本次原件', [resource.checkpointRef])
+            throw error
+          }
+        })()
+        sourceScopeRequests.set(selected.bindingRef.sha256, result)
+        return result
+      }
       const loadCrossFreezeBehaviorAuthor: NonNullable<PartitionCheckpoints['loadCrossFreezeBehaviorAuthor']> = async (key, plan, partition, currentInputDigest, binding, existing) => {
         const locked = loadCrossFreezeDispatchSource(key, currentInputDigest, existing?.bindingRef)
         if (!locked) return null
@@ -5838,17 +6022,24 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         const commonDir = operation.input.source.commonDir
         const current = store.readAttempt(fence!.attemptId), retryKey = `${key}:cross-freeze-impact-retry`
         const { identicalInputs, equivalenceTask } = binding
+        let scope: ScopedSources | null = null
         if (!pendingImpact && identicalInputs && (!existing || existing.version === 'code-behavior-identical-author-v1')) {
-          const identical = withReadonlySnapshotQuery(() => identicalCrossFreezeP0Author(store, operation, current, author,
-            partition.id, selected.bindingRef, identicalInputs, equivalenceTask))
+          const compare = (scope?: ScopedSources | null) => withReadonlySnapshotQuery(() => identicalCrossFreezeP0Author(store, operation, current, author,
+            partition.id, selected.bindingRef, identicalInputs, equivalenceTask, scope))
+          const identical = compare()
           if (identical && (!existing || canonical(existing) === canonical(identical.proof))) return identical
+          scope = existing?.inputs.sourceScopeRef ? readSourceScope(store, operation, selected, existing.inputs.sourceScopeRef)
+            : !existing ? await loadOrReviewSourceScope(selected, current) : null
+          const scoped = scope && compare(scope)
+          if (scoped && (!existing || canonical(existing) === canonical(scoped.proof))) return scoped
+          if (!existing && scope && [...scope.paths.values()].some(result => !result.unknown && result.affected.has(partition.id))) return null
         }
         if (!selected.source.legacyImpactEligible) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
-        const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
+        const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs'], proof: ScopedSources | null) =>
           crossFreezeP0ImpactInput(store, owner, prior, selected.source, partition, author,
             seed ??= stageWorktree(commonDir, operation.input.headCommit, view.composed.tree), timeoutMs,
-            rawRef ??= writeEvidenceBytes(commonDir, Buffer.from(readStageDraft(commonDir, author.draft, author.draft), 'utf8')))
+            rawRef ??= writeEvidenceBytes(commonDir, Buffer.from(readStageDraft(commonDir, author.draft, author.draft), 'utf8')), proof)
         for (const { owner, prior } of crossFreezeImpactHistory(store, operation, current, bindingOwner)) {
           await yieldToControl()
           assertMaterialFence()
@@ -5857,7 +6048,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           if (!retrying && retry && retry.currentInputDigest === currentInputDigest) {
             if (!matchesCrossFreezeImpactRetry(retry, selected.bindingRef, author.approvalRef, currentInputDigest)
               || canonical(prior.composedInput) !== canonical(view.composed)) fail('cross_freeze_native_binding', 'P0 影响续审缺少同一冻结原稿或组合输入')
-            authenticateCrossFreezeImpactRetry(store, owner, prior, retry, timeoutMs => impactInput(owner, prior, timeoutMs), options.nativeExecution?.runtime?.readRecord)
+            const proof = impactSourceScope(store, owner, selected, retry.sourceScopeRef, options.nativeExecution?.runtime?.readRecord)
+            authenticateCrossFreezeImpactRetry(store, owner, prior, retry, timeoutMs => impactInput(owner, prior, timeoutMs, proof), options.nativeExecution?.runtime?.readRecord)
             retrying = true
           }
           if (stage(store, owner, prior, `${key}:cross-freeze-structure-rejection`, 'automatic', index)) return null
@@ -5870,10 +6062,11 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         if (existing) return null
         const sizing = stage<{ minimumCalls: number; remainingCalls: number | null }>(store, operation, current, 'partition-budget')
         if (budget && !retrying && (!sizing || sizing.remainingCalls === null || sizing.remainingCalls < sizing.minimumCalls + 2 * plan.partitions.length)) return null
-        const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs))
+        const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, scope))
         const evidence = await runCrossFreezeImpact(runner, store, operation, current.id, prepared, signal, assertMaterialFence,
           checkpointRef => { saveStage(store, fence!, retryKey, { version: 'cross-freeze-impact-retry-v1',
-            sourceRef: selected.bindingRef, authorRef: author.approvalRef, currentInputDigest, checkpointRef } satisfies CrossFreezeImpactRetry) },
+            sourceRef: selected.bindingRef, authorRef: author.approvalRef, currentInputDigest, checkpointRef,
+            ...(prepared.binding.sourceScopeRef ? { sourceScopeRef: prepared.binding.sourceScopeRef } : {}) } satisfies CrossFreezeImpactRetry) },
           options.nativeExecution?.runtime?.readRecord)
         const impactReviewRef = saveStage(store, fence!, `${key}:cross-freeze-impact`, {
           version: 'cross-freeze-p0-impact-v1', sourceRef: selected.bindingRef, currentInputDigest,
@@ -5902,19 +6095,24 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         }
         const retryKey = `${key}:cross-freeze-impact-retry`
         const local = { inputDigest, partitionBinding: input.partitionBinding }
+        let scope: ScopedSources | null = null
         if (existing?.version === 'elaboration-identical-author-v1')
           return readIdenticalCrossFreezeP1Author(store, operation, current, local, author, existing)
         if (!existing && !pendingImpact && authorRequest) {
           const identical = identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest())
           if (identical) return identical
+          scope = await loadOrReviewSourceScope(selected, current)
+          const scoped = scope && identicalCrossFreezeP1Author(store, operation, current, plan, local, author, selected.bindingRef, authorRequest(), scope)
+          if (scoped) return scoped
+          if (scope && [...scope.paths.values()].some(result => !result.unknown && result.affected.has(partition.id))) return null
         }
         if (!selected.source.legacyImpactEligible || input.phase !== author.result.phase) return null
         const commonDir = operation.input.source.commonDir, { tree } = input.worktree
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
-        const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
-          crossFreezeP1ImpactInput(owner, prior.id, selected.source, partition.id, author,
-            seed ??= stageWorktree(commonDir, operation.input.headCommit, overlayStageTree(commonDir, tree, input.context ?? [])), partition.readPaths, timeoutMs,
-            rawRef ??= writeEvidenceBytes(commonDir, Buffer.from(readStageDraft(commonDir, author.draft, author.draft), 'utf8')))
+        const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs'], proof: ScopedSources | null) =>
+          crossFreezeP1ImpactInput(store, owner, prior, selected.source, partition, author,
+            seed ??= stageWorktree(commonDir, operation.input.headCommit, overlayStageTree(commonDir, tree, input.context ?? [])), timeoutMs,
+            rawRef ??= writeEvidenceBytes(commonDir, Buffer.from(readStageDraft(commonDir, author.draft, author.draft), 'utf8')), proof)
         for (const { owner, prior } of crossFreezeImpactHistory(store, operation, current, bindingOwner)) {
           await yieldToControl()
           assertMaterialFence()
@@ -5922,7 +6120,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           if (!retrying && retry && retry.currentInputDigest === inputDigest) {
             if (!matchesCrossFreezeImpactRetry(retry, selected.bindingRef, author.resultRef, inputDigest)
               || canonical(prior.composedInput) !== canonical(view.composed)) fail('cross_freeze_native_binding', 'P1 影响续审缺少同一冻结原稿或组合输入')
-            authenticateCrossFreezeImpactRetry(store, owner, prior, retry, timeoutMs => impactInput(owner, prior, timeoutMs), options.nativeExecution?.runtime?.readRecord)
+            const proof = impactSourceScope(store, owner, selected, retry.sourceScopeRef, options.nativeExecution?.runtime?.readRecord)
+            authenticateCrossFreezeImpactRetry(store, owner, prior, retry, timeoutMs => impactInput(owner, prior, timeoutMs, proof), options.nativeExecution?.runtime?.readRecord)
             retrying = true
           }
           const proof = readCrossFreezeP1Impact(store, owner, prior, key, inputDigest, selected, author, options.nativeExecution?.runtime?.readRecord)
@@ -5931,10 +6130,11 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         if (existing || tree !== view.composed.tree) return null
         const sizing = stage<{ minimumCalls: number; remainingCalls: number | null }>(store, operation, current, 'partition-budget')
         if (budget && !retrying && (!sizing || sizing.remainingCalls === null || sizing.remainingCalls < sizing.minimumCalls + 2 * plan.partitions.length)) return null
-        const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs))
+        const prepared = prepareCrossFreezeImpactReview(impactInput(operation, current, callTimeoutMs, scope))
         const evidence = await runCrossFreezeImpact(runner, store, operation, current.id, prepared, signal, assertMaterialFence,
           checkpointRef => { saveStage(store, fence!, retryKey, { version: 'cross-freeze-impact-retry-v1',
-            sourceRef: selected.bindingRef, authorRef: author.resultRef, currentInputDigest: inputDigest, checkpointRef } satisfies CrossFreezeImpactRetry) },
+            sourceRef: selected.bindingRef, authorRef: author.resultRef, currentInputDigest: inputDigest, checkpointRef,
+            ...(prepared.binding.sourceScopeRef ? { sourceScopeRef: prepared.binding.sourceScopeRef } : {}) } satisfies CrossFreezeImpactRetry) },
           options.nativeExecution?.runtime?.readRecord)
         const reviewRef = saveStage(store, fence!, `${key}:cross-freeze-impact`, {
           version: 'cross-freeze-p1-impact-v1', sourceRef: selected.bindingRef, currentInputDigest: inputDigest,
@@ -6504,10 +6704,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const originalSelection = binding.baselineSelectionRef ? JSON.parse(readEvidence(operation.input.source.commonDir, binding.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection : undefined
             previousDecisionReadPaths = unique([...originalPlan.readPaths, ...originalSelection?.bindings.flatMap(binding => binding.resource.kind === 'path' ? [binding.resource.path] : []) ?? []])
           }
-          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true; scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'behavior-draft-protocol')
+          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true; scopedCrossFreezeImpact?: true; sourceScopeReview?: true }>(store, operation, attempt, 'behavior-draft-protocol')
           if (behaviorProtocol && Object.hasOwn(behaviorProtocol, 'contextTransport') && !isCodeBehaviorContextTransport(behaviorProtocol.contextTransport)) fail('behavior_context_transport_unsupported', '持久P0 contextTransport字段存在但不受支持；仅字段缺席允许legacy运输')
           if (!behaviorProtocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_'))) {
-            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true }
+            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true, sourceScopeReview: true }
             saveStage(store, fence, 'behavior-draft-protocol', behaviorProtocol)
           }
           p0StatusOnly = behaviorProtocol?.contextTransport !== undefined && behaviorProtocol.contextTransport !== 'git-json-v1'
@@ -6708,7 +6908,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
       if (!elaboration) {
         store.renewLease(fence, leaseMs); await yieldToControl(); store.renewLease(fence, leaseMs)
         if (operation.phase === 'analyzing') store.startElaboration(fence)
-        let protocol = stage<{ version: 'elaboration-draft-v1' } & SealRepairProtocol & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'crossFreezeDraftRepair' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
+        let protocol = stage<{ version: 'elaboration-draft-v1'; scopedCrossFreezeImpact?: true; sourceScopeReview?: true } & SealRepairProtocol & Pick<ElaborationInput, 'incrementalDraft' | 'generationGuidance' | 'applicabilityGuidance' | 'reviewItemIdGuidance' | 'nativeContext' | 'compactSealDiagnostics' | 'citationRepairDiagnostics' | 'defaultExportCitation' | 'sharedDraftDiagnostics' | 'draftRepairDisposition' | 'crossFreezeDraftRepair' | 'parentInterfaceReview' | 'propagateAuthoredParentScope'>>(store, operation, attempt, 'elaboration-draft-protocol')
         if (!protocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('elaboration_'))) {
           const approved = reviewContinuation?.elaboration
           const propagateAuthoredParentScope = approved
@@ -6722,7 +6922,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             nativeContext = stage<Pick<ElaborationInput, 'nativeContext'>>(store, owner, prior, 'elaboration-draft-protocol')?.nativeContext
             break
           }
-          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealRepairProtocol: 'v1', citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, crossFreezeDraftRepair: 'dangling-reference-v1', parentInterfaceReview: 'scope-v2', ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
+          protocol = { version: 'elaboration-draft-v1', incrementalDraft: incrementalDraftCommand(), generationGuidance: ELABORATION_GENERATION_GUIDANCE, applicabilityGuidance: 'root-summary-v1', reviewItemIdGuidance: 'contract-item-ids-v1', ...(nativeContext ? { nativeContext } : {}), compactSealDiagnostics: true, sealRepairProtocol: 'v1', citationRepairDiagnostics: 'actionable-v1', defaultExportCitation: true, sharedDraftDiagnostics: true, draftRepairDisposition: true, crossFreezeDraftRepair: 'dangling-reference-v1', parentInterfaceReview: 'scope-v2', scopedCrossFreezeImpact: true, sourceScopeReview: true, ...(propagateAuthoredParentScope ? { propagateAuthoredParentScope } : {}) }
           saveStage(store, fence, 'elaboration-draft-protocol', protocol)
         }
         if (protocol && Object.hasOwn(protocol, 'generationGuidance') && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V1 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V2 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V3 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE_V4 && protocol.generationGuidance !== ELABORATION_GENERATION_GUIDANCE) fail('elaboration_generation_guidance_unsupported', '持久P1生成提示版本不受支持；仅字段缺席允许原提示')

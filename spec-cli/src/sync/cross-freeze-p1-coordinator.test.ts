@@ -42,6 +42,7 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
   'identical-visible-tree-three-freezes-after-review-rules', 'identical-visible-tree-parent', 'identical-visible-tree-missing-old-reviewer',
   'identical-visible-tree-new-policy-same-head', 'identical-visible-tree-spec-to-code', 'identical-visible-tree-p2', 'identical-visible-tree-p2-omitted-edge',
   'identical-visible-tree-p2-unrelated-test', 'identical-visible-tree-p2-builder-planning-unrelated-test', 'identical-visible-tree-p2-sibling-test',
+  'identical-visible-tree-p2-builder-mixed', 'identical-visible-tree-p2-builder-planning-mixed', 'residual-p1-mixed',
   'identical-visible-tree-p2-builder-spec', 'identical-visible-tree-p2-builder-combined', 'identical-visible-tree-p2-builder-review-only',
   'identical-visible-tree-p2-builder-three-freezes', 'identical-visible-tree-p2-builder-planning', 'identical-visible-tree-p2-builder-planning-three-freezes',
   'identical-visible-tree-p2-builder-planning-formal-retry', 'identical-visible-tree-p2-builder-planning-formal-retry-generation-budget',
@@ -56,8 +57,11 @@ const modes = ['identical-visible-tree', 'identical-visible-tree-review-rules', 
 for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, async t => {
   const identical = mode.startsWith('identical-visible-tree')
   const siblingTestChange = mode.endsWith('sibling-test')
-  const scopedTestChange = mode.endsWith('unrelated-test') || siblingTestChange
+  const mixedDelta = mode.endsWith('-mixed')
+  const residualMixed = mode === 'residual-p1-mixed'
+  const scopedTestChange = mode.endsWith('unrelated-test') || siblingTestChange || mixedDelta
   const unrelatedTest = 'tests/another-module.test.mjs'
+  const unrelatedSource = 'src/another-module.js'
   const reuseBuilder = mode.startsWith('identical-visible-tree-p2-builder')
   const builderReviewOnly = mode === 'identical-visible-tree-p2-builder-review-only'
   const builderThreeFreezes = reuseBuilder && mode.endsWith('three-freezes')
@@ -77,7 +81,7 @@ for (const mode of modes) test('跨冻结正式 P1/P2 复用与冷验 ' + mode, 
   const retainedMiddleImpact = mode === 'retained-author-after-impact' || retainedMiddleAffected || retainedMiddleCopy
   const draftRepair = mode.startsWith('cross-freeze-draft-repair')
   const legacyDraftRepair = mode === 'cross-freeze-draft-repair-legacy'
-  const specToCode = mode === 'identical-visible-tree-spec-to-code' || retainedAuthor || draftRepair
+  const specToCode = mode === 'identical-visible-tree-spec-to-code' || retainedAuthor || draftRepair || residualMixed
   const parentInterface = mode === 'identical-visible-tree-parent' || candidateReview && !plannedBuilder || draftRepair || nativeParentFormalCopy
   const threeFreezes = mode.startsWith('identical-visible-tree-three-freezes')
   const reviewRules = mode === 'identical-visible-tree-review-rules' || mode === 'identical-visible-tree-three-freezes-after-review-rules'
@@ -156,6 +160,7 @@ contract-schema: sync-v1
   const environment = { version: 'trusted-test-v1', image: 'node@sha256:' + 'a'.repeat(64), platform: 'linux/arm64',
     memoryBytes: 10_000_000, cpus: 1, pidsLimit: 64, scratchBytes: 1_000_000, logBytes: 100_000 } as const
   if (scopedTestChange && !siblingTestChange) writeFileSync(join(root, unrelatedTest), 'export {}\n', 'utf8')
+  if (mixedDelta) writeFileSync(join(root, unrelatedSource), 'export const other = 1\n', 'utf8')
   writeFileSync(join(root, '.spec/spexcode.json'), JSON.stringify({ mainBranch: 'main', harnesses: [], ...(scopedTestChange ? { sync: {
     version: 'sync-settings-v1', sourcePaths: ['src'], testPaths: ['tests'], readPaths: [], facts: [], mandatoryTests: [],
     budget: { mode: 'unlimited' }, verifications: [{ definition: { id: 'VERIFY-EXPORT-01', command: ['node', '--test', testPath], cwd: '.', timeoutMs: 10_000 }, environment }],
@@ -225,21 +230,37 @@ contract-schema: sync-v1
         const workspace = join(parent, sessionId)
         git(root, 'worktree', 'add', '-q', '-b', branch, workspace, seed.baseCommit)
         let output: unknown, draft: unknown, owner: string | undefined, impact: 'p0' | 'p1' | undefined
-        if (request.purpose === CROSS_FREEZE_IMPACT_PURPOSE) {
+        const impactFiles = request.purpose === CROSS_FREEZE_IMPACT_PURPOSE ? git(workspace, 'ls-files', '.spex-sync-drafts').split('\n') : []
+        const scopePath = impactFiles.find(path => path.endsWith('/scope.json'))
+        if (scopePath) {
           assert.equal(seed.mode, 'read')
-          const materialPath = git(workspace, 'ls-files', '.spex-sync-drafts').split('\n').find(path => path.endsWith('/review.json'))!
+          assert.ok(mixedDelta)
+          const material = JSON.parse(readFileSync(join(workspace, scopePath), 'utf8')) as { changes: { path: string }[] }
+          assert.deepEqual(material.changes.map(change => change.path), [unrelatedSource])
+          owner = 'source-scope'
+          output = { inputDigest: request.inputDigest, paths: [{ path: unrelatedSource, affectedOwners: [],
+            evidence: 'The separate module has no caller in any workflow or contract in the stage.' }] }
+        } else if (request.purpose === CROSS_FREEZE_IMPACT_PURPOSE) {
+          assert.equal(seed.mode, 'read')
+          const materialPath = impactFiles.find(path => path.endsWith('/review.json'))!
           const material = JSON.parse(readFileSync(join(workspace, materialPath), 'utf8')) as CrossFreezeImpactEvidence['binding']
             & { previous: { commit: string }; current: { commit: string }; changes: { path: string }[]; approvalFile: string | null }
           impact = material.stage; owner = material.owner
           const testOnlyFreeze = retainedAuthor || nativeParentFormalCopy
-          const changedPaths = siblingTestChange ? [siblingTest] : draftRepair ? [targetPath, parentPath] : testOnlyFreeze ? [testPath] : identical ? [] : sourcePaths
+          const changedPaths = residualMixed ? [testPath] : siblingTestChange ? [siblingTest] : draftRepair ? [targetPath, parentPath] : testOnlyFreeze ? [testPath] : identical ? [] : sourcePaths
           assert.deepEqual(material.changes.map(change => change.path), changedPaths)
+          if (residualMixed) {
+            assert.deepEqual(material.omittedSourcePaths, [unrelatedSource])
+            assert.deepEqual(material.omittedTestPaths, [unrelatedTest])
+            assert.ok(material.sourceScopeRef)
+          }
           if (changedPaths.length) {
             const patch = readFileSync(join(workspace, dirname(materialPath), 'changes.diff'), 'utf8')
             if (retainedAuthor && impactPrevious !== oldInput) {
               assert.match(patch, /^\+\/\/ test-only freeze change C$/m)
               assert.doesNotMatch(patch, /^\+\/\/ test-only freeze change B$/m)
-            } else if (draftRepair) assert.match(patch, new RegExp(currentParentId))
+            } else if (residualMixed) assert.match(patch, /^\+\/\/ local test change$/m)
+            else if (draftRepair) assert.match(patch, new RegExp(currentParentId))
             else if (siblingTestChange) assert.match(patch, /^\+\/\/ isolated test change$/m)
             else assert.match(patch, testOnlyFreeze ? /^\+\/\/ test-only freeze change B$/m : /H2 comment only/)
           }
@@ -353,7 +374,8 @@ contract-schema: sync-v1
           owner = task.partitionBinding.partitionId
           const reviewedPath = task.targets[0].path
           assert.equal(readFileSync(join(workspace, reviewedPath), 'utf8'), targetSources.get(reviewedPath))
-          if (active.id !== old.id && !identical && !retainedAuthor && !draftRepair && !nativeParentFormalCopy) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
+          if (active.id !== old.id && residualMixed) assert.match(readFileSync(join(workspace, testPath), 'utf8'), /local test change/)
+          else if (active.id !== old.id && !identical && !retainedAuthor && !draftRepair && !nativeParentFormalCopy) assert.match(readFileSync(join(workspace, sourcePath), 'utf8'), /H2 comment only/)
           if (operatorChallenge && active.id !== old.id && !challenge) {
             rejectedReviewSeed = { ...seed, mode: 'read' }
             output = { verdict: 'repair', checkedBoundaries: [...ELABORATION_BOUNDARIES], findings: [{
@@ -507,7 +529,9 @@ contract-schema: sync-v1
     options.plan = plan
   } else if (scopedTestChange) {
     writeFileSync(join(root, changedTest), readFileSync(join(root, changedTest), 'utf8') + '\n// isolated test change\n', 'utf8')
-    commit('new initial changes only the unrelated test')
+    if (mixedDelta) writeFileSync(join(root, unrelatedSource), 'export const other = 2\n', 'utf8')
+    if (residualMixed) writeFileSync(join(root, testPath), readFileSync(join(root, testPath), 'utf8') + '\n// local test change\n', 'utf8')
+    commit(mixedDelta ? 'new initial changes isolated source and tests' : 'new initial changes only the unrelated test')
   } else if (identical || retainedAuthor && !retainedMiddleImpact) git(root, 'commit', '--allow-empty', '-qm', 'new committed initial with identical Git tree')
   else if (retainedMiddleImpact || nativeParentFormalCopy) {
     writeFileSync(join(root, testPath), readFileSync(join(root, testPath), 'utf8') + '\n// test-only freeze change B\n', 'utf8')
@@ -521,6 +545,24 @@ contract-schema: sync-v1
   active = await admit(currentInput, 'p1-current-initial')
   const oldBefore = { operation: store.readOperation(old.id), attempts: store.listAttempts(old.id), resources: store.listResources(oldAttempt.id) }
   assert.equal(oldBefore.operation.phase, 'superseded')
+  if (residualMixed) {
+    interruptAfter = 'elaboration'
+    const reviewed = await runUntilP1()
+    assert.equal(reviewed.status, 'recovery_required', JSON.stringify(reviewed.failure))
+    const proof = read<ElaborationResult>(stages(store.listAttempts(active.id)[0]).get(localKey)!).rounds.at(-1)!
+    assert.equal(proof.crossFreezeAuthor?.version, 'elaboration-cross-freeze-author-v1')
+    assert.deepEqual(proof.traces[0], oldRound.traces[0])
+    assert.equal(proof.inheritedReview, undefined)
+    const dispatched = () => calls.filter(call => call.operationId === active.id)
+      .map(call => call.impact ?? (call.owner === 'source-scope' ? 'source-scope' : call.purpose))
+    assert.deepEqual(dispatched(), ['source-scope', 'p1', 'elaboration_review'])
+    interruptAfter = 'export-intent'
+    reopen()
+    const replay = await runUntilP1()
+    assert.equal(replay.failure?.message, stopBeforeGeneration, JSON.stringify(replay.failure))
+    assert.deepEqual(dispatched(), ['source-scope', 'p1', 'elaboration_review'])
+    return
+  }
   if (nativeParentCopy) {
     assert.notEqual(currentInput.immutableTree, oldInput.immutableTree)
     assert.equal(git(root, 'show', `${currentInput.headCommit}:${parentPath}`), git(root, 'show', `${oldInput.headCommit}:${parentPath}`))
@@ -802,7 +844,8 @@ contract-schema: sync-v1
     const current = store.listAttempts(active.id)[0], currentStages = stages(current)
     if (builderThreeFreezes) assert.equal(result.failure?.message, stopAfterCandidateReview, JSON.stringify(result.failure))
     else assert.equal(result.status, 'recovery_required', JSON.stringify({ failure: result.failure, currentCalls: currentCalls(), stages: [...currentStages.keys()] }))
-    const expectedCalls = siblingTestChange ? [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review', CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review', 'code_review']
+    const expectedCalls = mixedDelta ? [CROSS_FREEZE_IMPACT_PURPOSE]
+      : siblingTestChange ? [CROSS_FREEZE_IMPACT_PURPOSE, 'code_behavior_review', CROSS_FREEZE_IMPACT_PURPOSE, 'elaboration_review', 'code_review']
       : builderReviewOnly ? ['code_review'] : []
     assert.deepEqual(currentCalls(), expectedCalls, '保留等价实际构建，独审只派缺失分区')
     if (formalP2Retry) {
@@ -832,7 +875,7 @@ contract-schema: sync-v1
     assert.notEqual(carried.candidate?.digest, previous.candidate?.digest)
     if (scopedTestChange) {
       assert.notEqual(carried.candidate?.tree, previous.candidate?.tree)
-      assert.equal(git(root, 'diff', '--name-only', previous.candidate!.tree, carried.candidate!.tree), changedTest)
+      assert.equal(git(root, 'diff', '--name-only', previous.candidate!.tree, carried.candidate!.tree), mixedDelta ? `${unrelatedSource}\n${changedTest}` : changedTest)
     } else assert.equal(carried.candidate?.tree, previous.candidate?.tree)
     if (omitV2Edge) {
       assert.deepEqual(carried.partitionEvidence!.map(member => member.partitionId), oldEvidence.filter(member => !member.partitionId.startsWith('edge:')).map(member => member.partitionId))
@@ -866,6 +909,10 @@ contract-schema: sync-v1
       assert.equal(member.inheritedReview?.fromAttemptId, oldAttempt.id)
       assert.deepEqual(member.traces, original.traces)
       assert.deepEqual(member.review, original.review)
+      if (mixedDelta) {
+        assert.deepEqual(member.inheritedReview?.omittedSourcePaths, [unrelatedSource])
+        assert.deepEqual(member.inheritedReview?.sourceScopeRef, currentStages.get('cross-freeze-source-scope'))
+      }
     }
     if (builderThreeFreezes) {
       const middle = active
@@ -895,7 +942,7 @@ contract-schema: sync-v1
       }
       return
     }
-    if (builderReviewOnly || plannedBuilder) {
+    if (builderReviewOnly || plannedBuilder || mixedDelta) {
       interruptAfter = 'export-intent'
       reopen()
       const resumed = await runUntilP1()
@@ -933,7 +980,9 @@ contract-schema: sync-v1
         return
       }
     }
-    const lost = reuseBuilder ? previous.traces.find(trace => trace.purpose === (plannedBuilder ? 'implementation_plan' : 'code_generate'))!.sessionId
+    const missingScope = mixedDelta && !plannedBuilder
+    const lost = missingScope ? calls.find(call => call.operationId === active.id && call.owner === 'source-scope')!.sessionId
+      : reuseBuilder ? previous.traces.find(trace => trace.purpose === (plannedBuilder ? 'implementation_plan' : 'code_generate'))!.sessionId
       : oldEvidence.find(member => member.partitionId.startsWith('edge:'))!.traces[0].sessionId
     const path = realpathSync(sessionRecordPath(lost)), backup = join(parent, 'historical-edge-reviewer.runtime.json')
     assert.ok(path.startsWith(realpathSync(testHome) + sep))
@@ -942,7 +991,7 @@ contract-schema: sync-v1
       interruptAfter = undefined
       reopen()
       const rejected = await runUntilP1()
-      assert.equal(rejected.failure?.code, plannedBuilder ? 'accepted_implementation_plan_binding' : reuseBuilder ? 'accepted_builder_binding' : 'accepted_review_binding', JSON.stringify(rejected.failure))
+      assert.equal(rejected.failure?.code, missingScope ? 'cross_freeze_native_binding' : plannedBuilder ? 'accepted_implementation_plan_binding' : reuseBuilder ? 'accepted_builder_binding' : 'accepted_review_binding', JSON.stringify(rejected.failure))
       assert.deepEqual(currentCalls(), expectedCalls, '缺失的原构建或独审不静默补签或重派')
       assert.equal(stages(store.listAttempts(active.id)[0]).has('v3:VERIFY-EXPORT-01'), false)
     } finally {
