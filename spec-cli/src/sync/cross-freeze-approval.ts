@@ -72,12 +72,11 @@ export function behaviorApprovalTaskDigest(task: Record<string, unknown>, projec
 
 export function approvalTestProjection(
   before: InputSnapshot, after: InputSnapshot, oldScope: TestDependencyScope, scope: TestDependencyScope, approved: unknown,
-  reviewedPaths: readonly string[] = [],
+  reviewedPaths: readonly string[] = [], mode: 'equivalence' | 'impact' = 'equivalence',
 ): TestProjection | undefined {
   const previous = verifySnapshot(before), current = verifySnapshot(after)
   const changes = actualTreeDiff(previous, current)
-  if (!changes.length || changes.some(({ path, preMode, postMode }) =>
-    path.startsWith('.spec/') || isHostPrivatePath(path) || preMode === '120000' || postMode === '120000')) return undefined
+  if (!changes.length || changes.some(({ path }) => path.startsWith('.spec/') || isHostPrivatePath(path))) return undefined
   const roles = frozenSyncTestRoles(after)
   if (!roles) return undefined
   const mandatory = new Map<string, Set<string>>()
@@ -91,6 +90,7 @@ export function approvalTestProjection(
   const ownedPaths = [...oldScope.sourcePaths, ...scope.sourcePaths, ...scope.changedPaths, ...oldScope.changedPaths]
   const evidence = JSON.stringify(approved) ?? ''
   const changedPaths = changes.map(({ path }) => path)
+  const changed = new Set(changedPaths)
   const specClaims = new Set<string>()
   if (changedPaths.some(path => mandatory.has(path))) {
     for (const { path, mode, oid } of [...previous, ...current]) {
@@ -109,23 +109,25 @@ export function approvalTestProjection(
   const localTest = (path: string): boolean =>
     localPaths.has(path) || explicitlyBound(path) || reviewedPaths.includes(path)
       || evidence.includes(path) || evidence.includes(posix.basename(path))
-  for (const path of changedPaths) {
-    if (coveredPath(path, roles.sourcePaths)) return undefined
-    const ids = mandatory.get(path)
-    if (!ids) {
-      if (!coveredPath(path, roles.testPaths) || localTest(path)) return undefined
-      continue
+  const paths = new Set(changes.filter(({ path, preMode, postMode }) => {
+    if (preMode === '120000' || postMode === '120000' || coveredPath(path, roles.sourcePaths)) return false
+    if (mode === 'impact') {
+      // A literal Git pathspec also selects descendants when a file becomes a directory.
+      for (let parent = posix.dirname(path); parent !== '.'; parent = posix.dirname(parent))
+        if (changed.has(parent)) return false
     }
-    if (explicitlyBound(path)) return undefined
+    const ids = mandatory.get(path)
+    if (!ids) return coveredPath(path, roles.testPaths) && !localTest(path)
+    if (explicitlyBound(path)) return false
     const oldEntry = previous.find(entry => entry.path === path), entry = current.find(item => item.path === path)
-    if (!oldEntry || !entry || oldEntry.mode !== entry.mode) return undefined
+    if (!oldEntry || !entry || oldEntry.mode !== entry.mode) return false
     const oldText = readObject(commonDir, oldEntry.oid), newText = readObject(commonDir, entry.oid)
-    if (!isUtf8Text(oldText) || !isUtf8Text(newText)) return undefined
+    if (!isUtf8Text(oldText) || !isUtf8Text(newText)) return false
     const targets = addedVerificationTargetPaths(oldText.toString('utf8'), newText.toString('utf8'), ids)
-    if (!targets || targets.some(target => !coveredPath(target, roles.testPaths) || coveredPath(target, roles.sourcePaths)
-      || !current.some(item => item.path === target && item.mode !== '120000') || localTest(target))) return undefined
-  }
-  return { commonDir, paths: new Set(changedPaths) }
+    return targets?.every(target => coveredPath(target, roles.testPaths) && !coveredPath(target, roles.sourcePaths)
+      && current.some(item => item.path === target && item.mode !== '120000') && !localTest(target)) === true
+  }).map(change => change.path))
+  return paths.size && (mode === 'impact' || paths.size === changes.length) ? { commonDir, paths } : undefined
 }
 
 export function behaviorApprovalCandidateDigest(analysis: CodeBehaviorAnalysis): string {

@@ -28,6 +28,12 @@ test('静态必验入口只定位已登记数组的追加选择器', () => {
   const before = program(originals)
   const after = program(originals + ", 'tests/test_a.py::test_new', 'tests/test_c.py::test_c'")
   assert.deepEqual(addedVerificationTargetPaths(before, after, ids), ['backend/tests/test_a.py', 'backend/tests/test_c.py'])
+  const advertised = program("'tests/test_a.py::test_old', 'tests/test_a.py::test_other', 'tests/test_b.py'")
+  assert.deepEqual(addedVerificationTargetPaths(advertised, program("'tests/test_a.py', 'tests/test_b.py'"), ids),
+    ['backend/tests/test_a.py'])
+  assert.equal(addedVerificationTargetPaths(advertised, program("'tests/test_a.py::test_other', 'tests/test_b.py'"), ids), undefined)
+  assert.equal(addedVerificationTargetPaths(advertised, program("'tests/test_b.py', 'tests/test_a.py'"), ids), undefined)
+  assert.equal(addedVerificationTargetPaths(before, program("'tests/test_a.py', 'tests/test_b.py::test_narrow'"), ids), undefined)
   for (const changed of [
     program("'tests/test_b.py'"),
     program("'tests/test_b.py', 'tests/test_a.py::test_old'"),

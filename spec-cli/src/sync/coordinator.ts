@@ -2978,15 +2978,30 @@ function authenticateCrossFreezeImpactRetry(
 }
 
 function crossFreezeP0ImpactInput(
-  operation: SyncOperation, attemptId: string, source: CrossFreezeSource, partitionId: string,
+  store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, source: CrossFreezeSource, partition: SyncPartition,
   author: NonNullable<ReturnType<typeof historicalBehaviorAuthor>>, seed: StageWorktree,
-  readPaths: readonly string[], timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef,
+  timeoutMs: ElaborationSessionRequest['timeoutMs'], rawRef: BlobRef,
 ): Parameters<typeof prepareCrossFreezeImpactReview>[0] {
+  const protocol = stage<{ scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'behavior-draft-protocol')
+  const projection = protocol?.scopedCrossFreezeImpact === true && operation.origin === 'initial'
+    && author.approvalOperation.origin === 'initial' && author.reviewDraft
+    ? p0ApprovalTestProjection(author, author.approvalOperation.input, operation.input, partition, 'impact') : undefined
   return {
-    operation, attemptId, source: { ...source, operation: author.approvalOperation, attempts: [author.approvalAttempt] }, owner: partitionId, stage: 'p0', seed, timeoutMs, readPaths,
+    operation, attemptId: attempt.id, source: { ...source, operation: author.approvalOperation, attempts: [author.approvalAttempt] },
+    owner: partition.id, stage: 'p0', seed, timeoutMs, readPaths: partition.readPaths, omittedTestPaths: projection?.paths,
     prior: { attemptId: author.approvalAttempt.id, candidateDigest: rawRef.sha256, resultRef: rawRef, approvalRef: author.approvalRef,
       author: author.authorTrace, reviewer: author.reviewTrace },
   }
+}
+
+function p0ApprovalTestProjection(
+  author: HistoricalBehaviorAuthor, before: InputSnapshot, after: InputSnapshot, partition: SyncPartition,
+  mode: 'equivalence' | 'impact',
+): TestProjection | undefined {
+  if (!author.reviewDraft) return undefined
+  const { checkedPaths } = JSON.parse(readStageDraft(after.source.commonDir, author.reviewDraft, author.reviewDraft)) as { checkedPaths: string[] }
+  const { changes, facts, findings, newNodes } = author.approval
+  return approvalTestProjection(before, after, author.partition, partition, { changes, facts, findings, newNodes }, checkedPaths, mode)
 }
 
 function crossFreezeP0AuthorProof(
@@ -3016,9 +3031,7 @@ function identicalCrossFreezeP0Author(
       || !task && !inputs.omittedTestPaths) return null
     const partition = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result.partitions.find(item => item.id === partitionId)
     if (!partition) return null
-    const reviewedPaths = (JSON.parse(readStageDraft(commonDir, author.reviewDraft, author.reviewDraft)) as { checkedPaths: string[] }).checkedPaths
-    const { changes, facts, findings, newNodes } = author.approval
-    projection = approvalTestProjection(author.reviewInput, operation.input, author.partition, partition, { changes, facts, findings, newNodes }, reviewedPaths)
+    projection = p0ApprovalTestProjection(author, author.reviewInput, operation.input, partition, 'equivalence')
     if (!projection
       || behaviorApprovalTreeDigest(author.reviewComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)
       || behaviorApprovalTreeDigest(oldComposedTree, projection) !== behaviorApprovalTreeDigest(inputs.composedTree, projection)) return null
@@ -3067,7 +3080,7 @@ function readCrossFreezeP0Impact(
       || !store.findResource(origin.id, evidence.requestKey))
     fail('cross_freeze_native_binding', '保留的影响复核缺少同一个分区来源、当前树或正式 Native 资源')
   const rawRef = { sha256: contentHash(readStageDraft(operation.input.source.commonDir, author.draft, author.draft)) }
-  const input = crossFreezeP0ImpactInput(operation, origin.id, selected.source, partition.id, author, evidence.binding.seed, checkedPaths, timeoutMs, rawRef)
+  const input = crossFreezeP0ImpactInput(store, operation, origin, selected.source, partition, author, evidence.binding.seed, timeoutMs, rawRef)
   const prepared = restoreCrossFreezeImpactReview(input, worktree)
   const actual = authenticateCrossFreezeImpact(store, operation, origin, prepared, evidence.trace, evidence.output, readRecordForResult)
   if (canonical(actual) !== canonical(evidence)) fail('cross_freeze_native_binding', '保留影响复核与原 Native 结论不同')
@@ -5833,8 +5846,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
         if (!selected.source.legacyImpactEligible) return null
         let seed: StageWorktree | undefined, rawRef: BlobRef | undefined, retrying = false
         const impactInput = (owner: SyncOperation, prior: SyncAttempt, timeoutMs: ElaborationSessionRequest['timeoutMs']) =>
-          crossFreezeP0ImpactInput(owner, prior.id, selected.source, partition.id, author,
-            seed ??= stageWorktree(commonDir, operation.input.headCommit, view.composed.tree), partition.readPaths, timeoutMs,
+          crossFreezeP0ImpactInput(store, owner, prior, selected.source, partition, author,
+            seed ??= stageWorktree(commonDir, operation.input.headCommit, view.composed.tree), timeoutMs,
             rawRef ??= writeEvidenceBytes(commonDir, Buffer.from(readStageDraft(commonDir, author.draft, author.draft), 'utf8')))
         for (const { owner, prior } of crossFreezeImpactHistory(store, operation, current, bindingOwner)) {
           await yieldToControl()
@@ -6491,10 +6504,10 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             const originalSelection = binding.baselineSelectionRef ? JSON.parse(readEvidence(operation.input.source.commonDir, binding.baselineSelectionRef).toString('utf8')) as FrozenBaselineSelection : undefined
             previousDecisionReadPaths = unique([...originalPlan.readPaths, ...originalSelection?.bindings.flatMap(binding => binding.resource.kind === 'path' ? [binding.resource.path] : []) ?? []])
           }
-          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true }>(store, operation, attempt, 'behavior-draft-protocol')
+          let behaviorProtocol = stage<{ version: 'code-behavior-draft-v1'; contextTransport?: CodeBehaviorContextTransport; exactChangedPathsPreflight?: true; authorEvidencePreflight?: true; reviewCoveragePreflight?: true; reviewDuplicatePreflight?: true; scopedCrossFreezeImpact?: true }>(store, operation, attempt, 'behavior-draft-protocol')
           if (behaviorProtocol && Object.hasOwn(behaviorProtocol, 'contextTransport') && !isCodeBehaviorContextTransport(behaviorProtocol.contextTransport)) fail('behavior_context_transport_unsupported', '持久P0 contextTransport字段存在但不受支持；仅字段缺席允许legacy运输')
           if (!behaviorProtocol && options.plan.agentWorkflow && !attempt.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('code_behavior_'))) {
-            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true }
+            behaviorProtocol = { version: 'code-behavior-draft-v1', contextTransport: 'git-json-v6', exactChangedPathsPreflight: true, authorEvidencePreflight: true, reviewCoveragePreflight: true, reviewDuplicatePreflight: true, scopedCrossFreezeImpact: true }
             saveStage(store, fence, 'behavior-draft-protocol', behaviorProtocol)
           }
           p0StatusOnly = behaviorProtocol?.contextTransport !== undefined && behaviorProtocol.contextTransport !== 'git-json-v1'

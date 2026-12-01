@@ -1,5 +1,6 @@
 import { Ajv } from 'ajv'
 import { isDeepStrictEqual } from 'node:util'
+import { crossFreezeGitPatch } from './cross-freeze-provenance.js'
 import type { CrossFreezeSource } from './cross-freeze-source.js'
 import type { ElaborationSessionRequest, ElaborationSessionResult, ElaborationTrace } from './elaboration-types.js'
 import { syncModel } from './model-selection.js'
@@ -30,6 +31,7 @@ type ImpactReviewInput = Pick<ElaborationSessionRequest, 'timeoutMs' | 'signal'>
   stage: 'p0' | 'p1'
   seed: StageWorktree
   readPaths?: readonly string[]
+  omittedTestPaths?: ReadonlySet<string>
 }
 
 type ReviewBinding = {
@@ -41,6 +43,7 @@ type ReviewBinding = {
   provenanceDigest: string
   seed: StageWorktree
   readPaths: string[]
+  omittedTestPaths?: string[]
 }
 
 type Verdict = 'reuse' | 'affected'
@@ -98,7 +101,7 @@ function assertCurrentSeed(commonDir: string, seed: StageWorktree, headCommit: s
 }
 
 function impactFiles(input: ImpactReviewInput) {
-  const { operation, attemptId, source, prior, owner, stage, seed } = input
+  const { operation, attemptId, source, prior, owner, stage, seed, omittedTestPaths } = input
   const { commonDir } = operation.input.source
   const { operation: oldOperation, provenance } = source, { digest, patch, ...delta } = provenance
   if (!source.legacyImpactEligible || oldOperation.id === operation.id || oldOperation.policyDigest !== operation.policyDigest
@@ -109,12 +112,17 @@ function impactFiles(input: ImpactReviewInput) {
     || prior.approvalRef && !prior.reviewer?.sessionId || prior.reviewer && !prior.reviewer.sessionId)
     throw new Error('影响复核缺少精确的双冻结来源、原候选或原审查身份')
 
+  const changes = delta.changes.filter(change => !omittedTestPaths?.has(change.path))
+  if (omittedTestPaths?.size && (stage !== 'p0' || delta.changes.length - changes.length !== omittedTestPaths.size))
+    throw new Error('影响复核的测试范围必须来自 P0 完整冻结差量')
+  const changedPaths = changes.map(change => change.path)
   assertCurrentSeed(commonDir, seed, operation.input.headCommit)
   const binding: ReviewBinding = {
     version,
     current: { operationId: operation.id, attemptId, inputId: operation.input.id, policyDigest: operation.policyDigest },
     prior: { ...prior, operationId: oldOperation.id, inputId: oldOperation.input.id },
     owner, stage, provenanceDigest: digest, seed, readPaths: [...new Set(input.readPaths ?? [])].sort(),
+    ...(omittedTestPaths?.size ? { omittedTestPaths: [...omittedTestPaths].sort() } : {}),
   }
   const folder = `.spex-sync-drafts/cross-freeze-impact-${hash(binding)}`
   const seedEntries = readTree(commonDir, seed.tree)
@@ -125,35 +133,38 @@ function impactFiles(input: ImpactReviewInput) {
 
   const approvalFile = prior.approvalRef?.sha256 === prior.resultRef.sha256 ? 'candidate.json' : 'approval.json'
   const files = [
-    { path: `${folder}/review.json`, source: JSON.stringify({ ...binding, ...delta, digest, candidateFile: 'candidate.json', approvalFile: prior.approvalRef ? approvalFile : null }, null, 2) },
-    { path: `${folder}/changes.diff`, source: patch },
+    { path: `${folder}/review.json`, source: JSON.stringify({ ...binding, ...delta, changes, digest, candidateFile: 'candidate.json', approvalFile: prior.approvalRef ? approvalFile : null }, null, 2) },
+    { path: `${folder}/changes.diff`, source: binding.omittedTestPaths
+      ? crossFreezeGitPatch(commonDir, delta.previous.tree, delta.current.tree, changedPaths).toString('utf8') : patch },
     { path: `${folder}/candidate.json`, source: readReviewMaterial(commonDir, prior.resultRef) },
     ...(prior.approvalRef && approvalFile === 'approval.json' ? [{ path: `${folder}/approval.json`, source: readReviewMaterial(commonDir, prior.approvalRef) }] : []),
   ]
-  return { binding, files, seedEntries, folder }
+  return { binding, files, seedEntries, folder, changedPaths }
 }
 
 function impactRequest(input: ImpactReviewInput, material: ReturnType<typeof impactFiles>, worktree: StageWorktree): CrossFreezeImpactReview {
   const { operation, attemptId, source: { provenance }, stage, timeoutMs, signal } = input
   const { commonDir, canonicalRoot } = operation.input.source
-  const { binding, folder } = material
+  const { binding, folder, changedPaths } = material
   const inputDigest = hash({ binding, worktree })
   const requestKey = `sync:${attemptId}:${CROSS_FREEZE_IMPACT_PURPOSE}:${stage}:${inputDigest}`
   const prompt = [
     '独立复核旧候选对当前冻结分区的适用性。', STAGE_READING_INSTRUCTIONS,
     `读取 ${folder}/review.json、同目录 changes.diff 和引用的原候选及原批准文件。`,
-    '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查完整 changes 中的路径，包括旧读集之外的调用、共享依赖、契约、配置和测试发现。删除与新增分别报告。',
+    binding.omittedTestPaths
+      ? '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查 changes 内剩余路径，包括旧读集之外的调用、共享依赖、契约、配置和测试发现。删除与新增分别报告。omittedTestPaths 已由程序按当前分区核验，无须逐路径输出。发现这些测试实际影响本区时仍须给出 affected，并在 history 说明。'
+      : '对照两个冻结的 Git 对象、旧候选和当前阶段可见的源码及规范。逐一核查完整 changes 中的路径，包括旧读集之外的调用、共享依赖、契约、配置和测试发现。删除与新增分别报告。',
     '每个 paths 条目写精确仓库路径、实际观察到的文件位置或符号及事实 evidence、对当前分区义务的理由 reason 和 verdict。即使无路径变化，history 也须给出实际检查的历史证据和适用理由。',
     '所有变化均已查明且旧候选仍适用时给 reuse；有变化影响本区或证据不足时给 affected，并写出具体影响。只读复核，常规阶段审批由当前操作决定。',
   ].join('\n')
   return {
     request: { root: canonicalRoot, base: worktree.baseCommit, worktree, requestKey, inputDigest, purpose: CROSS_FREEZE_IMPACT_PURPOSE, prompt,
-      schema: impactSchema(inputDigest, provenance.previous.commit, provenance.current.commit, provenance.changes.length), timeoutMs, model: syncModel(operation), signal },
-    binding, changedPaths: provenance.changes.map(change => change.path), commonDir,
+      schema: impactSchema(inputDigest, provenance.previous.commit, provenance.current.commit, changedPaths.length), timeoutMs, model: syncModel(operation), signal },
+    binding, changedPaths, commonDir,
   }
 }
 
-/** 以已认证的旧候选和完整差量冻结当前 owner 的只读 Native 请求。 */
+/** 以已认证的旧候选和完整差量冻结当前 owner 的只读范围及 Native 请求。 */
 export function prepareCrossFreezeImpactReview(input: ImpactReviewInput): CrossFreezeImpactReview {
   const material = impactFiles(input), { commonDir } = input.operation.input.source
   const worktree = stageWorktree(commonDir, input.seed.baseCommit, overlayStageTree(commonDir, input.seed.tree, material.files))
