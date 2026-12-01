@@ -1,3 +1,4 @@
+import { llmManagerRequested, readManagedGroupConcurrency } from '../llm-manager-host.js'
 import { ELABORATION_BOUNDARIES, ELABORATION_COMPACT_CONTEXT, ELABORATION_GENERATION_GUIDANCE, ELABORATION_GENERATION_GUIDANCE_V1, ELABORATION_GENERATION_GUIDANCE_V2, ELABORATION_GENERATION_GUIDANCE_V3, ELABORATION_GENERATION_GUIDANCE_V4, READONLY_SPEC_REPAIR_RENDER_BASE, partitionedElaborationCoverageMatches, type AnalysisOnlyPartitionEvidence, type ElaborationGenerationGuidance } from './elaboration-types.js'
 import { finiteSyncBudget, syncDeadlineExpired } from './budget.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -15,7 +16,7 @@ import type { CrossFreezeSource } from './cross-freeze-source.js'
 import { lockCrossFreezeSource } from './cross-freeze-binding.js'
 import { frozenSyncCanonicalBranch } from './settings.js'
 import { CROSS_FREEZE_IMPACT_PURPOSE, CrossFreezeImpactVerdictError, prepareCrossFreezeImpactReview, restoreCrossFreezeImpactReview, verifyCrossFreezeImpactReview, type CrossFreezeImpactEvidence, type CrossFreezeImpactReview } from './cross-freeze-impact-review.js'
-import { sourceImpactOwners, sourceScopeChanges, sourceScopeRequest, verifySourceScope, type SourceScope, type SourceScopeInput } from './cross-freeze-source-scope.js'
+import { sourceImpactOwners, sourceScopeChanges, sourceScopeFromGit, sourceScopeRequest, verifySourceScope, type SourceScope, type SourceScopeInput } from './cross-freeze-source-scope.js'
 import { analyzeCodeBehavior, authoredContractChanges, CODE_BEHAVIOR_DRAFT_COMMIT_MISSING, CODE_BEHAVIOR_FAILURE_STATUS, CODE_BEHAVIOR_GUIDANCE_VERSION, CODE_BEHAVIOR_REVIEW_COVERAGE_MISSING, LEGACY_CODE_BEHAVIOR_GUIDANCE_VERSION, codeBehaviorReviewSchema, codeBehaviorContinuationStatus, codeBehaviorDraftStatus, deriveBehaviorAuthorization, isCodeBehaviorContextTransport, readCodeBehaviorContext, type CodeBehaviorContextTransport, type CodeBehaviorCrossFreezeAuthor, type CodeBehaviorReviewReference } from './code-behavior.js'
 import type { CodeBehaviorAnalysis, CodeBehaviorApprovalInputs, CodeBehaviorCrossFreezeAuthorProof, CodeBehaviorEvidence, CodeBehaviorIdenticalAuthorProof, SyncDecisionInput } from './writeback-types.js'
 import { approvalPartitionBasis, approvalTestProjection, behaviorApprovalAuthorRulesDigest, behaviorApprovalCandidateDigest, behaviorApprovalReviewTree, behaviorApprovalRulesDigest, behaviorApprovalTaskDigest, behaviorApprovalTreeDigest, candidateReviewApprovalDigest, generationTestScope, P0_AUTHOR_RULE_EVIDENCE, REPOSITORY_TEST_PATH_EVIDENCE, testPathEvidenceVersion, unrelatedReviewSpecPaths, type P0AuthorRuleEvidenceBinding, type TestPathEvidenceBinding, type TestPathEvidenceVersion, type TestProjection } from './cross-freeze-approval.js'
@@ -2932,18 +2933,22 @@ function findLockedCrossFreezeSource(store: SyncStore, operation: SyncOperation,
 
 type SavedSourceScope = {
   bindingRef: BlobRef; seed: StageWorktree; worktree: StageWorktree
-  timeoutMs: ElaborationSessionRequest['timeoutMs']; trace: ElaborationTrace; output: unknown
+  timeoutMs: ElaborationSessionRequest['timeoutMs']; trace: ElaborationTrace; output: unknown; unresolvedOnly?: true
 }
-type ScopedSources = { ref: BlobRef; paths: SourceScope; trace: ElaborationTrace; owners: ReadonlySet<string> }
+type SavedGitSourceScope = {
+  bindingRef: BlobRef; provenanceDigest: string; previousPlanDigest: string; currentPlanDigest: string
+}
+type ScopedSources = { ref: BlobRef; paths: SourceScope; trace?: ElaborationTrace; owners: ReadonlySet<string> }
 const sourceScopeStage = 'cross-freeze-source-scope'
 const scopeOwners = (basis: Pick<SourceScopeInput, 'current' | 'previous'>): Set<string> =>
   new Set(basis.current.partitions.map(owner => owner.id).filter(id => basis.previous.partitions.some(owner => owner.id === id)))
 
 function sourceScopeBasis(
   store: SyncStore, operation: SyncOperation, attempt: SyncAttempt, selected: NonNullable<ReturnType<typeof readLockedCrossFreezeSource>>,
+  legacy = false,
 ): Omit<SourceScopeInput, 'seed' | 'timeoutMs'> | null {
   const { source, bindingRef } = selected
-  if (!source.legacyImpactEligible || operation.origin !== 'initial' || source.operation.origin !== 'initial'
+  if (legacy && (!source.legacyImpactEligible || operation.origin !== 'initial' || source.operation.origin !== 'initial')
     || !sourceScopeChanges(operation.input, source.provenance).length) return null
   const current = partitionStage<SyncPartitionPlan>(store, operation, attempt, 'partition-plan')?.result
   if (!current) return null
@@ -2954,23 +2959,34 @@ function sourceScopeBasis(
   return null
 }
 
+function gitScopeBinding(basis: NonNullable<ReturnType<typeof sourceScopeBasis>>): SavedGitSourceScope {
+  return { bindingRef: basis.bindingRef, provenanceDigest: basis.provenance.digest,
+    previousPlanDigest: contentHash(canonical(basis.previous)), currentPlanDigest: contentHash(canonical(basis.current)) }
+}
+
 function readSourceScope(
   store: SyncStore, operation: SyncOperation, selected: NonNullable<ReturnType<typeof readLockedCrossFreezeSource>>,
   ref?: BlobRef, readNativeRecord: (id: string) => NativeRunRecord | null = readRecord,
 ): ScopedSources | null {
   for (const owner of crossFreezeRetryOwners(store, operation, 'approved-expansion')) {
     for (const attempt of store.listAttempts(owner.id).reverse()) {
-      const original = partitionStage<SavedSourceScope>(store, owner, attempt, sourceScopeStage)
+      const original = partitionStage<SavedSourceScope | SavedGitSourceScope>(store, owner, attempt, sourceScopeStage)
       if (!original || ref && original.resultRef.sha256 !== ref.sha256 || original.result.bindingRef.sha256 !== selected.bindingRef.sha256) continue
-      const basis = sourceScopeBasis(store, owner, attempt, selected)
-      const { seed, worktree, timeoutMs, trace, output } = original.result
+      if ('provenanceDigest' in original.result) {
+        const basis = sourceScopeBasis(store, owner, attempt, selected)
+        if (!basis || canonical(original.result) !== canonical(gitScopeBinding(basis)))
+          fail('cross_freeze_git_binding', '保留的 Git 源码范围与冻结差量或分区计划不匹配')
+        return { ref: original.resultRef, paths: sourceScopeFromGit(basis), owners: scopeOwners(basis) }
+      }
+      const basis = sourceScopeBasis(store, owner, attempt, selected, true)
+      const { seed, worktree, timeoutMs, trace, output, unresolvedOnly } = original.result
       const { commonDir } = owner.input.source
       if (!basis || seed.tree !== attempt.composedInput?.tree
         || objectGit(commonDir, ['rev-parse', `${seed.baseCommit}^{tree}`]).toString().trim() !== seed.tree
         || objectGit(commonDir, ['rev-parse', `${seed.baseCommit}^@`]).toString().trim() !== owner.input.headCommit)
         fail('cross_freeze_native_binding', '保留的源码影响范围缺少原分区计划或冻结树')
       const input = { ...basis, seed, timeoutMs }
-      const prepared = sourceScopeRequest(input, worktree)
+      const prepared = sourceScopeRequest(input, worktree, unresolvedOnly)
       const result = prepared && store.findResource(attempt.id, prepared.request.requestKey)
         && completedNativeStageResult(store, owner, attempt, prepared.request, trace, output, '', undefined, readNativeRecord)
       if (!prepared || !result) fail('cross_freeze_native_binding', '保留的源码影响范围缺少原 Native 结算')
@@ -2991,8 +3007,10 @@ function omittedSources(scope: ScopedSources | null, owners: readonly string[], 
   return paths
 }
 
-const independentSourceScope = (scope: ScopedSources, ...prior: NativeSessionRef[]): boolean => prior.every(trace =>
-  trace.sessionId !== scope.trace.sessionId && trace.threadId !== scope.trace.threadId && trace.turnId !== scope.trace.turnId)
+function independentSourceScope(scope: ScopedSources, ...prior: NativeSessionRef[]): boolean {
+  const source = scope.trace
+  return !source || prior.every(trace => trace.sessionId !== source.sessionId && trace.threadId !== source.threadId && trace.turnId !== source.turnId)
+}
 
 function codeProjectionFields(projection: TestProjection | undefined, sourcePaths: ReadonlySet<string>, scope: ScopedSources | null) {
   if (!projection) return {}
@@ -4277,6 +4295,9 @@ export async function runSyncOperation(store: SyncStore, operationId: string, su
 
 async function runSyncOperationInScope(store: SyncStore, operationId: string, supplied: SyncCoordinatorOptions): Promise<SyncCoordinatorResult> {
   const options = { ...supplied, plan: structuredClone(supplied.plan) }
+  const partitionParallelism = () => options.plan.version !== 'sync-coordinator-v2' ? 1
+    : !options.runner && !options.nativeExecution?.resolveManagedRoute && llmManagerRequested() ? readManagedGroupConcurrency()
+    : options.plan.partitionPolicy.maxParallel ?? 1
   let statusOnlyAnalysisFailure: unknown
   let operation = store.readOperation(operationId)
   const model = syncModel(operation)
@@ -5987,10 +6008,20 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const basis = sourceScopeBasis(store, operation, current, selected)
           if (!basis) return null
           assertMaterialFence()
-          const commonDir = operation.input.source.commonDir
-          const seed = stageWorktree(commonDir, operation.input.headCommit, view.composed.tree)
-          const input = { ...basis, seed, timeoutMs: callTimeoutMs }
-          const prepared = sourceScopeRequest(input)
+          const paths = sourceScopeFromGit(basis)
+          const canReview = selected.source.legacyImpactEligible && operation.origin === 'initial' && selected.source.operation.origin === 'initial'
+          const makeInput = () => ({ ...basis, seed: stageWorktree(operation.input.source.commonDir, operation.input.headCommit, view.composed.tree), timeoutMs: callTimeoutMs })
+          const prefix = `sync:${current.id}:${CROSS_FREEZE_IMPACT_PURPOSE}:p0:`
+          const priorInput = canReview && current.dispatchPlans.some(dispatch => dispatch.key.startsWith(prefix)) ? makeInput() : null
+          const legacy = priorInput && sourceScopeRequest(priorInput)
+          const priorScope = legacy && current.dispatchPlans.some(dispatch => dispatch.key === legacy.request.requestKey) ? legacy : null
+          if (!priorScope && (!canReview || ![...paths.values()].some(path => path.unknown))) {
+            const ref = saveStage(store, fence, sourceScopeStage, gitScopeBinding(basis),
+              operation.baselineSelection ? undefined : { readSetDigest: operation.readSetDigest })
+            return { ref, paths, owners: scopeOwners(basis) }
+          }
+          const input = priorInput ?? makeInput()
+          const prepared = priorScope ?? sourceScopeRequest(input, undefined, true)
           if (!prepared) return null
           const { request } = prepared
           try {
@@ -6003,8 +6034,8 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
               && completedNativeStageResult(store, operation, origin, request, trace, supplied.output, '', undefined, options.nativeExecution?.runtime?.readRecord ?? readRecord)
             if (!result) fail('cross_freeze_native_binding', '源码影响范围缺少当前 Native 结算')
             const paths = verifySourceScope(input, prepared, result)
-            const ref = saveStage(store, fence, sourceScopeStage, { bindingRef: selected.bindingRef, seed, worktree: request.worktree,
-              timeoutMs: request.timeoutMs, trace, output: supplied.output } satisfies SavedSourceScope,
+            const ref = saveStage(store, fence, sourceScopeStage, { bindingRef: selected.bindingRef, seed: input.seed, worktree: request.worktree,
+              timeoutMs: request.timeoutMs, trace, output: supplied.output, ...(prepared.unresolvedOnly ? { unresolvedOnly: true } : {}) } satisfies SavedSourceScope,
             operation.baselineSelection ? undefined : { readSetDigest: operation.readSetDigest })
             return { ref, paths, trace, owners: scopeOwners(basis) }
           } catch (error) {
@@ -6773,7 +6804,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
             || [...p0ReviewChallenges.keys()].some(id => !partitions!.partitions.some(partition => partition.id === id)))) fail('sync_p0_challenge_binding', '当前冻结分区或原生 P0 协议不能响应复审')
           const operatorReviewDiagnostics = new Map([...p0ReviewChallenges].map(([partitionId, { operationId, challenge }]) =>
             [partitionId, readP0ReviewDiagnostic(operationId, operation.input.source.commonDir, challenge)]))
-          try { const analysisInput: import('./code-behavior.js').CodeBehaviorInput = { ...(draftProtocol ? { draftProtocol } : {}), ...(behaviorProtocol?.contextTransport ? { contextTransport: behaviorProtocol.contextTransport } : {}), exactChangedPathsPreflight: behaviorProtocol?.exactChangedPathsPreflight, authorEvidencePreflight: behaviorProtocol?.authorEvidencePreflight, reviewCoveragePreflight: behaviorProtocol?.reviewCoveragePreflight, reviewDuplicatePreflight: behaviorProtocol?.reviewDuplicatePreflight, model, snapshot: operation.input, baseline: operation.previousBaselinePair, ...(operation.baselineSelection ? { baselineSelection: store.readBusinessBaselineSelection(operation.id) } : {}), composed: view.composed, readSetDigest: operation.readSetDigest, policyDigest: operation.policyDigest, plan: operation.baselineSelection ? { ...options.plan, readPaths: view.readPaths } : options.plan, requestKey: `sync:${attempt.id}:analysis`, timeoutMs: callTimeoutMs, signal, origin: operation.origin, ...(decision && previousDecisionAnalysis ? { decision: { request: decision, previous: previousDecisionAnalysis, previousComposed: previousDecisionComposed, previousReadPaths: previousDecisionReadPaths } } : {}), repairDiagnostics, postGateReview }; approved = partitions ? await analyzeSyncPartitions(analysisInput, partitions, options.plan.version === 'sync-coordinator-v2' ? options.plan.partitionPolicy.maxParallel : 1, runner, partitionCheckpoints, operatorReviewDiagnostics) : await analyzeCodeBehavior(analysisInput, runner, undefined, { replayDraft: replayBehaviorDraft, loadReviewFeedback: inputDigest => loadBehaviorReviewFeedback('analysis', inputDigest), loadMaterial: (purpose, schemaDigest, inputDigest, request, existingDraft) => loadBehaviorDraftMaterial('analysis', purpose, schemaDigest, inputDigest, request, undefined, existingDraft), load: (inputDigest, analysisSchemaDigest) => loadBehaviorContinuation('analysis', inputDigest, analysisSchemaDigest), save: continuation => { saveStage(store, fence!, 'analysis:continuation', continuation, !operation.baselineSelection ? { readSetDigest: operation.readSetDigest } : undefined) } }) }
+          try { const analysisInput: import('./code-behavior.js').CodeBehaviorInput = { ...(draftProtocol ? { draftProtocol } : {}), ...(behaviorProtocol?.contextTransport ? { contextTransport: behaviorProtocol.contextTransport } : {}), exactChangedPathsPreflight: behaviorProtocol?.exactChangedPathsPreflight, authorEvidencePreflight: behaviorProtocol?.authorEvidencePreflight, reviewCoveragePreflight: behaviorProtocol?.reviewCoveragePreflight, reviewDuplicatePreflight: behaviorProtocol?.reviewDuplicatePreflight, model, snapshot: operation.input, baseline: operation.previousBaselinePair, ...(operation.baselineSelection ? { baselineSelection: store.readBusinessBaselineSelection(operation.id) } : {}), composed: view.composed, readSetDigest: operation.readSetDigest, policyDigest: operation.policyDigest, plan: operation.baselineSelection ? { ...options.plan, readPaths: view.readPaths } : options.plan, requestKey: `sync:${attempt.id}:analysis`, timeoutMs: callTimeoutMs, signal, origin: operation.origin, ...(decision && previousDecisionAnalysis ? { decision: { request: decision, previous: previousDecisionAnalysis, previousComposed: previousDecisionComposed, previousReadPaths: previousDecisionReadPaths } } : {}), repairDiagnostics, postGateReview }; approved = partitions ? await analyzeSyncPartitions(analysisInput, partitions, await partitionParallelism(), runner, partitionCheckpoints, operatorReviewDiagnostics) : await analyzeCodeBehavior(analysisInput, runner, undefined, { replayDraft: replayBehaviorDraft, loadReviewFeedback: inputDigest => loadBehaviorReviewFeedback('analysis', inputDigest), loadMaterial: (purpose, schemaDigest, inputDigest, request, existingDraft) => loadBehaviorDraftMaterial('analysis', purpose, schemaDigest, inputDigest, request, undefined, existingDraft), load: (inputDigest, analysisSchemaDigest) => loadBehaviorContinuation('analysis', inputDigest, analysisSchemaDigest), save: continuation => { saveStage(store, fence!, 'analysis:continuation', continuation, !operation.baselineSelection ? { readSetDigest: operation.readSetDigest } : undefined) } }) }
           catch (error) {
             if (error instanceof P0ApprovalEvidenceError) fail(error.code, error.message, [error.auditRef])
             const issue = error as { code?: string; message?: string }
@@ -6982,7 +7013,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           const draft = loadElaborationDraft('elaboration', undefined, schemaDigest)
           return draft && cacheDraft ? { ...draft, errors: [...draft.errors, ...cacheDraft.errors] } : draft
         } : undefined
-        const maxParallel = options.plan.version === 'sync-coordinator-v2' ? options.plan.partitionPolicy.maxParallel : 1
+        const maxParallel = partitions ? await partitionParallelism() : 1
         const previousElaboration = partitions && draftProtocol && maxParallel > 1 && attempt.number > 1
           ? store.listAttempts(operation.id).reverse().find(prior => prior.number < attempt!.number && prior.dispatchPlans.some(dispatch => dispatch.purpose.startsWith('elaboration_')))
           : undefined
@@ -7288,7 +7319,7 @@ async function runSyncOperationInScope(store: SyncStore, operationId: string, su
           findings.push(...await checkCandidateContractIntent(operation, candidate, accepted, frozen, { newNodeRawSources: new Map([...(options.plan.newNodeRawSources ?? []), ...(analysis?.analysis.newNodes ?? [])].map(item => [item.path, item.rawSource])), verifications: options.plan.verifications.map(item => item.definition) }))
           for (const oracle of options.plan.mandatoryTests) if (frozen.files.get(oracle.testPath) !== view.files.get(oracle.testPath)) findings.push({ code: 'oracle_changed', severity: 'error', path: oracle.testPath, nodeId: options.plan.intentNodeId, message: '独立测试义务不得由模型改写' })
           return findings
-        } }; const result = partitions ? await generateSyncPartitions(generationInput, partitions, options.plan.version === 'sync-coordinator-v2' ? options.plan.partitionPolicy.maxParallel : 1, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec', generationOptions, partitionCheckpoints, retainedRepair) : await runGeneration(generationInput, generationOptions)
+        } }; const result = partitions ? await generateSyncPartitions(generationInput, partitions, await partitionParallelism(), options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec', generationOptions, partitionCheckpoints, retainedRepair) : await runGeneration(generationInput, generationOptions)
         const { candidateFiles: _files, ...compact } = result
         generated = { ...compact, ...(partitions ? { p2SpecWritePaths: implementationGenerationDispatch(generationInput, partitions, options.plan.version === 'sync-coordinator-v2' && options.plan.direction === 'code_to_spec').specWritePaths } : {}) }
         saveStage(store, fence, 'generation', generated, partitions && !operation.baselineSelection ? { readSetDigest: operation.readSetDigest } : undefined)

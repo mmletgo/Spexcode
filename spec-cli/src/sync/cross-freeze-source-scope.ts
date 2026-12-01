@@ -32,13 +32,14 @@ export function sourceScopeChanges(input: InputSnapshot, provenance: CrossFreeze
     && change.before?.mode !== '120000' && change.after?.mode !== '120000') : []
 }
 
-/** Freeze one independent inventory of affected owners from the complete pair of Git inputs. */
-export function sourceScopeRequest(input: SourceScopeInput, restored?: StageWorktree): {
-  request: ElaborationSessionRequest & { worktree: StageWorktree }; owners: string[]; paths: string[]
+/** 冻结待人工判断的路径和可核对的完整 Git 差量。 */
+export function sourceScopeRequest(input: SourceScopeInput, restored?: StageWorktree, unresolvedOnly = false): {
+  request: ElaborationSessionRequest & { worktree: StageWorktree }; owners: string[]; paths: string[]; unresolvedOnly: boolean
 } | null {
   const { operation, attemptId, bindingRef, provenance, previous, current, seed, timeoutMs } = input
   const { commonDir, canonicalRoot } = operation.input.source
-  const changes = sourceScopeChanges(operation.input, provenance)
+  const scope = unresolvedOnly ? sourceScopeFromGit(input) : null
+  const changes = sourceScopeChanges(operation.input, provenance).filter(change => !scope || scope.get(change.path)?.unknown)
   if (!changes.length) return null
   const paths = changes.map(change => change.path)
   const plans = [previous, current].map(plan => ({
@@ -48,7 +49,7 @@ export function sourceScopeRequest(input: SourceScopeInput, restored?: StageWork
   const owners = [...new Set(plans.flatMap(plan => plan.partitions.map(partition => partition.id)))].sort()
   const basis = { version: 'cross-freeze-source-scope-v1', operationId: operation.id, attemptId, bindingRef,
     provenanceDigest: provenance.digest, policyDigest: operation.policyDigest, seed,
-    previous: provenance.previous, current: provenance.current, changes, plans }
+    previous: provenance.previous, current: provenance.current, changes, plans, ...(unresolvedOnly ? { unresolvedOnly } : {}) }
   const folder = `.spex-sync-drafts/source-scope-${digest(basis)}`
   const files = [
     { path: `${folder}/scope.json`, source: JSON.stringify(basis) },
@@ -80,10 +81,10 @@ export function sourceScopeRequest(input: SourceScopeInput, restored?: StageWork
   })
   return { request: { root: canonicalRoot, base: worktree.baseCommit, worktree, inputDigest,
     requestKey: `sync:${attemptId}:${CROSS_FREEZE_IMPACT_PURPOSE}:p0:${inputDigest}`, purpose: CROSS_FREEZE_IMPACT_PURPOSE,
-    prompt, schema, timeoutMs, model: syncModel(operation) }, owners, paths }
+    prompt, schema, timeoutMs, model: syncModel(operation) }, owners, paths, unresolvedOnly }
 }
 
-/** Enforce direct ownership and references even when the independent result misses them. */
+/** 两端的直接归属与依赖传播给出分区影响的下限。 */
 export function sourceImpactOwners(path: string, reported: Iterable<string>, plans: readonly SyncPartitionPlan[]): ReadonlySet<string> {
   const affected = new Set(reported)
   for (const plan of plans)
@@ -98,6 +99,15 @@ export function sourceImpactOwners(path: string, reported: Iterable<string>, pla
   return affected
 }
 
+export function sourceScopeFromGit(input: Pick<SourceScopeInput, 'provenance' | 'previous' | 'current'> & { operation: { input: InputSnapshot } }): SourceScope {
+  const plans = [input.previous, input.current]
+  const owners = new Set(plans.flatMap(plan => plan.partitions.map(partition => partition.id)))
+  return new Map(sourceScopeChanges(input.operation.input, input.provenance).map(({ path }) => {
+    const affected = sourceImpactOwners(path, [], plans)
+    return [path, { affected: affected.size ? affected : owners, unknown: affected.size === 0 }]
+  }))
+}
+
 export function verifySourceScope(
   input: SourceScopeInput, prepared: NonNullable<ReturnType<typeof sourceScopeRequest>>, result: ElaborationSessionResult,
 ): SourceScope {
@@ -106,6 +116,9 @@ export function verifySourceScope(
     || new Set(output.paths.map(row => row.path)).size !== prepared.paths.length || output.paths.some(row => !prepared.paths.includes(row.path)))
     throw new CrossFreezeImpactVerdictError('源码影响复核缺少精确冻结路径覆盖')
   verifyStageResult(input.operation.input.source.commonDir, prepared.request.worktree, result)
-  return new Map(output.paths.map(({ path, affectedOwners }) =>
-    [path, { affected: sourceImpactOwners(path, affectedOwners ?? prepared.owners, [input.previous, input.current]), unknown: affectedOwners === null }]))
+  const resolved = new Map(prepared.unresolvedOnly ? sourceScopeFromGit(input) : [])
+  for (const { path, affectedOwners } of output.paths) {
+    resolved.set(path, { affected: sourceImpactOwners(path, affectedOwners ?? prepared.owners, [input.previous, input.current]), unknown: affectedOwners === null })
+  }
+  return resolved
 }
